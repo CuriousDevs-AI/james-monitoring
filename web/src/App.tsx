@@ -21,6 +21,7 @@ import ModelsPage from '@/pages/models/ModelsPage'
 import IntegrationsPage from '@/pages/integrations/IntegrationsPage'
 import VaultPage from '@/pages/vault/VaultPage'
 import InboxPage from '@/pages/inbox/InboxPage'
+import OpportunitiesPage from '@/pages/opportunities/OpportunitiesPage'
 
 export default function App() {
   const { key, setKey } = useBootKey()
@@ -40,6 +41,7 @@ function Routes() {
       { path: 'home', element: <Overview /> },
       { path: 'overview', element: <Navigate to="/home" replace /> },
       { path: 'inbox', element: <InboxPage /> },
+      { path: 'opportunities/:tab?', element: <OpportunitiesPage /> },
       { path: 'models', element: <ModelsPage /> },
       { path: 'integrations/:tab?', element: <IntegrationsPage /> },
       { path: 'vault', element: <VaultPage /> },

@@ -1,4 +1,5 @@
 import {
+  Radar,
   Activity, BarChart3, Bell, Cpu, FolderKanban, Inbox, KeyRound, LayoutDashboard, ListChecks, LogOut, Menu,
   MessagesSquare, PanelLeftClose, PanelLeftOpen, Pause, Play, Plug, Plus, Search, Settings, Sparkles, Users, WifiOff,
 } from 'lucide-react'
@@ -19,6 +20,7 @@ const NAV: NavGroup[] = [
   { group: 'Home', items: [
     { to: '/home', label: 'Mission control', icon: <LayoutDashboard /> },
     { to: '/inbox', label: 'Inbox', icon: <Inbox />, count: 'inbox' },
+    { to: '/opportunities', label: 'Opportunities', icon: <Radar />, perm: 'admin' },
   ] },
   { group: 'Work', projects: true, items: [
     { to: '/projects', label: 'Projects', icon: <FolderKanban />, end: true },
@@ -178,6 +180,7 @@ export default function AppShell() {
 }
 
 const TITLES: Record<string, string> = {
+  opportunities: 'Opportunities',
   home: 'Mission control', inbox: 'Inbox', chat: 'Chat', tasks: 'Tasks', projects: 'Projects', people: 'People',
   studio: 'Studio', approvals: 'Approvals', reports: 'Reports', activity: 'Activity', settings: 'Settings',
   models: 'Models', vault: 'Vault', integrations: 'Integrations',
