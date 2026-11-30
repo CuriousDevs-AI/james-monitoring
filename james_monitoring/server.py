@@ -2078,8 +2078,29 @@ AUDIT_LABEL = {"/api/tasks": "create task", "/api/task": "task", "/api/projects"
                "/api/telegram/manager": "connect Telegram", "/api/restart": "restart team", "/api/setup": "set up company"}
 
 
+_STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
+                 ".woff2": "font/woff2", ".woff": "font/woff", ".png": "image/png", ".ico": "image/x-icon"}
+
+
+def _static_file(web, path: str) -> tuple[bytes, str] | None:
+    """The built console's files: /assets/<name> and top-level public files. No directories, no traversal."""
+    parts = path.lstrip("/").split("/")
+    if not (len(parts) == 1 or (len(parts) == 2 and parts[0] == "assets")):
+        return None
+    name = parts[-1]
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) or ".." in name:
+        return None
+    ctype = _STATIC_TYPES.get(os.path.splitext(name)[1].lower())
+    if not ctype:
+        return None
+    f = web.joinpath(*parts)
+    return (f.read_bytes(), ctype) if f.is_file() else None
+
+
 def make_handler(app: App, key: str):
-    page = resources.files("james_monitoring").joinpath("templates", "console.html").read_text()
+    classic = resources.files("james_monitoring").joinpath("templates", "console.html").read_text()
+    web = resources.files("james_monitoring").joinpath("web")
+    web_index = web.joinpath("index.html")
     from .users import can
 
     class H(BaseHTTPRequestHandler):
@@ -2118,10 +2139,16 @@ def make_handler(app: App, key: str):
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
-            if path == "/":
-                return self._send(200, page.encode(), "text/html; charset=utf-8")
+            if path == "/":   # re-read so a rebuilt console is served without restarting
+                html = web_index.read_text() if web_index.is_file() else classic
+                return self._send(200, html.encode(), "text/html; charset=utf-8")
+            if path == "/classic":
+                return self._send(200, classic.encode(), "text/html; charset=utf-8")
             if path == "/favicon.ico":
                 return self._send(204, b"", "image/x-icon")
+            static = _static_file(web, path)
+            if static:
+                return self._send(200, static[0], static[1])
             user = self._user()
             if not user:
                 return self._json(403, {"error": "forbidden"})

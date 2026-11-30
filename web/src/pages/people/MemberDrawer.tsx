@@ -1,0 +1,325 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Bell, Check, MessageSquare, Pause, Pencil, Pin, PinOff, Play, Plus, Trash2, X } from 'lucide-react'
+import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { api } from '@/lib/api'
+import { useSession } from '@/lib/session'
+import { useUI } from '@/layout/ui-state'
+import { STATUS_LABEL, STATUS_TONE } from '@/lib/format'
+import {
+  Avatar, Badge, Button, Card, Drawer, Empty, ErrorNote, Field, IconButton, Input, Select, Spinner, Textarea, type Tone,
+} from '@/components/ui'
+import { ACTION_TXT, errText, LEVEL_TXT, modelLabel, ModelFields, ProjectChips, Section } from './common'
+
+interface MemberTask { id: string; title: string; status: string }
+interface MemberDetail {
+  id: string; name: string; role: string; manager: boolean; status: string[]; projects: string[]; persona: string
+  llm: { own: boolean; provider: string; model: string; allow_free: boolean }; permissions: Record<string, string>
+  department: string; assistant: boolean; skill_files: string[]; tasks: MemberTask[]; log: string
+}
+interface MemoryEntry { id: string; text: string; pinned: boolean; date?: string }
+interface Reminder { id: string; at: string; text: string; member: string }
+
+const PERSON_TONE: Record<string, Tone> = { 'on track': 'ok', 'at risk': 'warn', blocked: 'bad', 'not started': 'neutral' }
+
+export function MemberDrawer({ id, onClose }: { id: string | null; onClose: () => void }) {
+  const q = useQuery({
+    queryKey: ['member', id], enabled: !!id,
+    queryFn: () => api.get<MemberDetail>('/api/member', { id: id! }),
+  })
+  const m = q.data
+  return (
+    <Drawer open={!!id} onClose={onClose} width={640}
+      title={m?.name ?? 'Profile'} sub={m?.role}>
+      {q.isPending ? <div className="flex justify-center py-16"><Spinner className="size-5" /></div>
+        : q.isError ? <ErrorNote error={q.error} />
+        : <Profile key={m!.id} m={m!} />}
+    </Drawer>
+  )
+}
+
+function Profile({ m }: { m: MemberDetail }) {
+  const { state, can } = useSession()
+  const ui = useUI()
+  const nav = useNavigate()
+  const qc = useQueryClient()
+  const admin = can('admin')
+  const isOwner = state.me?.role === 'owner'
+  const paused = (state.paused ?? []).includes(m.id) || !!state.members?.find(x => x.id === m.id)?.paused
+  const actionTypes = (state.action_types as string[] | undefined) ?? []
+  const companyPerms = (state.permissions as Record<string, string> | undefined) ?? {}
+  const departments = (state.departments as { id: string; name: string }[] | undefined) ?? []
+  const nowModel = state.members?.find(x => x.id === m.id)?.model
+
+  const [role, setRole] = useState(m.role)
+  const [projects, setProjects] = useState(m.projects ?? [])
+  const [dept, setDept] = useState(m.department ?? '')
+  const [assistant, setAssistant] = useState(!!m.assistant)
+  const [provider, setProvider] = useState(m.llm.own ? m.llm.provider : '')
+  const [model, setModel] = useState(m.llm.own ? m.llm.model : '')
+  const [allowFree, setAllowFree] = useState(!!(m.llm.own && m.llm.allow_free))
+  const [perms, setPerms] = useState<Record<string, string>>(m.permissions ?? {})
+  const [persona, setPersona] = useState(m.persona ?? '')
+  const [showDone, setShowDone] = useState(false)
+
+  const pause = useMutation({
+    mutationFn: () => api.post<{ message?: string }>('/api/pause', { who: m.id, pause: !paused }),
+    onSuccess: r => { ui.toast(r?.message || (paused ? 'Resumed' : 'Paused')); qc.invalidateQueries() },
+    onError: e => ui.toast(errText(e), 'bad'),
+  })
+  const save = useMutation({
+    mutationFn: () => api.post('/api/member', {
+      id: m.id, role, projects, persona, department: dept,
+      ...(isOwner && !m.manager ? { assistant } : {}),
+      llm: { provider, model, allow_free: allowFree },
+      permissions: Object.fromEntries(Object.entries(perms).filter(([, v]) => v)),
+    }),
+    onSuccess: () => { ui.toast('Profile saved'); qc.invalidateQueries() },
+    onError: e => ui.toast(errText(e), 'bad'),
+  })
+
+  const status = m.status?.[0] ?? ''
+  const open = m.tasks.filter(t => t.status !== 'done' && t.status !== 'cut')
+  const finished = m.tasks.length - open.length
+  const shown = showDone ? m.tasks : open
+  const ro = !admin
+
+  return (
+    <div>
+      <div className="flex items-center gap-3">
+        <Avatar name={m.name} size={48} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {m.manager && <Badge tone="info">Manager</Badge>}
+            {m.assistant && <Badge tone="info">Personal assistant</Badge>}
+            {status && <Badge tone={PERSON_TONE[status] ?? 'neutral'} dot>{status}</Badge>}
+            {paused && <Badge tone="warn">Paused</Badge>}
+          </div>
+          {m.status?.[1] && <p className="mt-1 line-clamp-2 text-[12.5px] text-muted">{m.status[1]}</p>}
+        </div>
+      </div>
+      <div className="mt-4 flex flex-wrap gap-2">
+        {can('chat') && <Button size="sm" icon={<MessageSquare className="size-3.5" />} onClick={() => nav(`/chat/${m.id}`)}>Message</Button>}
+        {can('task') && <Button size="sm" icon={<Plus className="size-3.5" />} onClick={() => ui.newTask({ owner: m.id })}>Task</Button>}
+        {admin && <Button size="sm" icon={paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+          loading={pause.isPending} onClick={() => pause.mutate()}>{paused ? 'Resume' : 'Pause'}</Button>}
+      </div>
+
+      <Section title={`Tasks · ${open.length} open`}
+        action={finished > 0 && <Button size="sm" variant="ghost" onClick={() => setShowDone(v => !v)}>{showDone ? 'Hide finished' : `Show finished (${finished})`}</Button>}>
+        {shown.length ? (
+          <Card className="overflow-hidden">
+            <ul className="divide-y divide-line">
+              {shown.map(t => (
+                <li key={t.id}>
+                  <button type="button" onClick={() => ui.openTask(t.id)} className="flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition hover:bg-raised">
+                    <span className="font-mono text-[11.5px] text-faint">{t.id}</span>
+                    <span className="min-w-0 flex-1 truncate text-[13.5px]">{t.title}</span>
+                    <Badge tone={STATUS_TONE[t.status] ?? 'neutral'}>{STATUS_LABEL[t.status] ?? t.status}</Badge>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </Card>
+        ) : <p className="text-[13px] text-muted">No open tasks.</p>}
+      </Section>
+
+      <Section title="Profile">
+        {ro && <p className="mb-3 text-xs text-muted">Only the founder and admins can change a profile.</p>}
+        <div className="space-y-4">
+          <Field label="Role"><Input value={role} disabled={ro} onChange={e => setRole(e.target.value)} /></Field>
+          <div className="space-y-1.5">
+            <span className="text-[13px] font-medium">Projects</span>
+            <ProjectChips projects={state.projects ?? []} value={projects} onChange={setProjects} disabled={ro} />
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Department">
+              <Select value={dept} disabled={ro} onChange={e => setDept(e.target.value)}>
+                <option value="">No department</option>
+                {departments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+              </Select>
+            </Field>
+            <div className="space-y-1.5">
+              <span className="text-[13px] font-medium">Personal assistant</span>
+              <label className="flex items-start gap-2 text-[12.5px] text-muted">
+                <input type="checkbox" className="mt-0.5" checked={assistant}
+                  disabled={ro || m.manager || !isOwner} onChange={e => setAssistant(e.target.checked)} />
+                <span>Works only for you: private chat and tasks, reminders, a morning brief{!isOwner && ' (only the founder can change this)'}</span>
+              </label>
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <span className="text-[13px] font-medium">AI model — each person can run on a different one</span>
+            <ModelFields provider={provider} model={model} onProvider={setProvider} onModel={setModel} disabled={ro}
+              defaultPlaceholder="blank = the tool's default · e.g. sonnet, opus, gpt-5-codex" />
+            <label className="flex items-start gap-2 text-[12.5px] text-muted">
+              <input type="checkbox" className="mt-0.5" checked={allowFree} disabled={ro} onChange={e => setAllowFree(e.target.checked)} />
+              <span>Allow a free OpenCode model for this person (isolated; runs OpenCode's own agent)</span>
+            </label>
+            {nowModel && <p className="text-xs text-muted">Now: {modelLabel(nowModel)}</p>}
+          </div>
+          {actionTypes.length > 0 && (
+            <div className="space-y-1.5">
+              <span className="text-[13px] font-medium">What they may do on their own</span>
+              <div className="divide-y divide-line rounded-lg border border-line">
+                {actionTypes.map(a => (
+                  <div key={a} className="flex flex-col gap-1.5 px-3 py-2 sm:flex-row sm:items-center">
+                    <span className="flex-1 text-[13px]">{ACTION_TXT[a] ?? a}</span>
+                    <Select aria-label={ACTION_TXT[a] ?? a} className="sm:w-52" value={perms[a] ?? ''} disabled={ro}
+                      onChange={e => setPerms(p => ({ ...p, [a]: e.target.value }))}>
+                      <option value="">Company ({LEVEL_TXT[companyPerms[a]] ?? companyPerms[a] ?? 'default'})</option>
+                      {['green', 'yellow', 'red'].map(l => <option key={l} value={l}>{LEVEL_TXT[l]}</option>)}
+                    </Select>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          <Field label="Persona — what the agent reads"
+            hint={m.skill_files.length ? <>Stored skill package: <span className="font-mono">{m.skill_files.join(', ')}</span></> : undefined}>
+            <Textarea value={persona} disabled={ro} onChange={e => setPersona(e.target.value)} spellCheck={false}
+              className="min-h-[300px] font-mono" style={{ fontSize: 12 }} />
+          </Field>
+          {admin && (
+            <div className="flex justify-end">
+              <Button variant="primary" icon={<Check className="size-4" />} loading={save.isPending} onClick={() => save.mutate()}>Save profile</Button>
+            </div>
+          )}
+        </div>
+      </Section>
+
+      <Section title="Memory — pinned corrections are binding">
+        {admin ? <MemoryEditor id={m.id} /> : <p className="text-[13px] text-muted">Only the founder and admins see what someone remembers.</p>}
+      </Section>
+
+      {m.assistant && <Section title="Reminders"><Reminders member={m.id} /></Section>}
+
+      <Section title="Activity">
+        {m.log ? <pre className="max-h-80 overflow-auto rounded-lg border border-line bg-sunken p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-muted">{m.log}</pre>
+          : <p className="text-[13px] text-muted">No activity yet.</p>}
+      </Section>
+    </div>
+  )
+}
+
+function MemoryEditor({ id }: { id: string }) {
+  const ui = useUI()
+  const qc = useQueryClient()
+  const q = useQuery({ queryKey: ['memory', id], queryFn: () => api.get<{ entries: MemoryEntry[]; prompt_chars: number }>('/api/memory', { id }) })
+  const [text, setText] = useState('')
+  const [pin, setPin] = useState(false)
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null)
+  const [forget, setForget] = useState<string | null>(null)
+  const act = useMutation({
+    mutationFn: (b: { action: string; entry?: string; text?: string; pinned?: boolean; msg: string }) => {
+      const { msg: _msg, ...body } = b
+      return api.post('/api/memory', { id, ...body })
+    },
+    onSuccess: (_r, b) => {
+      ui.toast(b.msg)
+      if (b.action === 'add') { setText(''); setPin(false) }
+      setEditing(null); setForget(null)
+      qc.invalidateQueries({ queryKey: ['memory', id] })
+    },
+    onError: e => ui.toast(errText(e), 'bad'),
+  })
+  if (q.isPending) return <Spinner />
+  if (q.isError) return <ErrorNote error={q.error} />
+  const entries = [...q.data.entries].reverse()
+  return (
+    <div className="space-y-2.5">
+      {entries.length ? (
+        <Card className="overflow-hidden">
+          <ul className="divide-y divide-line">
+            {entries.map(e => (
+              <li key={e.id} className="flex items-start gap-2.5 px-3.5 py-2.5">
+                {e.pinned ? <Pin className="mt-0.5 size-3.5 shrink-0 text-accent" aria-label="Pinned" />
+                  : <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-line-strong" />}
+                <div className="min-w-0 flex-1">
+                  {editing?.id === e.id ? (
+                    <form className="flex gap-1.5" onSubmit={ev => { ev.preventDefault(); if (editing.text.trim() && editing.text !== e.text) act.mutate({ action: 'edit', entry: e.id, text: editing.text, msg: 'Updated' }); else setEditing(null) }}>
+                      <Input autoFocus aria-label="Edit memory" value={editing.text} onChange={ev => setEditing({ id: e.id, text: ev.target.value })} />
+                      <IconButton label="Save" type="submit"><Check className="size-4" /></IconButton>
+                      <IconButton label="Cancel" type="button" onClick={() => setEditing(null)}><X className="size-4" /></IconButton>
+                    </form>
+                  ) : <p className="text-[13px] break-words">{e.text}</p>}
+                  <p className="text-[11.5px] text-faint">{e.pinned ? 'pinned correction' : 'note'}{e.date && ` · ${e.date}`}</p>
+                  {forget === e.id && (
+                    <div className="mt-1.5 flex items-center gap-2 text-[12.5px]">
+                      <span className="text-bad">Forget this? They won't know it any more.</span>
+                      <Button size="sm" variant="danger" loading={act.isPending} onClick={() => act.mutate({ action: 'delete', entry: e.id, msg: 'Forgotten' })}>Forget</Button>
+                      <Button size="sm" variant="ghost" onClick={() => setForget(null)}>Keep</Button>
+                    </div>
+                  )}
+                </div>
+                {editing?.id !== e.id && (
+                  <div className="flex shrink-0">
+                    <IconButton label={e.pinned ? 'Unpin (becomes a note)' : 'Pin as a binding correction'}
+                      onClick={() => act.mutate({ action: e.pinned ? 'unpin' : 'pin', entry: e.id, msg: e.pinned ? 'Unpinned' : 'Pinned' })}>
+                      {e.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+                    </IconButton>
+                    <IconButton label="Edit" onClick={() => setEditing({ id: e.id, text: e.text })}><Pencil className="size-3.5" /></IconButton>
+                    <IconButton label="Delete" onClick={() => setForget(e.id)}><Trash2 className="size-3.5" /></IconButton>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      ) : <p className="text-[13px] text-muted">Nothing yet — they remember corrections and facts from your conversations.</p>}
+      <form className="flex flex-wrap items-center gap-2 sm:flex-nowrap"
+        onSubmit={e => { e.preventDefault(); if (text.trim()) act.mutate({ action: 'add', text, pinned: pin, msg: 'Remembered' }) }}>
+        <Input aria-label="New memory" placeholder="Add something they should always know…" value={text} onChange={e => setText(e.target.value)} />
+        <label className="flex items-center gap-1.5 text-[12.5px] whitespace-nowrap text-muted">
+          <input type="checkbox" checked={pin} onChange={e => setPin(e.target.checked)} /> Pin
+        </label>
+        <Button type="submit" icon={<Plus className="size-4" />} disabled={!text.trim()}>Add</Button>
+      </form>
+      <p className="text-xs text-muted">{q.data.entries.length} entries · {Math.round(q.data.prompt_chars / 100) / 10}k characters go into every prompt</p>
+    </div>
+  )
+}
+
+function Reminders({ member }: { member: string }) {
+  const ui = useUI()
+  const qc = useQueryClient()
+  const q = useQuery({ queryKey: ['reminders'], queryFn: () => api.get<Reminder[]>('/api/reminders') })
+  const [at, setAt] = useState('')
+  const [text, setText] = useState('')
+  const done = () => qc.invalidateQueries({ queryKey: ['reminders'] })
+  const add = useMutation({
+    mutationFn: () => api.post('/api/reminders', { member, at: at || 'in 1h', text }),
+    onSuccess: () => { ui.toast('Reminder set'); setAt(''); setText(''); done() },
+    onError: e => ui.toast(errText(e), 'bad'),
+  })
+  const del = useMutation({
+    mutationFn: (rid: string) => api.post('/api/reminders', { action: 'delete', id: rid }),
+    onSuccess: done, onError: e => ui.toast(errText(e), 'bad'),
+  })
+  if (q.isPending) return <Spinner />
+  if (q.isError) return <ErrorNote error={q.error} />
+  const mine = (q.data ?? []).filter(r => r.member === member)
+  return (
+    <div className="space-y-2.5">
+      {mine.length ? (
+        <Card className="overflow-hidden">
+          <ul className="divide-y divide-line">
+            {mine.map(r => (
+              <li key={r.id} className="flex items-center gap-3 px-3.5 py-2">
+                <Bell className="size-3.5 shrink-0 text-muted" />
+                <span className="font-mono text-[11.5px] text-muted">{r.at.replace('T', ' ').slice(0, 16)}</span>
+                <span className="min-w-0 flex-1 text-[13px]">{r.text}</span>
+                <IconButton label="Delete reminder" onClick={() => del.mutate(r.id)}><Trash2 className="size-3.5" /></IconButton>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      ) : <Card><Empty title="No reminders" /></Card>}
+      <form className="flex flex-col gap-2 sm:flex-row" onSubmit={e => { e.preventDefault(); if (text.trim()) add.mutate() }}>
+        <Input aria-label="When" className="sm:w-56" placeholder="18:00 · in 2h · 2026-10-02 09:30" value={at} onChange={e => setAt(e.target.value)} />
+        <Input aria-label="Reminder" placeholder="Remind me to…" value={text} onChange={e => setText(e.target.value)} />
+        <Button type="submit" loading={add.isPending} disabled={!text.trim()}>Add</Button>
+      </form>
+    </div>
+  )
+}

@@ -1,0 +1,109 @@
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+@import "tailwindcss";
+
+/* Design tokens. Components use only these names (bg-surface, text-muted, border-line, bg-accent…),
+   so light/dark is one switch on <html data-theme>. */
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: var(--c-canvas);
+  --color-surface: var(--c-surface);
+  --color-raised: var(--c-raised);
+  --color-sunken: var(--c-sunken);
+  --color-line: var(--c-line);
+  --color-line-strong: var(--c-line-strong);
+  --color-ink: var(--c-ink);
+  --color-muted: var(--c-muted);
+  --color-faint: var(--c-faint);
+  --color-accent: var(--c-accent);
+  --color-accent-ink: var(--c-accent-ink);
+  --color-accent-soft: var(--c-accent-soft);
+  --color-ok: var(--c-ok);
+  --color-ok-soft: var(--c-ok-soft);
+  --color-warn: var(--c-warn);
+  --color-warn-soft: var(--c-warn-soft);
+  --color-bad: var(--c-bad);
+  --color-bad-soft: var(--c-bad-soft);
+  --color-info: var(--c-info);
+  --color-info-soft: var(--c-info-soft);
+
+  /* Classic console look: square corners, borders instead of shadows. rounded-full stays for avatars and dots. */
+  --radius-card: 0px;
+  --radius-xs: 0px; --radius-sm: 0px; --radius-md: 0px; --radius-lg: 0px;
+  --radius-xl: 0px; --radius-2xl: 0px; --radius-3xl: 0px; --radius-4xl: 0px;
+  --shadow-card: none;
+  --shadow-pop: var(--c-shadow);
+}
+
+:root {
+  --c-canvas: #ffffff;
+  --c-surface: #ffffff;
+  --c-raised: #ffffff;
+  --c-sunken: #f7f5f1;
+  --c-line: #e8e1d8;
+  --c-line-strong: #d7cdbe;
+  --c-ink: #0a1424;
+  --c-muted: #647085;
+  --c-faint: #8d97a8;
+  --c-accent: #2563eb;
+  --c-accent-ink: #ffffff;
+  --c-accent-soft: rgba(37, 99, 235, .08);
+  --c-ok: #15803d;
+  --c-ok-soft: rgba(22, 163, 74, .1);
+  --c-warn: #b45309;
+  --c-warn-soft: rgba(217, 119, 6, .1);
+  --c-bad: #dc2626;
+  --c-bad-soft: rgba(220, 38, 38, .1);
+  --c-info: #7c3aed;
+  --c-info-soft: rgba(124, 58, 237, .1);
+  --c-grid: rgba(10, 20, 36, .045);
+  --c-shadow: 0 8px 24px rgba(10, 20, 36, .12);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme=light]) {
+    --c-canvas: #0d1117; --c-surface: #11161e; --c-raised: #161c26; --c-sunken: #161c26;
+    --c-line: #252e3b; --c-line-strong: #344052; --c-ink: #e6edf6; --c-muted: #8b97a8; --c-faint: #66727f;
+    --c-accent: #4c8dff; --c-accent-ink: #ffffff; --c-accent-soft: rgba(76, 141, 255, .14);
+    --c-ok: #3fb950; --c-ok-soft: rgba(63, 185, 80, .14); --c-warn: #d29922; --c-warn-soft: rgba(210, 153, 34, .14);
+    --c-bad: #f85149; --c-bad-soft: rgba(248, 81, 73, .14); --c-info: #a371f7; --c-info-soft: rgba(163, 113, 247, .14);
+    --c-grid: rgba(230, 237, 246, .04); --c-shadow: 0 8px 24px rgba(0, 0, 0, .5);
+    color-scheme: dark;
+  }
+}
+:root[data-theme=dark] {
+  --c-canvas: #0d1117; --c-surface: #11161e; --c-raised: #161c26; --c-sunken: #161c26;
+    --c-line: #252e3b; --c-line-strong: #344052; --c-ink: #e6edf6; --c-muted: #8b97a8; --c-faint: #66727f;
+    --c-accent: #4c8dff; --c-accent-ink: #ffffff; --c-accent-soft: rgba(76, 141, 255, .14);
+    --c-ok: #3fb950; --c-ok-soft: rgba(63, 185, 80, .14); --c-warn: #d29922; --c-warn-soft: rgba(210, 153, 34, .14);
+    --c-bad: #f85149; --c-bad-soft: rgba(248, 81, 73, .14); --c-info: #a371f7; --c-info-soft: rgba(163, 113, 247, .14);
+    --c-grid: rgba(230, 237, 246, .04); --c-shadow: 0 8px 24px rgba(0, 0, 0, .5);
+    color-scheme: dark;
+}
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-canvas text-ink font-sans antialiased;
+    font-size: 13px;
+    line-height: 1.5;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  ::selection { background: var(--c-accent-soft); }
+  :focus-visible { outline: 2px solid var(--c-accent); outline-offset: 1px; }
+  * { scrollbar-width: thin; scrollbar-color: var(--c-line-strong) transparent; }
+}
+
+/* Classic grid backdrop (sign-in, setup, empty canvases). */
+.bg-grid {
+  background-image: linear-gradient(var(--c-grid) 1px, transparent 1px), linear-gradient(90deg, var(--c-grid) 1px, transparent 1px);
+  background-size: 34px 34px;
+}
+@keyframes jm-slide { from { opacity: 0; transform: translateY(4px) } to { opacity: 1; transform: none } }
+@keyframes jm-sheet { from { opacity: 0; transform: translateX(24px) } to { opacity: 1; transform: none } }
+dialog[open] { animation: jm-slide .18s cubic-bezier(.16, 1, .3, 1); }

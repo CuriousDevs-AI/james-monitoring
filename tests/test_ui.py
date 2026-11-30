@@ -86,7 +86,8 @@ def test_console_http_requires_key_and_serves_page(tmp_path):
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     hdr = {"X-JM-Key": "secret", "Content-Type": "application/json"}
     try:
-        assert "Set up your company" in urllib.request.urlopen(base + "/").read().decode()
+        assert '<div id="root">' in urllib.request.urlopen(base + "/").read().decode()       # new console
+        assert "Set up your company" in urllib.request.urlopen(base + "/classic").read().decode()
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/api/state")
         assert e.value.code == 403
@@ -135,3 +136,30 @@ def test_whole_team_in_one_upload(tmp_path):
     cfg = load_config(admin.cfg_path)
     assert {m.id for m in cfg.team} >= {"riya", "omar", "lena", "max"}
     assert (cfg.workspace_path / "team" / "riya" / "skill" / "references" / "api.md").exists()
+
+
+def test_console_serves_built_assets_only(tmp_path):
+    import re as _re
+    from importlib import resources
+    from james_monitoring.server import App, make_handler
+    app = App(tmp_path / "co", telegram=False)
+    app.base.mkdir()
+    app.load()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app, "secret"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        index = urllib.request.urlopen(base + "/").read().decode()
+        js = _re.search(r'src="/assets/([^"]+\.js)"', index).group(1)
+        r = urllib.request.urlopen(base + "/assets/" + js)
+        assert r.status == 200 and r.headers["Content-Type"].startswith("text/javascript")
+        assert r.read() == resources.files("james_monitoring").joinpath("web", "assets", js).read_bytes()
+        assert urllib.request.urlopen(base + "/favicon.svg").headers["Content-Type"] == "image/svg+xml"
+        for bad in ("/assets/../server.py", "/assets/%2e%2e/server.py", "/server.py", "/assets/x/y.js",
+                    "/templates/console.html", "/assets/missing.js"):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(base + bad)
+            assert e.value.code in (403, 404), bad
+    finally:
+        srv.shutdown()
+        app.close()
