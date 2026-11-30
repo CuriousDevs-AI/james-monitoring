@@ -11,7 +11,7 @@ import { ago } from '@/lib/format'
 import { Badge, Button, Card, CardHeader, Dialog, Empty, ErrorNote, Field, Input, PageHeader, Spinner } from '@/components/ui'
 import SecretsTab from './SecretsTab'
 import { EntryDrawer } from './EntryDrawer'
-import { APPROVAL_TXT, KIND_SHORT, MODE_TXT, secretBadge, type VaultData, type VaultEntry } from './types'
+import { APPROVAL_TXT, authText, KIND_SHORT, MODE_TXT, secretBadge, type VaultData, type VaultEntry } from './types'
 
 type Confirm = { kind: 'revoke' | 'remove'; entry: VaultEntry }
 
@@ -198,6 +198,11 @@ function Name({ e }: { e: VaultEntry }) {
     <div className="min-w-0">
       <div className="font-medium break-words">{e.platform}{e.label && <span className="font-normal text-muted"> · {e.label}</span>}</div>
       <div className="text-[12px] text-muted">{KIND_SHORT[e.kind] ?? e.kind}{e.kind === 'login' && e.username && <> · <span className="font-mono">{e.username}</span></>}</div>
+      {e.base_url && (
+        <div className="text-[12px] text-muted" title={`Agents call this API · key sent as ${authText(e.auth)}`}>
+          API <span className="font-mono break-all text-ink">{e.base_url}</span>
+        </div>
+      )}
     </div>
   )
 }

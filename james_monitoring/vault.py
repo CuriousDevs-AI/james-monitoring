@@ -101,7 +101,14 @@ class Vault:
                 e = data["entries"].setdefault(eid, {"id": eid, "created": int(time.time()), "uses": 0,
                                                      "last_used": 0, "approved": []})
             scope_changed = set(projects) != set(e.get("projects", [])) or set(agents) != set(e.get("agents", []))
-            e.update(platform=platform, label=" ".join(str(b.get("label") or "").split())[:80], kind=kind, mode=mode,
+            base_url = str(b.get("base_url") or "").strip().rstrip("/")
+            if base_url and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?(/[\w./~%-]*)?", base_url):
+                raise VaultError("The API base URL must be https://host[/path].")
+            auth = str(b.get("auth") or "bearer").strip()
+            if not re.fullmatch(r"bearer|header:[A-Za-z0-9-]{1,60}|query:[A-Za-z0-9_]{1,40}", auth):
+                raise VaultError("Auth is bearer, header:<Name> or query:<param>.")
+            e.update(base_url=base_url if kind in ("api_key", "token") else "", auth=auth,
+                     platform=platform, label=" ".join(str(b.get("label") or "").split())[:80], kind=kind, mode=mode,
                      approval=approval, projects=projects, agents=agents,
                      username=" ".join(str(b.get("username") or "").split())[:120] if kind == "login" else "",
                      notes=str(b.get("notes") or "").strip()[:1000], updated=int(time.time()))

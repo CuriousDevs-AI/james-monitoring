@@ -9,12 +9,13 @@ import { useUI } from '@/layout/ui-state'
 import { Button, cx, Drawer, ErrorNote, Field, Input, Select, Textarea } from '@/components/ui'
 import { Chip } from '@/pages/settings/bits'
 import {
-  APPROVAL_DESC, APPROVAL_TXT, KIND_FALLBACK, MODE_DESC, MODE_TXT, PLATFORMS,
+  API_KINDS, APPROVAL_DESC, APPROVAL_TXT, KIND_FALLBACK, MODE_DESC, MODE_TXT, PLATFORMS,
   type Approval, type Mode, type VaultData, type VaultEntry,
 } from './types'
 
 const APPROVALS: Approval[] = ['every_use', 'first_use', 'never']
 const MODES: Mode[] = ['read', 'act']
+type AuthKind = 'bearer' | 'header' | 'query'
 const VALUE_LABEL: Record<string, string> = { api_key: 'API key', login: 'Password', token: 'Token' }
 
 export function EntryDrawer({ entry, data, onClose }: { entry: VaultEntry | 'new' | null; data?: VaultData; onClose: () => void }) {
@@ -42,6 +43,10 @@ function Form({ entry, data, onClose }: { entry: VaultEntry | null; data?: Vault
   const [mode, setMode] = useState<Mode>(entry?.mode ?? 'read')
   const [approval, setApproval] = useState<Approval>(entry?.approval ?? 'first_use')
   const [notes, setNotes] = useState(entry?.notes ?? '')
+  const [baseUrl, setBaseUrl] = useState(entry?.base_url ?? '')
+  const initAuth = entry?.auth || 'bearer'
+  const [authKind, setAuthKind] = useState<AuthKind>(initAuth.startsWith('header:') ? 'header' : initAuth.startsWith('query:') ? 'query' : 'bearer')
+  const [authName, setAuthName] = useState(initAuth.includes(':') ? initAuth.split(':')[1] : '')
   const [tried, setTried] = useState(false)
   const [err, setErr] = useState('')
 
@@ -60,12 +65,17 @@ function Form({ entry, data, onClose }: { entry: VaultEntry | null; data?: Vault
 
   const toggle = (list: string[], set: (v: string[]) => void, id: string) =>
     set(list.includes(id) ? list.filter(x => x !== id) : [...list, id])
+  const isApi = API_KINDS.includes(kind)
+  const urlBad = isApi && !!baseUrl.trim() && !/^https:\/\/[A-Za-z0-9.-]+(:\d+)?(\/[\w./~%-]*)?$/.test(baseUrl.trim().replace(/\/+$/, ''))
+  const nameBad = isApi && authKind !== 'bearer' && !(authKind === 'header' ? /^[A-Za-z0-9-]{1,60}$/ : /^[A-Za-z0-9_]{1,40}$/).test(authName.trim())
+  const auth = !isApi || authKind === 'bearer' ? 'bearer' : `${authKind}:${authName.trim()}`
   const pickMode = (m: Mode) => { setMode(m); if (m === 'act' && approval === 'never') setApproval('first_use') }
 
   const save = useMutation({
     mutationFn: () => api.post<{ id: string }>('/api/vault', {
       action: 'save', ...(entry ? { id: entry.id } : {}), platform: platform.trim(), label: label.trim(), kind, mode, approval,
       projects, agents: eligibleAgents, username: kind === 'login' ? username.trim() : '', notes: notes.trim(),
+      base_url: isApi ? baseUrl.trim().replace(/\/+$/, '') : '', auth,
       ...(isNew && kind !== 'browser_session' && secret ? { secret } : {}),
     }),
     onSuccess: () => {
@@ -78,7 +88,7 @@ function Form({ entry, data, onClose }: { entry: VaultEntry | null; data?: Vault
   })
   const submit = () => {
     setErr(''); setTried(true)
-    if (!platform.trim() || !projects.length) return
+    if (!platform.trim() || !projects.length || urlBad || nameBad) return
     save.mutate()
   }
 
@@ -125,6 +135,32 @@ function Form({ entry, data, onClose }: { entry: VaultEntry | null; data?: Vault
         </Field>
       ) : (
         <p className="flex items-center gap-2 text-[12.5px] text-muted"><Lock className="size-3.5" /> The stored value isn’t shown or changed here. Use “Replace value” in the list.</p>
+      )}
+
+      {isApi && (
+        <div className="space-y-4 border-t border-line pt-4">
+          <Field label="API base URL" error={tried && urlBad ? 'Use https://host or https://host/path.' : undefined}
+            hint="Optional. Needed for agents to call this platform’s API — e.g. https://api.github.com or https://sheets.googleapis.com. Without it, agents can’t use this entry to call an API.">
+            <Input value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="https://api.example.com"
+              spellCheck={false} autoComplete="off" className="font-mono" />
+          </Field>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="How the key is sent">
+              <Select value={authKind} onChange={e => setAuthKind(e.target.value as AuthKind)}>
+                <option value="bearer">Bearer token (Authorization header)</option>
+                <option value="header">Header (name)</option>
+                <option value="query">Query parameter (name)</option>
+              </Select>
+            </Field>
+            {authKind !== 'bearer' && (
+              <Field label={authKind === 'header' ? 'Header name' : 'Parameter name'}
+                error={tried && nameBad ? (authKind === 'header' ? 'Letters, numbers and dashes only.' : 'Letters, numbers and _ only.') : undefined}>
+                <Input value={authName} onChange={e => setAuthName(e.target.value)} placeholder={authKind === 'header' ? 'X-Api-Key' : 'key'}
+                  spellCheck={false} autoComplete="off" className="font-mono" />
+              </Field>
+            )}
+          </div>
+        </div>
       )}
 
       <div className="space-y-2 border-t border-line pt-4">

@@ -1021,7 +1021,8 @@ class App:
 
     def credential_names(self, models_only: bool = False) -> set[str]:
         from .config import KEY_ENV
-        names = set(KEY_ENV.values())
+        from .tools.web import SEARCH_KEY_ENV
+        names = set(KEY_ENV.values()) | set(SEARCH_KEY_ENV.values())
         if self.rt:
             cfg = self.rt.cfg
             from .config import model_chain
@@ -1034,6 +1035,42 @@ class App:
                 names.update(m.bot_token_env for m in cfg.team if m.bot_token_env)
                 names.update((cfg.slack.bot_token_env, cfg.slack.app_token_env))
         return names - {""}
+
+    # -- web tools ----------------------------------------------------------------------------
+    def tools_state(self) -> dict:
+        from .tools.web import DEPLOY_TARGETS, SEARCH_KEY_ENV, SEARCH_PROVIDERS
+        import shutil as _sh
+        t = self.rt.cfg.tools
+        store = store_for(self.base)
+        return {"search": {"provider": t.search_provider, "base_url": t.search_base_url,
+                           "providers": list(SEARCH_PROVIDERS),
+                           "keys": {p: {"env": env, "status": store.status(env)} for p, env in SEARCH_KEY_ENV.items()}},
+                "fetch": t.fetch, "deploy": t.deploy, "blocked_hosts": t.blocked_hosts,
+                "deploy_clis": {d: bool(_sh.which(d)) for d in DEPLOY_TARGETS},
+                "api_entries": [{"id": e["id"], "platform": e["platform"], "base_url": e.get("base_url", "")}
+                                for e in self.rt.vault.entries() if e.get("base_url")]}
+
+    @config_txn
+    def tools_save(self, b: dict) -> dict:
+        from .tools.web import parse_settings
+        raw = self.raw()
+        cur = raw.get("tools") if isinstance(raw.get("tools"), dict) else {}
+        search = dict(cur.get("search") or {})
+        if "provider" in b:
+            search["provider"] = str(b["provider"])
+        if "base_url" in b:
+            search["base_url"] = str(b["base_url"]).strip()
+        new = {**cur, "search": search}
+        for k in ("fetch", "deploy"):
+            if k in b:
+                new[k] = bool(b[k])
+        if "blocked_hosts" in b:
+            new["blocked_hosts"] = [str(h).strip().lower() for h in b["blocked_hosts"] or [] if str(h).strip()][:100]
+        parse_settings(new)                                     # validate before writing
+        raw["tools"] = new
+        self.save_raw(raw)
+        self.load()
+        return self.tools_state()
 
     # -- vault ----------------------------------------------------------------------------
     def vault_state(self) -> dict:
@@ -2216,7 +2253,7 @@ GET_PERMS = {
     "/api/project/plan": "admin",
     "/api/schedule/runs": "owner",
     "/api/executions": "owner",
-    "/api/secrets": "owner", "/api/vault": "owner",
+    "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin",
     "/api/state": "any", "/api/dashboard": "read", "/api/live": "read", "/api/project/live": "read", "/api/tasks": "read", "/api/task": "read", "/api/asks": "read",
     "/api/chat": "read", "/api/rooms": "read", "/api/pulse": "read", "/api/thread": "read", "/api/member": "read",
     "/api/project": "read", "/api/team": "read", "/api/decisions": "read", "/api/reports": "read",
@@ -2235,7 +2272,7 @@ POST_PERMS = {
     "/api/project/plan/accept": "admin",
     "/api/schedule/acknowledge": "owner",
     "/api/ask/reconcile": "owner",
-    "/api/secrets": "owner", "/api/vault": "owner",
+    "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin",
     "/api/chat": "chat", "/api/tasks": "task", "/api/task": "task", "/api/ask": "approve", "/api/project/settings": "admin",
     "/api/project/pause": "admin",
     "/api/notifications/read": "read", "/api/projects": "admin", "/api/project/members": "admin",
@@ -2393,6 +2430,7 @@ def make_handler(app: App, key: str):
                     "/api/executions": lambda: [app._ask_json(a) for a in app.rt.asks.unresolved_executions()],
                     "/api/secrets": lambda: app.secrets_status(),
                     "/api/vault": lambda: app.vault_state(),
+                    "/api/tools": lambda: app.tools_state(),
                     "/api/dashboard": lambda: app.dashboard(user),
                     "/api/tasks": lambda: [app._task_json(t) for t in app.rt.tasks.all() if app.can_see_task(user, t)],
                     "/api/task": lambda: app.task_detail(q.get("id", "")),
@@ -2495,6 +2533,8 @@ def make_handler(app: App, key: str):
                 return app.secret_save(str(b.get("name", "")), str(b.get("secret", "")))
             if path == "/api/vault":
                 return app.vault_post(b)
+            if path == "/api/tools":
+                return app.tools_save(b)
             if path == "/api/setup":
                 return app.setup(b)
             if path == "/api/test_model":

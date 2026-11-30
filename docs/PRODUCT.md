@@ -164,7 +164,7 @@ configured; only **Test** proves it answers. Reports link every claim to a task,
 | **P1** | Foundry branding, new sidebar & Mission control, classic console + clients removed, setup wizard with model roles & local-model detection, People with human/AI + live status | `reviewer` role route; status per member from turns/heartbeat; Ollama model listing |
 | **P2** | New project wizard (brief → repo → models → AI team proposal → rules → start approval), Live tab, planner with agent-time estimates | `project_team_proposal`; `start_project` ask kind; repo create/clone via `gh`; estimates + measured run time on tasks; live run log API |
 | **P3** | Vault, approval policy flows, Inbox | vault entries + scoped grants + audit; new ask kinds (hire, budget, vault use) |
-| **P4** | Integrations (Google, deploy, web tools) + artifacts | tools layer (REDESIGN M3) |
+| **P4** | Integrations (Google, deploy, web tools) + artifacts | tools layer (REDESIGN M3) — built: web_search, fetch_url, call_api via Vault, deploy, isolated browser merged; see [TOOLS.md](TOOLS.md) |
 
 Each phase: tests, a real run in a scratch company, and a short report (built / verified / not verified).
 

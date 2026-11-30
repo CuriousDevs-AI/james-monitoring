@@ -1,7 +1,7 @@
-// Integrations (admin): Channels (Telegram, Slack, where conversations live), GitHub, and what's coming next.
+// Integrations (admin): Channels (Telegram, Slack, where conversations live), GitHub, Web tools, and what's coming next.
 // The channel fields are part of the shared settings draft (POST /api/settings), so this page has its own Save bar
 // built on the same draft helpers as Settings.
-import { FileSpreadsheet, Globe, Lock, MonitorSmartphone, Rocket } from 'lucide-react'
+import { FileSpreadsheet, Lock, MonitorSmartphone, Rocket } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useSession } from '@/lib/session'
@@ -9,11 +9,13 @@ import { Badge, Card, Empty, ErrorNote, PageHeader, Spinner, Tabs } from '@/comp
 import { DraftBar, useSettingsDraft } from '@/pages/settings/useDraft'
 import ChannelsTab from './ChannelsTab'
 import GithubTab from './GithubTab'
+import ToolsTab from './ToolsTab'
 
-type TabId = 'channels' | 'github' | 'next'
+type TabId = 'channels' | 'github' | 'tools' | 'next'
 const TABS: { value: TabId; label: string }[] = [
   { value: 'channels', label: 'Channels' },
   { value: 'github', label: 'GitHub' },
+  { value: 'tools', label: 'Web tools' },
   { value: 'next', label: 'Coming next' },
 ]
 
@@ -53,6 +55,7 @@ function Integrations() {
         </div>
       )}
       {tab === 'github' && <GithubTab />}
+      {tab === 'tools' && <ToolsTab />}
       {tab === 'next' && <ComingNext />}
 
       <DraftBar d={d} />
@@ -65,21 +68,19 @@ function ComingNext() {
   return (
     <div className="space-y-4">
       <p className="text-[13px] text-muted">
-        These are planned and <b className="text-ink">not available yet</b>. Nothing on this tab connects anything — when one ships it
-        gets a real card here with its status, who may use it, its last success and a Test button.
+        These are planned and <b className="text-ink">not available yet</b>. Nothing on this tab connects anything. Web search, reading
+        pages, platform APIs, Vercel/Netlify deploys and the isolated browser are on the <b className="text-ink">Web tools</b> tab.
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
-        <Soon icon={<FileSpreadsheet />} title="Google Sheets & Docs">
-          Read and write sheets and documents for a project, using an OAuth sign-in or a service account stored in the Vault.
+        <Soon icon={<FileSpreadsheet />} title="Sign in with Google">
+          A one-click Google sign-in for Sheets and Docs. Today they work through a Google access token you get yourself and store in
+          the Vault with an API base URL (see Web tools → Platform APIs).
         </Soon>
-        <Soon icon={<Rocket />} title="Deploy targets">
-          Publish to GitHub Pages, Vercel or Netlify through their own command-line tools, with a token kept in the Vault.
+        <Soon icon={<Rocket />} title="GitHub Pages deploys">
+          Publishing to GitHub Pages. Vercel and Netlify deploys already work (Web tools → Deploy).
         </Soon>
-        <Soon icon={<Globe />} title="Web search & fetch">
-          Let the Researcher look things up and read pages, and cite its sources.
-        </Soon>
-        <Soon icon={<MonitorSmartphone />} title="Isolated browser">
-          A separate browser profile you sign in to once, so the team can use a site on your behalf without your own browser or passwords.
+        <Soon icon={<MonitorSmartphone />} title="Watch the isolated browser live">
+          A live view of what an agent's browser is doing. Today every step is recorded with a screenshot.
         </Soon>
       </div>
     </div>

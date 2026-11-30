@@ -8,6 +8,8 @@ export type Kind = 'api_key' | 'login' | 'token' | 'browser_session'
 export interface VaultEntry {
   id: string; platform: string; label?: string; kind: Kind | string; mode: Mode; approval: Approval
   projects: string[]; agents: string[]; username?: string; notes?: string
+  base_url?: string                                    // api_key / token only: agents call this API with it
+  auth?: string                                        // "bearer" | "header:<Name>" | "query:<name>"
   uses?: number; last_used?: number; created?: number; updated?: number
   approved: string[]                                   // "project:member" grants
   secret: 'configured' | 'missing' | 'not needed' | string
@@ -47,3 +49,13 @@ export function secretBadge(s: string): { tone: Tone; text: string } {
 }
 
 export const PLATFORMS = ['GitHub', 'Stripe', 'Google', 'Vercel', 'Netlify', 'OpenAI', 'Notion', 'Slack', 'Handshake', 'LinkedIn']
+
+/** Kinds that can carry an API base URL (agents call that platform's API with them). */
+export const API_KINDS = ['api_key', 'token']
+/** "bearer" | "header:X" | "query:k" → readable text. */
+export function authText(auth?: string): string {
+  const a = auth || 'bearer'
+  if (a.startsWith('header:')) return `Header ${a.slice(7)}`
+  if (a.startsWith('query:')) return `Query ?${a.slice(6)}=`
+  return 'Bearer token'
+}
