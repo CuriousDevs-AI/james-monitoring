@@ -21,7 +21,8 @@ export default function MoneyPage() {
   const { tab } = useParams()
   const current: Tab = TABS.includes(tab as Tab) ? tab as Tab : 'overview'
   const owner = can('owner')
-  const q = useMoney(owner)
+  const [all, setAll] = useState(false)
+  const q = useMoney(owner, all)
   const go = (t: Tab) => nav(t === 'overview' ? '/money' : `/money/${t}`)
 
   if (!owner) {
@@ -47,9 +48,22 @@ export default function MoneyPage() {
       {q.isPending ? <div className="flex justify-center py-24"><Spinner className="size-5" /></div>
         : q.isError ? <ErrorNote error={q.error} />
           : current === 'invoices' ? <InvoicesTab data={q.data} />
-            : current === 'time' ? <TimeTab data={q.data} />
-              : current === 'earnings' ? <EarningsTab data={q.data} />
+            : current === 'time' ? <TimeTab data={q.data} showAll={() => setAll(true)} />
+              : current === 'earnings' ? <EarningsTab data={q.data} showAll={() => setAll(true)} />
                 : <OverviewTab data={q.data} go={go} />}
+    </div>
+  )
+}
+
+/** "Latest 200 of 250 — show all". Totals above always count every row; nothing is ever trimmed from the file. */
+function MoreRows({ d, kind, showAll }: { d: MoneyData; kind: 'time' | 'ledger'; showAll: () => void }) {
+  const total = d.counts?.[kind] ?? 0
+  const shown = kind === 'time' ? d.time.length : d.ledger.length
+  if (total <= shown) return null
+  return (
+    <div className="flex items-center justify-between gap-3 border-t border-line px-3.5 py-2 text-[12px] text-muted">
+      <span>Showing the latest {shown} of {total}. Totals include all of them.</span>
+      <Button size="sm" onClick={showAll}>Show all</Button>
     </div>
   )
 }
@@ -150,7 +164,7 @@ function LedgerTable({ d, rows, onEdit, onDelete }: {
 }
 
 /* ---------- Time ---------- */
-function TimeTab({ data: d }: { data: MoneyData }) {
+function TimeTab({ data: d, showAll }: { data: MoneyData; showAll: () => void }) {
   const [form, setForm] = useState({ project: d.projects[0]?.id ?? '', hours: '1', date: d.today, note: '', billable: true, rate: '' })
   const add = useMoneyAction(() => setForm(f => ({ ...f, hours: '1', note: '' })), 'Time logged')
   const act = useMoneyAction()
@@ -248,6 +262,7 @@ function TimeTab({ data: d }: { data: MoneyData }) {
             </table>
           </div>
         ) : <Empty title="Nothing logged yet">Log calls, reviews and client work you do yourself.</Empty>}
+        <MoreRows d={d} kind="time" showAll={showAll} />
       </Card>
     </div>
   )
@@ -256,7 +271,7 @@ function TimeTab({ data: d }: { data: MoneyData }) {
 /* ---------- Earnings ---------- */
 interface LedgerForm { id?: string; platform: string; project: string; amount: string; currency: string; date: string; kind: LedgerKind; note: string }
 
-function EarningsTab({ data: d }: { data: MoneyData }) {
+function EarningsTab({ data: d, showAll }: { data: MoneyData; showAll: () => void }) {
   const [edit, setEdit] = useState<LedgerForm | null>(null)
   const lastCurrency = d.ledger[0]?.currency || d.invoices[0]?.currency || 'USD'
   const blank = (): LedgerForm => ({ platform: 'direct', project: '', amount: '', currency: lastCurrency, date: d.today, kind: 'payout', note: '' })
@@ -271,6 +286,7 @@ function EarningsTab({ data: d }: { data: MoneyData }) {
         <LedgerTable d={d} rows={d.ledger}
           onEdit={e => setEdit({ id: e.id, platform: e.platform, project: e.project, amount: e.amount, currency: e.currency, date: e.date, kind: e.kind, note: e.note })}
           onDelete={e => { if (window.confirm(`Delete this ${e.kind} of ${fmtMoney(e.amount, e.currency)}?`)) del.mutate({ action: 'ledger_delete', id: e.id }) }} />
+        <MoreRows d={d} kind="ledger" showAll={showAll} />
       </Card>
       <p className="text-[12px] text-muted">
         Tracker-only platforms ({trackers.map(([, p]) => p.label).join(', ')}) forbid outside AI on the work — log your own hours in Time and payouts here.

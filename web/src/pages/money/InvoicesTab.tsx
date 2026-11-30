@@ -1,12 +1,12 @@
-import { Copy, ExternalLink, FileText, Plus, Trash2 } from 'lucide-react'
+import { Copy, Download, ExternalLink, FileText, Plus, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useUI } from '@/layout/ui-state'
 import {
   Badge, Button, Card, CardHeader, Dialog, Drawer, Empty, Field, IconButton, Input, Select, Textarea,
 } from '@/components/ui'
 import {
-  calcTotals, fmtMoney, openPrintable, STATUS_TONE, useMoneyAction, type BillTo, type Invoice, type LineItem,
-  type MoneyData,
+  calcTotals, downloadPrintable, fmtMoney, fmtQty, lineAmount, openPrintable, STATUS_TONE, useMoneyAction, type BillTo,
+  type Invoice, type LineItem, type MoneyData,
 } from './lib'
 
 export function InvoicesTab({ data: d }: { data: MoneyData }) {
@@ -50,43 +50,76 @@ export function InvoicesTab({ data: d }: { data: MoneyData }) {
           </Empty>}
       </Card>
       <NewInvoiceDialog d={d} open={creating} onClose={() => setCreating(false)} onCreated={id => { setCreating(false); setOpenId(id) }} />
-      {open && <InvoiceDrawer key={`${open.id}:${open.updated}`} d={d} inv={open} onClose={() => setOpenId(null)} />}
+      {open && <InvoiceDrawer key={`${open.id}:${open.updated}`} d={d} inv={open} onClose={() => setOpenId(null)} onSwitch={setOpenId} />}
     </>
   )
 }
 
 /* ---------- New invoice ---------- */
 function NewInvoiceDialog({ d, open, onClose, onCreated }: { d: MoneyData; open: boolean; onClose: () => void; onCreated: (id: string) => void }) {
+  const ui = useUI()
+  const lastCurrency = d.invoices[0]?.currency || 'USD'
   const [project, setProject] = useState('')
-  const [currency, setCurrency] = useState(d.invoices[0]?.currency || 'USD')
+  const [currency, setCurrency] = useState(lastCurrency)
   const [fill, setFill] = useState({ time: true, rate: '', agents: false, agent_rate: '', done_tasks: false, opportunity_amount: true })
-  const create = useMoneyAction<Invoice>(r => onCreated(r.id), 'Draft invoice created')
-  const opp = d.opportunities.find(o => o.project === project && o.status === 'won')
+  const [allowBoth, setAllowBoth] = useState(false)
+  const create = useMoneyAction<Invoice & { prefill_left_out?: number }>(r => {
+    if (r.prefill_left_out) ui.toast(`${r.prefill_left_out} time entries didn't fit on this invoice — they stay uninvoiced.`, 'bad')
+    onCreated(r.id)
+  }, 'Draft invoice created')
+  const wonLead = (pid: string) => d.opportunities.find(o => o.project === pid && o.status === 'won' && !!o.amount)
+  const opp = wonLead(project)
+  const usePrice = !!opp && fill.opportunity_amount
+  const both = usePrice && fill.time
+  const askCurrency = usePrice && !opp.currency            // the lead doesn't say: the founder picks it
   const agentSec = d.agent_time[project]?.seconds ?? 0
+  const pickProject = (pid: string) => {
+    const o = wonLead(pid)
+    setProject(pid)
+    setAllowBoth(false)
+    setFill(f => ({ ...f, opportunity_amount: true, time: !o }))   // an agreed price: logged time starts OFF
+    setCurrency(o ? o.currency : lastCurrency)
+  }
+  const currencyOk = /^[A-Z]{3}$/.test(currency)
+  const mismatch = usePrice && !!opp.currency && currency !== opp.currency
   return (
     <Dialog open={open} onClose={onClose} title="New invoice"
       footer={<>
         <Button onClick={onClose}>Cancel</Button>
-        <Button variant="primary" loading={create.isPending} onClick={() => create.mutate({
+        <Button variant="primary" loading={create.isPending} disabled={!currencyOk || mismatch || (both && !allowBoth)} onClick={() => create.mutate({
           action: 'invoice_create', invoice: { project, currency },
-          prefill: project ? { ...fill, opportunity_amount: !!opp && fill.opportunity_amount } : undefined,
+          prefill: project ? {
+            ...fill, opportunity_amount: usePrice, allow_both: both && allowBoth,
+            ...(askCurrency ? { opportunity_currency: currency } : {}),
+          } : undefined,
         })}>Create draft</Button>
       </>}>
       <div className="space-y-3">
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="Project" hint="Leave empty for a blank invoice">
-            <Select value={project} onChange={e => setProject(e.target.value)}>
+            <Select value={project} onChange={e => pickProject(e.target.value)}>
               <option value="">Blank invoice</option>
               {d.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
             </Select>
           </Field>
-          <Field label="Currency"><Input maxLength={3} value={currency} onChange={e => setCurrency(e.target.value.toUpperCase())} /></Field>
+          <Field label={askCurrency ? 'Currency of the agreed price' : 'Currency'}
+            hint={askCurrency ? `The lead doesn't say which currency ${opp.amount} is in — pick it (e.g. USD). It's remembered on the lead.`
+              : usePrice ? `The agreed price is in ${opp.currency}; one invoice has one currency.` : undefined}>
+            <Input maxLength={3} placeholder="USD" value={currency} onChange={e => setCurrency(e.target.value.toUpperCase())} />
+          </Field>
         </div>
+        {mismatch && <p className="text-[12.5px] text-bad">The agreed price is in {opp.currency}. Use {opp.currency}, or untick the agreed price.</p>}
         {project && (
           <div className="space-y-2 border border-line bg-sunken/50 p-3 text-[13px]">
             <div className="text-[12px] font-medium">Prefill line items</div>
-            {opp && <Check label={`Agreed price from ${opp.title}${opp.amount ? ` (${opp.amount})` : ''}`} value={fill.opportunity_amount} onChange={v => setFill({ ...fill, opportunity_amount: v })} />}
-            <Check label="My billable time not yet invoiced" value={fill.time} onChange={v => setFill({ ...fill, time: v })} />
+            {opp && <Check label={`Agreed price from ${opp.title} (${opp.amount}${opp.currency ? ` ${opp.currency}` : ''})`} value={fill.opportunity_amount} onChange={v => { setFill({ ...fill, opportunity_amount: v }); setAllowBoth(false) }} />}
+            <Check label="My billable time not yet invoiced (one line per day)" value={fill.time} onChange={v => { setFill({ ...fill, time: v }); setAllowBoth(false) }} />
+            {both && (
+              <div className="ml-6 space-y-1.5 border border-bad/40 bg-bad/5 p-2 text-[12.5px]">
+                <p>The agreed price usually covers this work — ticking both bills the client twice.</p>
+                <Check label="Yes, bill the agreed price and my logged time" value={allowBoth} onChange={setAllowBoth} />
+              </div>
+            )}
             {fill.time && <div className="ml-6 max-w-[220px]"><Input placeholder="Default rate / hour" inputMode="decimal" value={fill.rate} onChange={e => setFill({ ...fill, rate: e.target.value })} /></div>}
             <Check label={`Agent run time (${(agentSec / 3600).toFixed(1)}h measured)`} value={fill.agents} onChange={v => setFill({ ...fill, agents: v })} />
             {fill.agents && <div className="ml-6 max-w-[220px]"><Input placeholder="Rate / agent hour" inputMode="decimal" value={fill.agent_rate} onChange={e => setFill({ ...fill, agent_rate: e.target.value })} /></div>}
@@ -105,19 +138,32 @@ function Check({ label, value, onChange }: { label: string; value: boolean; onCh
 }
 
 /* ---------- Editor drawer ---------- */
-function InvoiceDrawer({ d, inv, onClose }: { d: MoneyData; inv: Invoice; onClose: () => void }) {
+function InvoiceDrawer({ d, inv, onClose, onSwitch }: { d: MoneyData; inv: Invoice; onClose: () => void; onSwitch: (id: string) => void }) {
   const ui = useUI()
   const [billTo, setBillTo] = useState<BillTo>(inv.bill_to)
   const [items, setItems] = useState<LineItem[]>(inv.items)
   const [f, setF] = useState({ currency: inv.currency, tax_pct: inv.tax_pct, issued: inv.issued, due: inv.due, notes: inv.notes, payment_link: inv.payment_link })
   const [paying, setPaying] = useState(false)
+  const [blocked, setBlocked] = useState<null | 'html' | 'md'>(null)
   const draft = inv.status === 'draft'
   const save = useMoneyAction(undefined, 'Invoice saved')
   const status = useMoneyAction<Invoice>(r => ui.toast(`${r.id} is ${r.status}`))
+  const reissue = useMoneyAction<Invoice>(r => { ui.toast(`${inv.id} voided — ${r.id} is a new draft with the same lines`); onSwitch(r.id) })
+  const printable = (format: 'html' | 'md') => openPrintable(inv.id, format).then(r => {
+    if (r === 'blocked') { setBlocked(format); ui.toast('Your browser blocked the popup — use "Download" below instead.', 'bad') }
+  }).catch(e => ui.toast((e as Error).message, 'bad'))
+  const download = (format: 'html' | 'md') => downloadPrintable(inv.id, format).then(() => setBlocked(null)).catch(e => ui.toast((e as Error).message, 'bad'))
   const t = calcTotals(items, f.tax_pct)
   const dirty = JSON.stringify({ billTo, items, f }) !== JSON.stringify({ billTo: inv.bill_to, items: inv.items, f: { currency: inv.currency, tax_pct: inv.tax_pct, issued: inv.issued, due: inv.due, notes: inv.notes, payment_link: inv.payment_link } })
   const saveBody = draft ? { bill_to: billTo, items, ...f } : { notes: f.notes, payment_link: f.payment_link, ...(inv.status === 'sent' ? { due: f.due } : {}) }
   const setItem = (i: number, patch: Partial<LineItem>) => setItems(items.map((x, j) => j === i ? { ...x, ...patch } : x))
+  // editing a time line's quantity makes it a plain line (qty × unit price)
+  const setQty = (i: number, q: string) => setItems(items.map((x, j) => {
+    if (j !== i) return x
+    const { minutes: _m, ...rest } = x
+    void _m
+    return { ...rest, qty: q }
+  }))
   const go = (s: string, extra: Record<string, unknown> = {}) => status.mutate({ action: 'invoice_status', id: inv.id, status: s, ...extra })
 
   return (
@@ -125,17 +171,23 @@ function InvoiceDrawer({ d, inv, onClose }: { d: MoneyData; inv: Invoice; onClos
       sub={<span className="flex items-center gap-2"><Badge tone={inv.overdue ? 'bad' : STATUS_TONE[inv.status]}>{inv.overdue ? 'overdue' : inv.status}</Badge>
         {inv.paid_on && <span>paid {inv.paid_on}</span>}{inv.project && <span>· {d.projects.find(p => p.id === inv.project)?.name || inv.project}</span>}</span>}
       footer={<>
-        <Button icon={<ExternalLink className="size-4" />} onClick={() => openPrintable(inv.id).catch(e => ui.toast((e as Error).message, 'bad'))}>Open printable</Button>
-        <Button onClick={() => openPrintable(inv.id, 'md').catch(e => ui.toast((e as Error).message, 'bad'))}>Markdown</Button>
+        <Button icon={<ExternalLink className="size-4" />} onClick={() => printable('html')}>Open printable</Button>
+        <Button onClick={() => printable('md')}>Markdown</Button>
         <div className="flex-1" />
         {inv.status !== 'paid' && inv.status !== 'void' && (
           <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={() => save.mutate({ action: 'invoice_update', id: inv.id, invoice: saveBody })}>Save</Button>
         )}
       </>}>
       <div className="space-y-5">
+        {blocked && (
+          <div className="flex flex-wrap items-center gap-2 border border-line bg-sunken/50 px-3 py-2 text-[12.5px]">
+            <span className="flex-1">The popup was blocked. Download the invoice instead and open it from your downloads.</span>
+            <Button size="sm" icon={<Download className="size-3.5" />} onClick={() => download(blocked)}>Download {blocked === 'md' ? 'Markdown' : 'HTML'}</Button>
+          </div>
+        )}
         {!draft && inv.status !== 'void' && inv.status !== 'paid' && (
           <p className="border border-line bg-sunken/50 px-3 py-2 text-[12.5px] text-muted">
-            Sent invoices keep the numbers the client saw. Move it back to draft to change line items.
+            Sent invoices keep the numbers the client saw. To change line items, void it and reissue — a new draft with a new number.
           </p>
         )}
         <section className="grid gap-3 sm:grid-cols-2">
@@ -160,9 +212,9 @@ function InvoiceDrawer({ d, inv, onClose }: { d: MoneyData; inv: Invoice; onClos
             {items.length ? items.map((it, i) => (
               <div key={i} className="grid grid-cols-[1fr_70px_100px_100px_32px] items-center gap-2 border-b border-line px-2 py-1.5 last:border-0">
                 <Input disabled={!draft} className="h-8" value={it.description} onChange={e => setItem(i, { description: e.target.value })} />
-                <Input disabled={!draft} className="h-8 text-right" inputMode="decimal" value={it.qty} onChange={e => setItem(i, { qty: e.target.value })} />
+                <Input disabled={!draft} className="h-8 text-right" inputMode="decimal" title={it.minutes ? `${it.minutes} minutes` : undefined} value={draft ? it.qty : fmtQty(it.qty)} onChange={e => setQty(i, e.target.value)} />
                 <Input disabled={!draft} className="h-8 text-right" inputMode="decimal" value={it.unit_price} onChange={e => setItem(i, { unit_price: e.target.value })} />
-                <span className="text-right font-mono text-[12.5px] tabular-nums">{((Number(it.qty) || 0) * (Number(it.unit_price) || 0)).toFixed(2)}</span>
+                <span className="text-right font-mono text-[12.5px] tabular-nums">{lineAmount(it).toFixed(2)}</span>
                 {draft ? <IconButton label="Remove line" onClick={() => setItems(items.filter((_, j) => j !== i))}><Trash2 className="size-3.5" /></IconButton> : <span />}
               </div>
             )) : <div className="px-3 py-4 text-center text-[12.5px] text-faint">No line items yet.</div>}
@@ -190,13 +242,23 @@ function InvoiceDrawer({ d, inv, onClose }: { d: MoneyData; inv: Invoice; onClos
 
         <section className="flex flex-wrap gap-2 border-t border-line pt-4">
           {inv.status === 'draft' && <Button disabled={dirty} title={dirty ? 'Save first' : undefined} loading={status.isPending} onClick={() => go('sent')}>I sent it</Button>}
-          {inv.status === 'sent' && <Button onClick={() => go('draft')} loading={status.isPending}>Back to draft</Button>}
+          {inv.status === 'sent' && <Button loading={reissue.isPending} onClick={() => {
+            if (window.confirm(`Void ${inv.id} and start a new draft with the same lines? ${inv.id} stays void (tell the client it's replaced).`)) reissue.mutate({ action: 'invoice_reissue', id: inv.id })
+          }}>Void and reissue</Button>}
           {(inv.status === 'draft' || inv.status === 'sent') && <>
             <Button variant="ok" disabled={dirty} onClick={() => setPaying(true)}>Mark paid</Button>
             <Button variant="danger" loading={status.isPending} onClick={() => { if (window.confirm(`Void ${inv.id}? It can't be reopened.`)) go('void') }}>Void</Button>
           </>}
-          {inv.status === 'paid' && <p className="text-[12.5px] text-muted">Paid on {inv.paid_on}. The payout is in Earnings.</p>}
-          {inv.status === 'void' && <p className="text-[12.5px] text-muted">Void. Its logged time can be invoiced again.</p>}
+          {inv.status === 'paid' && <>
+            <p className="flex-1 self-center text-[12.5px] text-muted">Paid on {inv.paid_on}. The payout is in Earnings.</p>
+            <Button loading={status.isPending} onClick={() => {
+              if (window.confirm(`Undo paid on ${inv.id}? It goes back to sent and its payout of ${fmtMoney(inv.totals.total, inv.currency)} is removed from Earnings.`)) go('sent')
+            }}>Undo paid</Button>
+          </>}
+          {inv.status === 'void' && <p className="text-[12.5px] text-muted">
+            Void.{inv.replaced_by ? <> Replaced by <button className="font-mono underline" onClick={() => onSwitch(inv.replaced_by!)}>{inv.replaced_by}</button>.</> : ' Its logged time can be invoiced again.'}
+          </p>}
+          {inv.replaces && <p className="text-[12.5px] text-muted">Reissue of {inv.replaces}.</p>}
         </section>
       </div>
       <PaidDialog d={d} open={paying} inv={inv} onClose={() => setPaying(false)} onConfirm={(paid_on, platform) => { setPaying(false); go('paid', { paid_on, platform }) }} />
@@ -217,7 +279,7 @@ function PaidDialog({ d, open, inv, onClose, onConfirm }: {
   return (
     <Dialog open={open} onClose={onClose} title={`Mark ${inv.id} paid`}
       footer={<><Button onClick={onClose}>Cancel</Button><Button variant="ok" onClick={() => onConfirm(paidOn, platform)}>Mark paid</Button></>}>
-      <p className="mb-3 text-[13px] text-muted">Records the payment you received and adds one payout of {fmtMoney(inv.totals.total, inv.currency)} to Earnings. Paid is final.</p>
+      <p className="mb-3 text-[13px] text-muted">Records the payment you received and adds one payout of {fmtMoney(inv.totals.total, inv.currency)} to Earnings. "Undo paid" removes it again.</p>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Paid on"><Input type="date" value={paidOn} onChange={e => setPaidOn(e.target.value)} /></Field>
         <Field label="Paid through">

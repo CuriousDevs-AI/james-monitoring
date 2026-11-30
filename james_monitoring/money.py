@@ -7,6 +7,13 @@ Rules:
     what they did. A paid invoice adds exactly one payout to the ledger.
   * Agent time is read from the tasks' measured run time (`spent_sec`) per project — shown separately, and billed only
     when the founder includes it in an invoice.
+  * Time lines carry their minutes, so the billed amount is minutes x rate / 60 exactly, rounded to cents once.
+  * One invoice, one currency: a line that knows its currency (the agreed price of a won lead) must match it.
+  * Sent invoices never go back to draft (the number is what the client saw) — void and reissue instead.
+    "Undo paid" (paid → sent) removes exactly the payout that marking it paid added.
+  * Archive note: financial records are never deleted automatically. money.json keeps every row; the console
+    shows the latest rows (totals always count all of them). To archive, copy .jm/money.json somewhere safe —
+    trimming it by hand would change all-time earnings.
 """
 from __future__ import annotations
 
@@ -23,9 +30,11 @@ from pathlib import Path
 from .fileio import atomic_write, path_lock
 
 CENT = Decimal("0.01")
+Q4 = Decimal("0.0001")
 INVOICE_STATUSES = ("draft", "sent", "paid", "void")
-# which status may follow which (paid and void are final)
-TRANSITIONS = {"draft": {"sent", "paid", "void"}, "sent": {"paid", "void", "draft"}, "paid": set(), "void": set()}
+# which status may follow which. sent → draft is not allowed (void and reissue); paid → sent is "undo paid";
+# void is final.
+TRANSITIONS = {"draft": {"sent", "paid", "void"}, "sent": {"paid", "void"}, "paid": {"sent"}, "void": set()}
 LEDGER_KINDS = ("payout", "fee", "refund")
 MAX_ITEMS = 100
 
@@ -35,8 +44,8 @@ class MoneyError(ValueError):
 
 
 # -- validation ------------------------------------------------------------------------------
-def money(v, what: str = "Amount") -> Decimal:
-    """A non-negative amount, rounded half-up to cents."""
+def money(v, what: str = "Amount", places: Decimal = CENT) -> Decimal:
+    """A non-negative amount, rounded half-up to cents (or `places`)."""
     try:
         d = Decimal(str(v if v not in (None, "") else "0").strip())
     except (InvalidOperation, ValueError):
@@ -45,11 +54,12 @@ def money(v, what: str = "Amount") -> Decimal:
         raise MoneyError(f"{what} can't be negative.")
     if d > Decimal("1000000000"):
         raise MoneyError(f"{what} is too large.")
-    return d.quantize(CENT, rounding=ROUND_HALF_UP)
+    return d.quantize(places, rounding=ROUND_HALF_UP)
 
 
 def qty(v) -> Decimal:
-    return money(v, "Quantity")
+    """Quantities keep 4 decimals (50 minutes = 0.8333 h); amounts still round to cents."""
+    return money(v, "Quantity", Q4)
 
 
 def pct(v) -> Decimal:
@@ -102,6 +112,45 @@ def s2(d: Decimal) -> str:
     return str(d.quantize(CENT, rounding=ROUND_HALF_UP))
 
 
+def s4(d: Decimal) -> str:
+    return str(d.quantize(Q4, rounding=ROUND_HALF_UP))
+
+
+def hours_of(minutes: int) -> str:
+    return s4(Decimal(minutes) / 60)
+
+
+def fmt_qty(q: str) -> str:
+    """2.5000 → 2.50, 0.8333 → 0.8333 (two decimals unless more are needed)."""
+    d = Decimal(str(q or "0"))
+    return s2(d) if d == d.quantize(CENT) else format(d.normalize(), "f")
+
+
+ISO_CODES = frozenset("USD EUR GBP INR CAD AUD NZD JPY CHF SEK NOK DKK PLN CZK SGD HKD AED ZAR BRL MXN".split())
+_SYMBOLS = (("AU$", "AUD"), ("CA$", "CAD"), ("US$", "USD"), ("NZ$", "NZD"), ("A$", "AUD"), ("C$", "CAD"),
+            ("€", "EUR"), ("£", "GBP"), ("₹", "INR"), ("¥", "JPY"))
+
+
+def lead_currency(o: dict) -> str:
+    """The currency of a lead's agreed price when it is unambiguous: an explicit `currency`, else an ISO code or an
+    unambiguous symbol in its price/budget text. A bare "$" is ambiguous (USD, CAD, AUD…) → "" (ask the founder)."""
+    c = str(o.get("currency") or "").strip().upper()
+    if re.fullmatch(r"[A-Z]{3}", c):
+        return c
+    found: set[str] = set()
+    for field in ("price", "budget"):
+        t = str(o.get(field) or "")
+        found |= {m for m in re.findall(r"(?<![A-Za-z])([A-Za-z]{3})(?![A-Za-z])", t) if m.upper() == m
+                  and m in ISO_CODES}
+        for sym, code in _SYMBOLS:
+            if sym in t:
+                found.add(code)
+                t = t.replace(sym, " ")
+        if "$" in t:                                  # a bare "$" could be any dollar
+            found.add("$")
+    return found.pop() if len(found) == 1 and "$" not in found else ""
+
+
 # -- totals ----------------------------------------------------------------------------------
 def clean_items(items) -> list[dict]:
     if not isinstance(items, list):
@@ -115,21 +164,48 @@ def clean_items(items) -> list[dict]:
         desc = text(it.get("description"), 500)
         if not desc:
             raise MoneyError("Each line item needs a description.")
-        out.append({"description": desc, "qty": s2(qty(it.get("qty", 1))),
-                    "unit_price": s2(money(it.get("unit_price"), "Unit price"))})
+        row = {"description": desc, "qty": s4(qty(it.get("qty", 1))),
+               "unit_price": s2(money(it.get("unit_price"), "Unit price"))}
+        mins = it.get("minutes")
+        if mins not in (None, "", 0):             # a time line: kept only while its qty still matches the minutes
+            try:
+                mins = int(mins)
+            except (TypeError, ValueError):
+                raise MoneyError("Minutes must be a whole number.") from None
+            if 0 < mins <= 1_000_000 and hours_of(mins) == row["qty"]:
+                row["minutes"] = mins
+        if it.get("currency"):
+            row["currency"] = currency(it["currency"])
+        out.append(row)
     return out
 
 
+def check_currency(inv: dict) -> None:
+    """One invoice, one currency."""
+    other = sorted({i["currency"] for i in inv.get("items") or [] if i.get("currency")} - {inv["currency"]})
+    if other:
+        raise MoneyError(f"This invoice is in {inv['currency']} but a line is in {', '.join(other)} — one invoice "
+                         f"has one currency. Set the invoice currency to {other[0]}, or remove that line.")
+
+
+def item_amount(i: dict) -> Decimal:
+    """A line's amount in cents: minutes × rate / 60 for time lines (exact), else qty × unit price."""
+    if i.get("minutes"):
+        raw = Decimal(int(i["minutes"])) * Decimal(i["unit_price"]) / 60
+    else:
+        raw = Decimal(i["qty"]) * Decimal(i["unit_price"])
+    return raw.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
 def totals(inv: dict) -> dict:
-    """Subtotal = Σ round(qty × unit price); tax = round(subtotal × tax%); all half-up to cents."""
-    sub = sum((((Decimal(i["qty"]) * Decimal(i["unit_price"])).quantize(CENT, rounding=ROUND_HALF_UP))
-               for i in inv.get("items") or []), Decimal("0"))
+    """Subtotal = Σ round(line amount); tax = round(subtotal × tax%); all half-up to cents."""
+    sub = sum((item_amount(i) for i in inv.get("items") or []), Decimal("0"))
     tax = (sub * Decimal(str(inv.get("tax_pct") or "0")) / 100).quantize(CENT, rounding=ROUND_HALF_UP)
     return {"subtotal": s2(sub), "tax": s2(tax), "total": s2(sub + tax)}
 
 
 def line_amount(i: dict) -> str:
-    return s2(Decimal(i["qty"]) * Decimal(i["unit_price"]))
+    return s2(item_amount(i))
 
 
 # -- agent time ------------------------------------------------------------------------------
@@ -227,13 +303,9 @@ class MoneyStore:
                "notes": text(fields.get("notes"), 2000), "status": "draft", "issued": issued, "due": due,
                "paid_on": "", "payment_link": https_url(fields.get("payment_link")), "ledger_id": "",
                "created": int(time.time()), "updated": int(time.time())}
+        check_currency(inv)
         with self._txn() as d:
-            year = issued[:4]
-            n = max(int(d["seq"].get(year, 0)),
-                    max((int(i["id"].rsplit("-", 1)[1]) for i in d["invoices"] if i["id"].startswith(f"INV-{year}-")),
-                        default=0)) + 1
-            d["seq"][year] = n
-            inv["id"] = f"INV-{year}-{n:03d}"
+            inv["id"] = _next_id(d, issued[:4])
             for tid in time_ids or []:
                 e = _find(d["time"], tid, "time entry")
                 if e.get("invoice"):
@@ -250,7 +322,7 @@ class MoneyStore:
                 allowed = {"notes", "payment_link"} | ({"due"} if inv["status"] == "sent" else set())
                 if set(fields) - allowed:
                     raise MoneyError(f"{iid} is {inv['status']} — only notes and the payment link can change. "
-                                     "Move it back to draft to edit it.")
+                                     "To change the numbers, void it and reissue a new invoice.")
             if "bill_to" in fields:
                 inv["bill_to"] = _bill_to(fields["bill_to"])
             if "currency" in fields:
@@ -273,11 +345,35 @@ class MoneyStore:
                 inv["opportunity"] = ident(fields["opportunity"])
             if inv["due"] < inv["issued"]:
                 raise MoneyError("The due date can't be before the issue date.")
+            check_currency(inv)
             inv["updated"] = int(time.time())
             return inv
 
+    def invoice_reissue(self, iid: str, issued: str) -> tuple[dict, dict]:
+        """Void a sent invoice and copy its lines into a new draft (a new number). Its logged time moves to the new
+        draft, so it stays billed exactly once."""
+        issued = iso_date(issued, "Issue date")
+        with self._txn() as d:
+            old = _find(d["invoices"], iid, "invoice")
+            if old["status"] != "sent":
+                raise MoneyError(f"{iid} is {old['status']} — only a sent invoice is voided and reissued.")
+            due = max(old["due"], issued)
+            new = {k: json.loads(json.dumps(old[k])) for k in
+                   ("project", "opportunity", "bill_to", "currency", "items", "tax_pct", "notes", "payment_link")}
+            new.update({"status": "draft", "issued": issued, "due": due, "paid_on": "", "ledger_id": "",
+                        "replaces": iid, "created": int(time.time()), "updated": int(time.time()),
+                        "id": _next_id(d, issued[:4])})
+            new["time_ids"] = [e["id"] for e in d["time"] if e.get("invoice") == iid]
+            for e in d["time"]:
+                if e.get("invoice") == iid:
+                    e["invoice"] = new["id"]
+            old["status"], old["replaced_by"], old["updated"] = "void", new["id"], int(time.time())
+            d["invoices"].append(new)
+            return old, new
+
     def invoice_status(self, iid: str, status: str, paid_on: str = "", platform: str = "direct") -> dict:
-        """draft → sent → paid (or void). Paid adds one payout to the ledger; void frees its logged time."""
+        """draft → sent → paid (or void). Paid adds one payout to the ledger; void frees its logged time;
+        paid → sent ("undo paid") removes exactly that payout. The removed ledger id is kept in `undone_ledger_id`."""
         if status not in INVOICE_STATUSES:
             raise MoneyError("Unknown invoice status.")
         with self._txn() as d:
@@ -297,6 +393,13 @@ class MoneyStore:
                          "kind": "payout", "note": f"Invoice {iid} paid", "invoice": iid, "created": int(time.time())}
                     d["ledger"].append(e)
                     inv["ledger_id"] = e["id"]
+            if inv["status"] == "paid" and status == "sent":        # undo paid
+                lid = inv.get("ledger_id") or ""
+                linked = [e for e in d["ledger"] if lid and e.get("id") == lid and e.get("invoice") == iid]
+                for e in linked:
+                    d["ledger"].remove(e)
+                inv["undone_ledger_id"] = linked[0]["id"] if linked else ""
+                inv["ledger_id"], inv["paid_on"] = "", ""
             if status == "void":
                 for e in d["time"]:
                     if e.get("invoice") == iid:
@@ -398,6 +501,14 @@ def _bill_to(b) -> dict:
     return {"name": text(b.get("name"), 200), "email": email, "address": text(b.get("address"), 1000)}
 
 
+def _next_id(d: dict, year: str) -> str:
+    n = max(int(d["seq"].get(year, 0)),
+            max((int(i["id"].rsplit("-", 1)[1]) for i in d["invoices"] if i["id"].startswith(f"INV-{year}-")),
+                default=0)) + 1
+    d["seq"][year] = n
+    return f"INV-{year}-{n:03d}"
+
+
 def _find(rows: list[dict], i: str, what: str) -> dict:
     for r in rows:
         if r.get("id") == i:
@@ -428,32 +539,47 @@ class _Txn:
 
 # -- prefill ---------------------------------------------------------------------------------
 def prefill_items(data: dict, tasks, project: str, *, use_time: bool = True, rate=None, include_agents: bool = False,
-                  agent_rate=None, done_tasks: bool = False, fixed: tuple[str, object] | None = None
-                  ) -> tuple[list[dict], list[str]]:
-    """Line items for a project invoice, and the human time entries they bill (so they aren't billed twice)."""
-    items, time_ids = [], []
+                  agent_rate=None, done_tasks: bool = False, fixed: tuple | None = None,
+                  limit: int = MAX_ITEMS) -> tuple[list[dict], list[str], int]:
+    """Line items for a project invoice, the human time entries they bill (so they aren't billed twice), and how
+    many uninvoiced time entries didn't fit. Time is grouped per day and rate (one line each), carries its minutes
+    (exact amount), and only the entries on lines that were actually included are returned for marking.
+    `fixed` is (description, amount[, currency])."""
+    rows: list[tuple[dict, list[str]]] = []
     if fixed and fixed[1] not in (None, "", 0):
-        items.append({"description": fixed[0], "qty": "1.00", "unit_price": s2(money(fixed[1]))})
+        row = {"description": fixed[0], "qty": "1.0000", "unit_price": s2(money(fixed[1]))}
+        if len(fixed) > 2 and fixed[2]:
+            row["currency"] = currency(fixed[2])
+        rows.append((row, []))
     if use_time:
         default = money(rate, "Rate") if rate not in (None, "") else Decimal(0)
-        for e in sorted(data["time"], key=lambda x: x["date"]):
+        groups: dict[tuple[str, str], dict] = {}
+        for e in sorted(data["time"], key=lambda x: (x["date"], x.get("created", 0))):
             if e["project"] != project or not e["billable"] or e.get("invoice"):
                 continue
-            hrs = (Decimal(e["minutes"]) / 60).quantize(CENT, rounding=ROUND_HALF_UP)
-            items.append({"description": f"{e['date']} — {e['note'] or 'Work'}", "qty": s2(hrs),
-                          "unit_price": s2(Decimal(e["rate"]) if e.get("rate") else default)})
-            time_ids.append(e["id"])
+            r = s2(Decimal(e["rate"]) if e.get("rate") else default)
+            g = groups.setdefault((e["date"], r), {"minutes": 0, "notes": [], "ids": []})
+            g["minutes"] += int(e["minutes"])
+            note = e["note"] or "Work"
+            if note not in g["notes"]:
+                g["notes"].append(note)
+            g["ids"].append(e["id"])
+        for (day, r), g in groups.items():
+            rows.append(({"description": f"{day} — {'; '.join(g['notes'])}"[:500], "qty": hours_of(g["minutes"]),
+                          "unit_price": r, "minutes": g["minutes"]}, g["ids"]))
     if include_agents:
         sec = agent_time([t for t in tasks if t.project == project]).get(project, {}).get("seconds", 0)
         if sec:
-            hrs = (Decimal(sec) / 3600).quantize(CENT, rounding=ROUND_HALF_UP)
-            items.append({"description": "AI teammates' run time (measured)", "qty": s2(hrs),
-                          "unit_price": s2(money(agent_rate, "Agent rate"))})
+            rows.append(({"description": "AI teammates' run time (measured)", "qty": s4(Decimal(sec) / 3600),
+                          "unit_price": s2(money(agent_rate, "Agent rate"))}, []))
     if done_tasks:
         for t in tasks:
             if t.project == project and t.status == "done":
-                items.append({"description": f"Delivered: {t.title}"[:500], "qty": "1.00", "unit_price": "0.00"})
-    return items[:MAX_ITEMS], time_ids
+                rows.append(({"description": f"Delivered: {t.title}"[:500], "qty": "1.0000", "unit_price": "0.00"},
+                             []))
+    kept = rows[:max(0, limit)]
+    left_out = sum(len(ids) for _, ids in rows[len(kept):])
+    return [r for r, _ in kept], [i for _, ids in kept for i in ids], left_out
 
 
 # -- rendering -------------------------------------------------------------------------------
@@ -467,7 +593,7 @@ def to_markdown(inv: dict, company: str) -> str:
     lines += ["", "| Description | Qty | Unit price | Amount |", "|---|---:|---:|---:|"]
     for i in inv["items"]:
         desc = i["description"].replace("|", "\\|").replace("\n", " ")
-        lines.append(f"| {desc} | {i['qty']} | {i['unit_price']} {c} | {line_amount(i)} {c} |")
+        lines.append(f"| {desc} | {fmt_qty(i['qty'])} | {i['unit_price']} {c} | {line_amount(i)} {c} |")
     lines += ["", f"Subtotal: {t['subtotal']} {c}  ", f"Tax ({inv['tax_pct']}%): {t['tax']} {c}  ",
               f"**Total: {t['total']} {c}**"]
     if inv.get("payment_link"):
@@ -481,7 +607,7 @@ def to_html(inv: dict, company: str) -> str:
     e = lambda s: html.escape(str(s or ""), quote=True)  # noqa: E731
     t, c = totals(inv), e(inv["currency"])
     b = inv["bill_to"]
-    rows = "".join(f"<tr><td>{e(i['description'])}</td><td class=n>{e(i['qty'])}</td>"
+    rows = "".join(f"<tr><td>{e(i['description'])}</td><td class=n>{e(fmt_qty(i['qty']))}</td>"
                    f"<td class=n>{e(i['unit_price'])}</td><td class=n>{e(line_amount(i))}</td></tr>"
                    for i in inv["items"])
     pay = (f'<p class=pay>Pay online: <a href="{e(inv["payment_link"])}" rel="noopener noreferrer">'

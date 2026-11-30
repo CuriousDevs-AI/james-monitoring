@@ -1171,8 +1171,12 @@ class App:
         from .money import MoneyStore
         return MoneyStore(self.rt.ws.root)
 
-    def money_state(self) -> dict:
-        from .money import agent_time, totals
+    MONEY_ROWS = 200      # latest time entries / ledger rows shown; totals always count every row
+
+    def money_state(self, all_rows: bool = False) -> dict:
+        """Everything the Money page shows. Time and ledger are the latest MONEY_ROWS rows unless `all_rows`; the
+        summary is computed over all rows. Financial records are never trimmed or deleted automatically."""
+        from .money import agent_time, lead_currency, totals
         from .opportunities import PLATFORMS
         store, cfg = self._money(), self.rt.cfg
         d = store.data()
@@ -1184,14 +1188,18 @@ class App:
             inv["overdue"] = inv["status"] == "sent" and inv["due"] < tday
         try:
             opps = [{"id": o["id"], "title": o.get("title", ""), "platform": o.get("platform", ""),
-                     "status": o.get("status", ""), "project": o.get("project", ""), "amount": o.get("amount")}
+                     "status": o.get("status", ""), "project": o.get("project", ""), "amount": o.get("amount"),
+                     "currency": lead_currency(o)}
                     for o in self._opps().all() if o.get("status") in ("won", "sent", "conversation", "approved")]
         except (OSError, ValueError):
             opps = []
+        time_rows = sorted(d["time"], key=lambda e: (e["date"], e.get("created", 0)), reverse=True)
+        ledger_rows = sorted(d["ledger"], key=lambda e: (e["date"], e.get("created", 0)), reverse=True)
+        cap = None if all_rows else self.MONEY_ROWS
         return {"summary": store.summary(today(cfg.timezone), agents),
                 "invoices": invoices,
-                "time": sorted(d["time"], key=lambda e: (e["date"], e.get("created", 0)), reverse=True),
-                "ledger": sorted(d["ledger"], key=lambda e: (e["date"], e.get("created", 0)), reverse=True),
+                "time": time_rows[:cap], "ledger": ledger_rows[:cap],
+                "counts": {"time": len(time_rows), "ledger": len(ledger_rows), "shown_limit": cap or 0},
                 "agent_time": agents,
                 "projects": [{"id": pid, "name": p.name or pid, "status": p.status}
                              for pid, p in cfg.projects.items()],
@@ -1212,7 +1220,7 @@ class App:
 
     def money_post(self, b: dict, user: dict | None = None) -> dict:
         """Time, invoices and the earnings ledger. Records only — Foundry never contacts a client or moves money."""
-        from .money import MoneyError, prefill_items
+        from .money import MAX_ITEMS, MoneyError, currency, lead_currency, prefill_items
         from .opportunities import PLATFORMS, OppError
         user = user or self.owner_user()
         if user.get("role") != "owner":
@@ -1242,6 +1250,7 @@ class App:
                 pid = project_ok(fields.get("project") or b.get("project"))
                 fields["project"] = pid
                 time_ids: list[str] = []
+                left_out = 0
                 fill = b.get("prefill") or {}
                 if pid and isinstance(fill, dict) and fill:
                     fixed = None
@@ -1252,17 +1261,38 @@ class App:
                     if opp_id and fill.get("opportunity_amount"):
                         try:
                             o = self._opps().get(opp_id)
-                            fixed = (f"{o.get('title') or cfg.projects[pid].name} — agreed price", o.get("amount"))
                         except OppError:
-                            fixed = None
-                    items, time_ids = prefill_items(
-                        store.data(), self.rt.tasks.all(), pid, use_time=fill.get("time", True) is not False,
+                            o = None
+                        if o and o.get("amount") not in (None, "", 0):
+                            cur = lead_currency(o)
+                            if not cur:                  # unknown: the founder says which, and the lead remembers it
+                                if not fill.get("opportunity_currency"):
+                                    raise MoneyError("Which currency was the agreed price in? Pick it, then create "
+                                                     "the invoice.")
+                                cur = currency(fill["opportunity_currency"])
+                                self._opps().update(opp_id, note=f"agreed price currency set to {cur}", currency=cur)
+                            if not fields.get("currency"):
+                                fields["currency"] = cur
+                            elif currency(fields["currency"]) != cur:
+                                raise MoneyError(f"The agreed price is in {cur} but this invoice is in "
+                                                 f"{currency(fields['currency'])} — one invoice has one currency. "
+                                                 f"Use {cur}, or leave the agreed price off.")
+                            fixed = (f"{o.get('title') or cfg.projects[pid].name} — agreed price", o.get("amount"), cur)
+                    # logged time is on by default only when there's no agreed price
+                    use_time = fill["time"] is not False if "time" in fill else fixed is None
+                    if fixed and use_time and fill.get("allow_both") is not True:
+                        raise MoneyError("The agreed price already covers the work — adding logged time too would "
+                                         "bill it twice. Untick one, or confirm you really mean both.")
+                    items, time_ids, left_out = prefill_items(
+                        store.data(), self.rt.tasks.all(), pid, use_time=use_time,
                         rate=fill.get("rate"), include_agents=fill.get("agents") is True,
-                        agent_rate=fill.get("agent_rate"), done_tasks=fill.get("done_tasks") is True, fixed=fixed)
+                        agent_rate=fill.get("agent_rate"), done_tasks=fill.get("done_tasks") is True, fixed=fixed,
+                        limit=MAX_ITEMS - len(list(fields.get("items") or [])))
                     fields["items"] = list(fields.get("items") or []) + items
                 if not fields.get("issued"):
                     fields["issued"] = tday
-                return store.invoice_create(fields, time_ids)
+                inv = store.invoice_create(fields, time_ids)
+                return {**inv, "prefill_left_out": left_out} if left_out else inv
             iid = str(b.get("id") or "")
             if action == "invoice_update":
                 fields = dict(b.get("invoice") or {})
@@ -1273,8 +1303,19 @@ class App:
                 platform = str(b.get("platform") or "direct")
                 if platform != "direct" and platform not in PLATFORMS:
                     raise MoneyError("Unknown platform.")
-                return store.invoice_status(iid, str(b.get("status") or ""), str(b.get("paid_on") or tday),
-                                            platform)
+                was = store.invoice(iid)["status"] if iid else ""
+                out = store.invoice_status(iid, str(b.get("status") or ""), str(b.get("paid_on") or tday),
+                                           platform)
+                if was == "paid" and out["status"] == "sent":           # ids only, never amounts
+                    self.rt._audit("console", user.get("name", ""), "money undo paid", iid,
+                                   {"invoice": iid, "removed_ledger": out.get("undone_ledger_id", "")},
+                                   via="console")
+                return out
+            if action == "invoice_reissue":
+                old, new = store.invoice_reissue(iid, tday)
+                self.rt._audit("console", user.get("name", ""), "money void and reissue", iid,
+                               {"voided": old["id"], "new_draft": new["id"]}, via="console")
+                return new
             if action in ("ledger_add", "ledger_update"):
                 fields = dict(b.get("entry") or {})
                 if "project" in fields:
@@ -3360,7 +3401,7 @@ def make_handler(app: App, key: str):
                     "/api/vault": lambda: app.vault_state(),
                     "/api/tools": lambda: app.tools_state(),
                     "/api/opportunities": lambda: app.opportunities_state(),
-                    "/api/money": lambda: app.money_state(),
+                    "/api/money": lambda: app.money_state(all_rows=q.get("all") == "1"),
                     "/api/dashboard": lambda: app.dashboard(user),
                     "/api/tasks": lambda: [app._task_json(t) for t in app.rt.tasks.all() if app.can_see_task(user, t)],
                     "/api/task": lambda: app.task_detail(q.get("id", "")),
