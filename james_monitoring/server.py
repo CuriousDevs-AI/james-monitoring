@@ -1118,7 +1118,14 @@ class App:
         for o in items:
             counts[o["status"]] = counts.get(o["status"], 0) + 1
         h = hunter_of(self.rt, p)
-        return {"profile": asdict(p), "items": items[:500], "counts": counts, "drafted_today": store.drafted_today(),
+        shown = items[:500]
+        for o in shown:                                  # is a send attempt stuck as "uncertain"? (UI way out)
+            if o["status"] in ("proposal_pending", "approved") and o.get("ask"):
+                try:
+                    o["ask_execution"] = str(self.rt.asks.get(o["ask"]).execution.get("status") or "")
+                except AskError:
+                    o["ask_execution"] = ""
+        return {"profile": asdict(p), "items": shown, "counts": counts, "drafted_today": store.drafted_today(),
                 "hunter": {"id": h.id, "name": h.name} if h else None,
                 "platforms": {k: {"label": v[0], "mode": v[1], "url": v[2]} for k, v in PLATFORMS.items()}}
 
@@ -1127,29 +1134,62 @@ class App:
         from .opportunities import parse_profile
         raw = self.raw()
         cur = dict(raw.get("opportunities") or {})
+        old_entry = str(cur.get("freelancer_entry") or "")
         keys = ("enabled", "headline", "skills", "keywords", "exclude", "rate", "sources", "hunter", "min_score",
-                "daily_proposals", "every_hours", "freelancer_entry", "portfolio")
+                "daily_proposals", "every_hours", "freelancer_entry", "freelancer_auto", "portfolio")
         cur.update({k: b[k] for k in keys if k in b})
         prof = parse_profile(cur)
+        cur["every_hours"] = prof.every_hours            # stored clamped (feeds: at least every 6h)
         if prof.hunter and not self.rt.cfg.member(prof.hunter):
             raise ValueError(f"No teammate {prof.hunter}.")
         if prof.freelancer_entry:
             self.rt.vault.get(prof.freelancer_entry)
         raw["opportunities"] = cur
         self.save_raw(raw)
+        # The chosen Freelancer.com entry is Foundry's own: teammates can't reach it through call_api.
+        if old_entry and old_entry != prof.freelancer_entry:
+            try:
+                self.rt.vault.set_system(old_entry, False)
+            except ValueError:
+                pass
+        if prof.freelancer_entry:
+            self.rt.vault.set_system(prof.freelancer_entry, True, "opportunities")
         self.load()
         return self.opportunities_state()
 
-    def opportunities_post(self, b: dict) -> dict:
-        from .opportunities import (OppError, PLATFORMS, brief_from_won, clean, draft_proposal, draft_reply,
-                                    hunt, oid)
+    def _retire_opp_ask(self, ask_id: str, by: str, note: str) -> None:
+        """Reject a lead's still-pending proposal/reply approval because the lead moved on. Refuses when a send
+        attempt is unresolved — that must be reconciled first, never hidden."""
+        if not ask_id:
+            return
+        asks = self.rt.asks
+        try:
+            pre = asks.get(ask_id)
+        except AskError:
+            return
+        if pre.execution.get("status") in ("started", "uncertain"):
+            raise ValueError(f"{pre.id}: sending it is uncertain — check the platform, then use “I sent it "
+                             "manually” or “It wasn't sent”.")
+        if pre.status != "pending":
+            return
+        with asks.decision_guard(ask_id):
+            pre = asks.get(ask_id)
+            if pre.status == "pending" and not pre.execution:
+                asks.decide(pre.id, "rejected", by=by, note=note)
+                self.rt._audit("decision", by, "rejected", pre.id, {"note": note})
+
+    def opportunities_post(self, b: dict, user: dict | None = None) -> dict:
+        from .opportunities import (OppError, PLATFORMS, REPLYABLE, clean, draft_proposal,
+                                    draft_reply, hunt, oid, safe_url)
         store, prof, rt = self._opps(), self.rt.cfg.opportunities, self.rt
+        user = user or self.owner_user()
+        by = str(user.get("name") or "owner")
         action = str(b.get("action") or "")
         try:
             if action == "profile":
                 return self.opportunities_profile(b.get("profile") or {})
             if action == "hunt":
-                return self.submit(hunt(rt, store, prof), timeout=600)
+                return self.submit(hunt(rt, store, prof, manual=True), timeout=600)
             if action == "add":
                 platform = str(b.get("platform") or "manual")
                 if platform not in PLATFORMS:
@@ -1158,6 +1198,8 @@ class App:
                 if not title:
                     raise OppError("Give the lead a title.")
                 url = str(b.get("url") or "").strip()[:500]
+                if url and not safe_url(url):
+                    raise OppError("The link must start with http:// or https://.")
                 ext = url or title
                 row = {"id": oid(platform, ext), "platform": platform, "ext": ext, "title": title,
                        "client": clean(b.get("client") or "", 120), "url": url,
@@ -1173,38 +1215,106 @@ class App:
             if action == "reply":
                 return self.submit(draft_reply(rt, store, prof, oid_, str(b.get("message") or "")), timeout=300)
             if action == "edit":
-                fields = {k: str(b[k])[:6000] for k in ("proposal", "reply_draft", "notes") if k in b}
-                if "amount" in b:
-                    fields["amount"] = float(b["amount"] or 0)
+                fields: dict = {k: str(b[k])[:6000] for k in ("proposal", "reply_draft", "notes") if k in b}
+                try:
+                    if "amount" in b:
+                        fields["amount"] = float(b["amount"] or 0)
+                    if "days" in b:
+                        fields["days"] = int(b["days"] or 0)
+                except (TypeError, ValueError):
+                    raise OppError("Amount and timeline are numbers.") from None
+                if fields.get("amount", 0) < 0 or fields.get("amount", 0) != fields.get("amount", 0):
+                    raise OppError("The amount can't be negative.")
+                if "days" in fields and not 0 <= fields["days"] <= 365:
+                    raise OppError("The timeline is 1–365 days.")
                 return store.update(oid_, note="edited by the founder", **fields)
             if action == "status":
                 st = str(b.get("status") or "")
                 if st not in ("qualified", "skipped", "sent", "lost", "archived", "conversation"):
                     raise OppError("Use the Won action to start a project from a lead.")
+                o = store.get(oid_)
+                if o["status"] in ("drafting", "proposal_pending") and st != o["status"]:
+                    self._retire_opp_ask(o.get("ask", ""), by, f"lead moved to {st}")
+                if st not in REPLYABLE:
+                    self._retire_opp_ask(o.get("reply_ask", ""), by, f"lead moved to {st}")
                 if st == "sent":
                     store.note_sent()
                 return store.update(oid_, note=str(b.get("note") or "")[:300], status=st)
-            if action == "won":
-                from .project_setup import propose_team
+            if action == "withdraw":
                 o = store.get(oid_)
-                brief = self.submit(brief_from_won(rt, store, prof, oid_), timeout=300)
-                proposal = self.submit(propose_team(rt, brief, "Keep the team small for a client job."),
-                                       timeout=300)
-                team = {"members": [r["member"] for r in proposal["roles"] if r.get("member")],
-                        "hires": [r["hire"] for r in proposal["roles"] if r.get("hire")], "lead": proposal.get("lead", "")}
-                slug_name = re.sub(r"[^a-z0-9-]+", "-", brief["name"].lower()).strip("-")[:60] or "client-project"
-                r = self.project_draft({"brief": brief, "repo": {"mode": "create", "name": slug_name}, "team": team})
-                store.update(oid_, note=f"won → project {r['id']} ({r['ask']})", status="won", project=r["id"])
-                return {"opportunity": store.get(oid_), "project": r["id"], "ask": r["ask"],
-                        "questions": proposal.get("questions", []), "platform": o["platform"]}
+                if o["status"] not in ("drafting", "proposal_pending", "approved"):
+                    raise OppError(f"{oid_} is {o['status']} — there's no proposal to withdraw.")
+                self._retire_opp_ask(o.get("ask", ""), by, "withdrawn by the founder")
+                return store.update(oid_, note="proposal withdrawn — back to qualified", status="qualified",
+                                    when=lambda x: None if x["status"] == o["status"] else "The lead changed; reload.")
+            if action == "outcome":                      # an uncertain send, settled by the founder
+                if user.get("role", "owner") != "owner":
+                    raise PermissionError("Only the owner can settle an uncertain send.")
+                sent = b.get("sent") is True
+                o = store.get(oid_)
+                ask_id = str(o.get("ask") or "")
+                try:
+                    ex = rt.asks.get(ask_id).execution.get("status") if ask_id else ""
+                except AskError:
+                    ex = ""
+                if ex not in ("started", "uncertain"):
+                    raise OppError("Nothing uncertain to settle for this lead.")
+                evidence = str(b.get("evidence") or "").strip() or (
+                    "the founder checked the platform: the proposal is there (sent manually or by the attempt)"
+                    if sent else "the founder checked the platform: the proposal was not sent")
+                self.submit(rt.reconcile_ask(ask_id, "completed" if sent else "not_completed", by, evidence),
+                            timeout=60)
+                if sent:
+                    store.note_sent()
+                return store.update(oid_, note="sent (confirmed by the founder)" if sent
+                                    else "not sent (confirmed by the founder) — back to qualified",
+                                    status="sent" if sent else "qualified")
+            if action == "won":
+                return self._opportunity_won(store, prof, oid_, by)
         except OppError as e:
             raise ValueError(str(e)) from None
         raise ValueError("Unknown opportunities action.")
 
+    def _opportunity_won(self, store, prof, oid_: str, by: str) -> dict:
+        import time as _t
+        from .opportunities import OppError, brief_from_won
+        from .project_setup import propose_team
+        rt = self.rt
+
+        def free(x: dict):
+            if x.get("project") or x["status"] == "won":
+                return f"{oid_} is already won (project {x.get('project') or '?'})."
+            if x.get("starting") and _t.time() - x["starting"] < 900:
+                return f"{oid_}: a project is already being started from it — wait for it to finish."
+            return None
+        o = store.update(oid_, starting=int(_t.time()), when=free)
+        try:
+            brief = self.submit(brief_from_won(rt, store, prof, oid_), timeout=300)
+            proposal = self.submit(propose_team(rt, brief, "Keep the team small for a client job."), timeout=300)
+            team = {"members": [r["member"] for r in proposal["roles"] if r.get("member")],
+                    "hires": [r["hire"] for r in proposal["roles"] if r.get("hire")], "lead": proposal.get("lead", "")}
+            slug_name = re.sub(r"[^a-z0-9-]+", "-", brief["name"].lower()).strip("-")[:60] or "client-project"
+            r = self.project_draft({"brief": brief, "repo": {"mode": "create", "name": slug_name}, "team": team})
+        except BaseException:
+            try:
+                store.update(oid_, starting=0)
+            except OppError:
+                pass
+            raise
+        for key in ("ask", "reply_ask"):                 # nothing else should be sent for a won lead
+            try:
+                self._retire_opp_ask(o.get(key, ""), by, "lead won")
+            except ValueError:
+                pass
+        store.update(oid_, note=f"won → project {r['id']} ({r['ask']})", status="won", project=r["id"], starting=0)
+        return {"opportunity": store.get(oid_), "project": r["id"], "ask": r["ask"],
+                "questions": proposal.get("questions", []), "platform": o["platform"]}
+
     def _decide_opportunity(self, ask_id: str, decision: str, by: str, note: str) -> str:
         """Proposal / client reply approvals. API platforms send through the official API (exactly once);
-        assisted platforms become 'approved — copy and send' for the founder."""
-        from .opportunities import freelancer_bid, freelancer_self_id, mode_of
+        assisted platforms become 'approved — copy and send' for the founder. An approval only counts for the
+        lead state it was drafted for: a stale one (lead re-drafted, withdrawn, closed) is rejected."""
+        from .opportunities import OppError, REPLYABLE, mode_of
         asks, store, prof = self.rt.asks, self._opps(), self.rt.cfg.opportunities
         with asks.decision_guard(ask_id):
             pre = asks.get(ask_id)
@@ -1213,34 +1323,34 @@ class App:
             if pre.status != "pending":
                 raise AskError(f"{pre.id} is already {pre.status}")
             oid_ = str((pre.doc.meta.get("payload") or {}).get("opp") or "")
-            o = store.get(oid_)
+            try:
+                o = store.get(oid_)
+            except OppError:
+                o = None
+            if pre.kind == "proposal":
+                bound = o is not None and o.get("ask") == pre.id and o["status"] == "proposal_pending"
+            else:
+                bound = o is not None and o.get("reply_ask") == pre.id and o["status"] in REPLYABLE
             if decision == "rejected":
                 asks.decide(pre.id, "rejected", by=by, note=note)
-                store.update(oid_, note=f"{pre.kind} rejected: {note}"[:300],
-                             status="qualified" if pre.kind == "proposal" else "conversation")
+                if bound:
+                    try:
+                        store.update(oid_, note=f"{pre.kind} rejected: {note}"[:300],
+                                     status="qualified" if pre.kind == "proposal" else o["status"])
+                    except OppError:
+                        pass
                 self.rt._audit("decision", by, "rejected", pre.id, {"opp": oid_, "note": note})
                 return f"{pre.id} rejected — nothing was sent"
+            if not bound:
+                why = ("the lead no longer exists" if o is None else
+                       f"the lead moved on (now {o['status']}" + (", with a newer draft" if o.get(
+                           "ask" if pre.kind == "proposal" else "reply_ask") not in ("", None, pre.id) else "") + ")")
+                asks.decide(pre.id, "rejected", by="foundry", note=f"stale: {why}")
+                self.rt._audit("decision", by, "rejected stale", pre.id, {"opp": oid_, "why": why})
+                return f"{pre.id} is stale — {why}. It was rejected; nothing was sent."
             if pre.kind == "proposal" and mode_of(o["platform"]) == "api" and o["platform"] == "freelancer" \
                     and prof.freelancer_entry:
-                asks.start_execution(pre, by)
-                try:
-                    e = self.rt.vault.get(prof.freelancer_entry)
-                    m = (self.rt.cfg.member(prof.hunter) if prof.hunter else None) or self.rt.cfg.monitor
-                    token = self.rt.vault_use(m.id, (e.get("projects") or [""])[0], prof.freelancer_entry,
-                                              f"bid on {o['url']}", write=True)
-                    res = freelancer_bid(token, o["ext"], freelancer_self_id(token), o.get("amount") or 0,
-                                         o.get("days") or 7, o.get("proposal", ""))
-                except Exception as err:  # noqa: BLE001
-                    asks.finish_execution(pre.id, "uncertain", type(err).__name__)
-                    raise AskError(f"{pre.id}: sending the bid failed or is uncertain ({str(err)[:160]}). Check "
-                                   "Freelancer.com before trying again; nothing will be retried.") from None
-                asks.decide(pre.id, "approved", by=by, note=note)
-                asks.finish_execution(pre.id, "succeeded")
-                store.update(oid_, note=f"bid sent via Freelancer.com API ({(res.get('result') or {}).get('id', '')})",
-                             status="sent")
-                store.note_sent()
-                self.rt._audit("decision", by, "approved", pre.id, {"opp": oid_, "sent": "freelancer api"})
-                return f"{pre.id} approved — bid sent on Freelancer.com"
+                return self._send_freelancer_bid(pre, o, by, note)
             asks.decide(pre.id, "approved", by=by, note=note)
             if pre.kind == "proposal":
                 store.update(oid_, note="approved — copy it and send it on the platform", status="approved")
@@ -1249,6 +1359,59 @@ class App:
                              reply_approved=o.get("reply_draft", ""))
             self.rt._audit("decision", by, "approved", pre.id, {"opp": oid_, "sent": "by the founder"})
             return f"{pre.id} approved — copy the text and send it on {o['platform']}; then mark it sent"
+
+    def _send_freelancer_bid(self, pre, o: dict, by: str, note: str) -> str:
+        """Caller holds the ask's decision guard. Nothing is recorded as an execution until the bid request itself
+        starts: terms, the Vault and the account id are settled first, so a missing approval or a bad amount
+        leaves the proposal pending (never "uncertain")."""
+        from .opportunities import freelancer_bid, freelancer_self_id, hunter_of
+        from .vault import NeedsApproval
+        asks, store, prof, rt = self.rt.asks, self._opps(), self.rt.cfg.opportunities, self.rt
+        try:
+            amount, days = float(o.get("amount") or 0), int(o.get("days") or 0)
+        except (TypeError, ValueError):
+            amount, days = 0.0, 0
+        if not amount > 0 or not 1 <= days <= 365:
+            raise AskError(f"{pre.id}: set an amount above 0 and a timeline of 1–365 days on the lead before "
+                           "approving the bid. Nothing was sent.")
+        m = hunter_of(rt, prof)
+        if m is None:
+            raise AskError(f"{pre.id}: no hunter to send the bid as — pick one in Opportunities setup.")
+        e = rt.vault.get(prof.freelancer_entry)
+        project = (e.get("projects") or [""])[0]
+        purpose = f"bid on {o.get('url') or o['ext']}"
+        vask = rt.vault_ready(m.id, project, prof.freelancer_entry, purpose, write=True, system=True)
+        if vask:
+            return (f"{pre.id} is waiting on the vault request {vask.id} — approve that credential use in the "
+                    "Inbox, then approve this proposal again. Nothing was sent.")
+        try:
+            token = rt.vault_use(m.id, project, prof.freelancer_entry, purpose, write=True, system=True)
+        except NeedsApproval as err:
+            return (f"{pre.id} is waiting on the vault request {err.ask_id or ''} — approve it, then approve this "
+                    "proposal again. Nothing was sent.")
+        except Exception as err:  # noqa: BLE001
+            raise AskError(f"{pre.id}: the Freelancer.com token isn't usable ({str(err)[:160]}). Nothing was "
+                           "sent.") from None
+        try:
+            bidder = freelancer_self_id(token)
+        except Exception as err:  # noqa: BLE001 — a read; no bid was attempted
+            raise AskError(f"{pre.id}: couldn't reach Freelancer.com ({type(err).__name__}). Nothing was sent; "
+                           "approve again to retry.") from None
+        asks.start_execution(pre, by)
+        try:
+            res = freelancer_bid(token, o["ext"], bidder, amount, days, o.get("proposal", ""))
+        except Exception as err:  # noqa: BLE001
+            asks.finish_execution(pre.id, "uncertain", type(err).__name__)
+            raise AskError(f"{pre.id}: sending the bid failed or is uncertain ({str(err)[:160]}). Check "
+                           "Freelancer.com, then use “I sent it manually” or “It wasn't sent” on the lead; "
+                           "nothing will be retried.") from None
+        asks.decide(pre.id, "approved", by=by, note=note)
+        asks.finish_execution(pre.id, "succeeded")
+        store.update(o["id"], note=f"bid sent via Freelancer.com API ({(res.get('result') or {}).get('id', '')})",
+                     status="sent")
+        store.note_sent()
+        rt._audit("decision", by, "approved", pre.id, {"opp": o["id"], "sent": "freelancer api"})
+        return f"{pre.id} approved — bid sent on Freelancer.com"
 
     # -- web tools ----------------------------------------------------------------------------
     def tools_state(self) -> dict:
@@ -2954,7 +3117,7 @@ def make_handler(app: App, key: str):
             if path == "/api/tools":
                 return app.tools_save(b)
             if path == "/api/opportunities":
-                return app.opportunities_post(b)
+                return app.opportunities_post(b, user)
             if path == "/api/setup":
                 return app.setup(b)
             if path == "/api/test_model":

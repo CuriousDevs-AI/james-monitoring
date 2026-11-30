@@ -20,7 +20,7 @@ the terms version/date it was built against. Re-check quarterly.
 |---|---|---|
 | **Upwork** | A (MCP) | Official MCP (`mcp.upwork.com`): find jobs, job details, rate insights, messages, **draft → confirm** for proposals/messages. Agent output must be labelled; agent actions (Connects) are charged to you; contracts and payments stay on Upwork. No scraping or proposal spam, even with an API key. |
 | **Contra** | A (MCP) | Official MCP with 60+ tools (proposals, invoices, payment links, messaging), every write prepare-and-confirm (drafts expire in 15 min). Best fit for invoices / payment links. |
-| **Freelancer.com** | A (API), run as human-approved | Full REST API + sandbox (search, bids, milestones, messages). ToS §33 requires written permission for automated access incl. the API → personal use with per-bid approval; ask Freelancer for permission before heavier use. |
+| **Freelancer.com** | A (API), run as human-approved | Full REST API + sandbox (search, bids, milestones, messages). ToS §33 requires written permission for automated access incl. the API → personal use with per-bid approval; ask Freelancer for permission before heavier use. Scheduled hunts search it only with the explicit `freelancer_auto` opt-in (default off; "Hunt now" may); its Vault entry is reserved for Foundry (agents can't `call_api` it). |
 | **Fiverr** | B | No public API. Agents draft gig copy, buyer replies and deliverables; generic/unedited AI output fails Fiverr's quality bar. |
 | **PeoplePerHour** | B | No public API; proposals cost credits. Drafts only. |
 

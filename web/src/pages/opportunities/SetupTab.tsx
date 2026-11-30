@@ -104,8 +104,8 @@ export function SetupTab({ data }: { data: OppData }) {
           <Field label="Proposals per day (cap)" hint="A hard stop against proposal spam. 0 turns drafting off.">
             <Input type="number" min={0} max={50} value={p.daily_proposals} onChange={e => set('daily_proposals', clamp(e.target.value, 0, 50))} className="font-mono" />
           </Field>
-          <Field label="Hunt every (hours)" hint="Only while hunting is on.">
-            <Input type="number" min={1} max={168} value={p.every_hours} onChange={e => set('every_hours', clamp(e.target.value, 1, 168))} className="font-mono" />
+          <Field label="Hunt every (hours)" hint="Only while hunting is on. At least every 6 hours — job feeds ask for polite polling.">
+            <Input type="number" min={6} max={168} value={p.every_hours} onChange={e => set('every_hours', clamp(e.target.value, 6, 168))} className="font-mono" />
           </Field>
         </div>
       </Card>
@@ -139,6 +139,7 @@ export function SetupTab({ data }: { data: OppData }) {
                       </label>
                       {id === 'freelancer' && p.sources.includes('freelancer') && (
                         <FreelancerEntry owner={owner} value={p.freelancer_entry} onChange={v => set('freelancer_entry', v)}
+                          auto={p.freelancer_auto} onAuto={v => set('freelancer_auto', v)}
                           entries={flEntries.list} matched={flEntries.matched} loading={vault.isPending && owner} onVault={() => nav('/vault')} />
                       )}
                     </li>
@@ -161,9 +162,9 @@ export function SetupTab({ data }: { data: OppData }) {
   )
 }
 
-function FreelancerEntry({ owner, value, onChange, entries, matched, loading, onVault }: {
-  owner: boolean; value: string; onChange: (v: string) => void; entries: VaultData['entries']; matched: boolean
-  loading: boolean; onVault: () => void
+function FreelancerEntry({ owner, value, onChange, auto, onAuto, entries, matched, loading, onVault }: {
+  owner: boolean; value: string; onChange: (v: string) => void; auto: boolean; onAuto: (v: boolean) => void
+  entries: VaultData['entries']; matched: boolean; loading: boolean; onVault: () => void
 }) {
   return (
     <div className="mt-1.5 border border-line bg-surface px-3 py-2.5">
@@ -173,14 +174,22 @@ function FreelancerEntry({ owner, value, onChange, entries, matched, loading, on
       ) : loading ? <p className="mt-1 text-[12px] text-faint">Loading the Vault…</p>
         : entries.length === 0 ? (
           <Note>No Vault entries yet. <button type="button" className="text-accent hover:underline" onClick={onVault}>Add one in the Vault</button> — platform
-            “Freelancer.com”, kind token, access “Can act”, approval “Ask every time”.</Note>
+            “Freelancer.com”, kind token, access “Can act”, approval “Ask first time per project”.</Note>
         ) : <>
           <Select className="mt-1.5" value={value} onChange={e => onChange(e.target.value)} aria-label="Freelancer.com Vault entry">
             <option value="">Choose an entry…</option>
             {entries.map(e => <option key={e.id} value={e.id}>{e.label || e.platform} · {e.platform}{e.secret !== 'configured' ? ` (secret ${e.secret})` : ''}</option>)}
           </Select>
           {!matched && <Note>No entry has platform “Freelancer” — showing all entries. <button type="button" className="text-accent hover:underline" onClick={onVault}>Open the Vault</button></Note>}
-          <Note>Search reads with it; each bid is sent only after you approve it in the Inbox (and the Vault entry’s own approval rule).</Note>
+          <Note>Search reads with it; each bid is sent only after you approve it in the Inbox. Set the entry’s approval to
+            “Ask first time per project” — every bid already needs your approval, and “Ask every time” makes each bid and each search wait on a
+            second request. This entry is reserved for Opportunities: teammates can’t use it through their own API calls.</Note>
+          <label className="mt-2 flex cursor-pointer items-start gap-2 text-[12.5px]">
+            <input type="checkbox" checked={auto} onChange={e => onAuto(e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--c-accent)]" />
+            <span><b className="font-medium">Search Freelancer.com on scheduled hunts too</b>
+              <span className="block text-muted">Off: only “Hunt now” searches it. Freelancer.com’s terms (§33) require written permission for automated
+                access, including the API — turn this on only once Freelancer has given you that permission.</span></span>
+          </label>
         </>}
     </div>
   )

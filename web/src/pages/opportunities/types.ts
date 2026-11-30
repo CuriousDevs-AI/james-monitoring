@@ -14,11 +14,13 @@ export interface Opp {
   proposal?: string; price?: string; amount?: number; days?: number; questions?: string[]; risks?: string[]; ask?: string
   thread?: ThreadMsg[]; reply_draft?: string; reply_ask?: string; reply_approved?: string
   project?: string; notes?: string; drafted_at?: number; history?: HistoryEntry[]
+  /** The send attempt for `ask` — "uncertain" when an API bid may or may not have gone out. */
+  ask_execution?: string
 }
 export interface Profile {
   enabled: boolean; headline: string; skills: string[]; keywords: string[]; exclude: string[]; rate: string
   sources: string[]; hunter: string; min_score: number; daily_proposals: number; every_hours: number
-  freelancer_entry: string; portfolio: string
+  freelancer_entry: string; freelancer_auto: boolean; portfolio: string
 }
 export interface PlatformInfo { label: string; mode: Mode; url: string }
 export interface OppData {

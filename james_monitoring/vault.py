@@ -138,43 +138,74 @@ class Vault:
         return project in e.get("projects", []) and (not e.get("agents") or member in e["agents"])
 
     def for_member(self, member: str, project: str) -> list[dict]:
-        """What this agent may use on this project (metadata only) — shown in its prompt."""
-        return [e for e in self.entries() if self.allowed(e, member, project)]
+        """What this agent may use on this project (metadata only) — shown in its prompt. System entries (used
+        only by Foundry itself, e.g. the Opportunities Freelancer.com token) are never offered to agents."""
+        return [e for e in self.entries() if not e.get("system") and self.allowed(e, member, project)]
 
-    def check(self, eid: str, member: str, project: str, write: bool, peek: bool = False) -> dict:
+    def set_system(self, eid: str, on: bool, purpose: str = "") -> None:
+        """Reserve an entry for Foundry's own code paths (agents' call_api/deploy refuse it) or release it."""
+        with self._lock, path_lock(self.path):
+            data = self._read()
+            e = data["entries"].get(eid)
+            if not e:
+                raise VaultError(f"There's no vault entry {eid}.")
+            if on:
+                e["system"] = purpose or True
+            else:
+                e.pop("system", None)
+            self._write(data)
+
+    @staticmethod
+    def _once_key(project: str, member: str, write: bool | None) -> str:
+        """every_use grants are per access: a read-only use never spends a grant given for acting (and back)."""
+        key = f"{project}:{member}"
+        return key if write is None else f"{key}:{'act' if write else 'read'}"
+
+    def check(self, eid: str, member: str, project: str, write: bool, peek: bool = False,
+              system: bool = False) -> dict:
         """Raise unless this use is allowed right now. Never reads the secret and never spends an every_use
         approval — the caller spends it with `consume` once the secret was actually read (`peek` is accepted for
-        callers that only look before filing an approval; checking is always a peek)."""
+        callers that only look before filing an approval; checking is always a peek). `system` is set only by
+        Foundry's own code paths; agent actions can't use a system entry."""
         e = self.get(eid)
+        if e.get("system") and not system:
+            raise VaultError(f"{e['platform']} is reserved for Foundry itself (Opportunities) — teammates can't "
+                             "use it.")
         if not self.allowed(e, member, project):
             raise VaultError(f"{e['platform']} isn't available to {member} on {project or 'this work'}.")
         if write and e.get("mode") != "act":
             raise VaultError(f"{e['platform']} is read-only for the team.")
         rule, key = e.get("approval", "first_use"), f"{project}:{member}"
-        if rule == "every_use" and key not in e.get("once", []):
+        once = e.get("once", [])
+        if rule == "every_use" and key not in once and self._once_key(project, member, write) not in once:
             raise NeedsApproval(f"Each use of {e['platform']} needs the owner's approval.")
         if rule == "first_use" and key not in e.get("approved", []):
             raise NeedsApproval(f"Using {e['platform']} on this project needs the owner's approval first.")
         return e
 
-    def consume(self, eid: str, member: str, project: str) -> None:
-        """Spend one every_use approval (an approval covers exactly one use). Raises NeedsApproval when another use
-        spent it first; a no-op for the other rules."""
+    def consume(self, eid: str, member: str, project: str, write: bool | None = None) -> None:
+        """Spend one every_use approval (an approval covers exactly one use) for this access (read/act; None
+        spends any). Raises NeedsApproval when another use spent it first; a no-op for the other rules."""
         with self._lock, path_lock(self.path):
             data = self._read()
             cur = data["entries"].get(eid) or {}
             if cur.get("approval") != "every_use":
                 return
-            key = f"{project}:{member}"
-            if key not in cur.get("once", []):
+            once = cur.get("once", [])
+            plain = self._once_key(project, member, None)
+            keys = ([plain, self._once_key(project, member, True), self._once_key(project, member, False)]
+                    if write is None else [self._once_key(project, member, write), plain])
+            key = next((k for k in keys if k in once), None)
+            if key is None:
                 raise NeedsApproval(f"Each use of {cur.get('platform', eid)} needs the owner's approval.")
-            cur["once"].remove(key)
+            once.remove(key)
             self._write(data)
 
-    def grant(self, eid: str, member: str, project: str, rule: str | None = None, mode: str | None = None) -> None:
-        """The owner approved a use: first_use → allowed from now on; every_use → one use. `rule`/`mode` are the
-        entry's approval rule and access when the request was filed: if either changed since, nothing is granted
-        (an approval asked under one rule never becomes a grant under another) and VaultError is raised."""
+    def grant(self, eid: str, member: str, project: str, write: bool | None = None, rule: str | None = None,
+              mode: str | None = None) -> None:
+        """The owner approved a use: first_use → allowed from now on; every_use → one use of that access (read/act).
+        `rule`/`mode` are the entry's approval rule and access when the request was filed: if either changed since,
+        nothing is granted (an approval asked under one rule never becomes a grant under another)."""
         with self._lock, path_lock(self.path):
             data = self._read()
             e = data["entries"].get(eid)
@@ -186,6 +217,8 @@ class Vault:
                                  f"(was {rule or now_rule}/{mode or now_mode}, now {now_rule}/{now_mode}) — nothing "
                                  "was granted. Reject it; a new request is filed under the current rule.")
             key = f"{project}:{member}"
+            if e.get("approval") == "every_use":
+                key = self._once_key(project, member, write)
             bucket = "once" if e.get("approval") == "every_use" else "approved"
             if key not in e.setdefault(bucket, []) or bucket == "once":
                 e[bucket].append(key)

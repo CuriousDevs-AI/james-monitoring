@@ -1,10 +1,11 @@
 import {
   ArrowRight, Ban, Check, Copy, ExternalLink, Flag, FolderKanban, Inbox, MessageSquareReply, PenLine, RotateCcw, Send,
-  ShieldAlert, Sparkles, Trophy,
+  ShieldAlert, Sparkles, Trophy, Undo2, X,
 } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ago } from '@/lib/format'
+import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
 import { Badge, Button, cx, Drawer, Empty, Field, Input, Select, Textarea } from '@/components/ui'
 import { clock, copyText, PlatformChip, ScoreBar, useElapsed, useOppAction, when } from './bits'
@@ -177,8 +178,24 @@ function NextStep({ o, data, onWon }: { o: Opp; data: OppData; onWon: () => void
     )
   }
 
+  const withdrawBtn = (
+    <Button variant="ghost" icon={<Undo2 className="size-4" />} loading={act.isPending}
+      onClick={() => act.mutate({ action: 'withdraw', id: o.id }, { onSuccess: () => ui.toast('Withdrawn — back to qualified') })}>
+      Withdraw (back to qualified)
+    </Button>
+  )
+
+  if (['proposal_pending', 'approved'].includes(o.status) && ['uncertain', 'started'].includes(o.ask_execution ?? '')) {
+    return <UncertainSend o={o} label={label} />
+  }
+
   if (o.status === 'drafting') {
-    return <Panel icon={<PenLine />} title="A proposal is being drafted"><p className="text-[13px] text-muted">It appears here and in your Inbox when it’s ready.</p></Panel>
+    return (
+      <Panel icon={<PenLine />} title="A proposal is being drafted">
+        <p className="text-[13px] text-muted">It appears here and in your Inbox when it’s ready. Stuck? Withdraw it — a draft that finishes later is discarded.</p>
+        <div className="mt-3">{withdrawBtn}</div>
+      </Panel>
+    )
   }
 
   if (o.status === 'proposal_pending') {
@@ -191,7 +208,8 @@ function NextStep({ o, data, onWon }: { o: Opp; data: OppData; onWon: () => void
             ? ' Approving sends this bid on Freelancer.com through the official API — your edits below are what gets sent.'
             : ` After approval you copy it and send it on ${label} yourself — your edits below are what you’ll copy.`}
         </p>
-        <ProposalEditor key={`${o.id}:${o.proposal ?? ''}:${o.amount ?? ''}`} o={o} />
+        <ProposalEditor key={`${o.id}:${o.proposal ?? ''}:${o.amount ?? ''}:${o.days ?? ''}`} o={o} />
+        <div className="mt-3 flex justify-end border-t border-line pt-3">{withdrawBtn}</div>
       </Panel>
     )
   }
@@ -203,6 +221,7 @@ function NextStep({ o, data, onWon }: { o: Opp; data: OppData; onWon: () => void
         <TextBlock text={o.proposal ?? ''} />
         <Terms o={o} />
         <SendRow o={o} data={data} text={o.proposal ?? ''} what="proposal" onSent={() => setStatus('sent', 'sent by the founder', 'Marked sent')} sending={act.isPending} />
+        <div className="mt-3 flex justify-end border-t border-line pt-3">{withdrawBtn}</div>
       </Panel>
     )
   }
@@ -232,12 +251,44 @@ function NextStep({ o, data, onWon }: { o: Opp; data: OppData; onWon: () => void
   )
 }
 
+/** A send attempt (an API bid) that may or may not have gone out: the founder checks the platform and says. */
+function UncertainSend({ o, label }: { o: Opp; label: string }) {
+  const ui = useUI()
+  const { can } = useSession()
+  const act = useOppAction()
+  const settle = (sent: boolean) => act.mutate({ action: 'outcome', id: o.id, sent },
+    { onSuccess: () => ui.toast(sent ? 'Recorded as sent' : 'Recorded as not sent — back to qualified') })
+  const href = o.url
+  return (
+    <Panel icon={<ShieldAlert />} title="Did the proposal go out?" tone="warn">
+      <p className="text-[13px] text-muted">
+        Sending it{o.ask ? <> (<span className="font-mono">{o.ask}</span>)</> : null} failed part-way, so Foundry can’t tell whether {label} received it.
+        Nothing will be retried. Check the job on {label}, then record what you found.
+      </p>
+      {href && (
+        <a href={href} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex items-center gap-1 text-[13px] text-accent hover:underline">
+          Open the job on {label} <ExternalLink className="size-3" />
+        </a>
+      )}
+      {can('owner') ? (
+        <div className="mt-3 flex flex-wrap gap-2">
+          <Button variant="ok" icon={<Check className="size-4" />} loading={act.isPending} onClick={() => settle(true)}>I sent it manually</Button>
+          <Button icon={<X className="size-4" />} loading={act.isPending} onClick={() => settle(false)}>It wasn’t sent</Button>
+        </div>
+      ) : <p className="mt-2 text-[12px] text-faint">Only the owner can record the outcome.</p>}
+    </Panel>
+  )
+}
+
 function ProposalEditor({ o }: { o: Opp }) {
   const ui = useUI()
   const [text, setText] = useState(o.proposal ?? '')
   const [amount, setAmount] = useState(o.amount ? String(o.amount) : '')
+  const [days, setDays] = useState(o.days ? String(o.days) : '')
   const save = useOppAction(() => ui.toast('Proposal saved'))
-  const dirty = text !== (o.proposal ?? '') || Number(amount || 0) !== Number(o.amount || 0)
+  const daysN = Number(days || 0)
+  const daysOk = Number.isInteger(daysN) && daysN >= 0 && daysN <= 365
+  const dirty = text !== (o.proposal ?? '') || Number(amount || 0) !== Number(o.amount || 0) || daysN !== Number(o.days || 0)
   return (
     <div className="space-y-3">
       <Field label="Proposal" hint={`${text.trim().split(/\s+/).filter(Boolean).length} words`}>
@@ -247,12 +298,12 @@ function ProposalEditor({ o }: { o: Opp }) {
         <Field label="Amount" hint={o.price ? `Drafted as “${o.price}”` : undefined}>
           <Input type="number" min={0} step="any" inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} className="font-mono" />
         </Field>
-        <Field label="Timeline" hint="Set by the draft">
-          <Input value={o.days ? `${o.days} days` : '—'} disabled />
+        <Field label="Timeline (days)" hint={daysOk ? '1–365 days' : <span className="text-bad">1–365 days</span>}>
+          <Input type="number" min={1} max={365} step={1} inputMode="numeric" value={days} onChange={e => setDays(e.target.value)} className="font-mono" />
         </Field>
         <div className="flex items-end">
-          <Button variant="primary" className="w-full" disabled={!dirty || !text.trim()} loading={save.isPending}
-            onClick={() => save.mutate({ action: 'edit', id: o.id, proposal: text, amount: Number(amount || 0) })}>Save edits</Button>
+          <Button variant="primary" className="w-full" disabled={!dirty || !text.trim() || !daysOk} loading={save.isPending}
+            onClick={() => save.mutate({ action: 'edit', id: o.id, proposal: text, amount: Number(amount || 0), days: daysN })}>Save edits</Button>
         </div>
       </div>
       <QuestionsRisks o={o} />

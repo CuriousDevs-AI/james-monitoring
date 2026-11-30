@@ -561,7 +561,7 @@ class Runtime:
 
     def _vault_ask(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool) -> Ask:
         """The pending vault_use request for this entry/project/member — filed once, reused while it waits."""
-        key = f"{entry_id}:{project}:{member_id}"
+        key = f"{entry_id}:{project}:{member_id}:{'act' if write else 'read'}"
         ent = self.vault.get(entry_id)
         for x in self.asks.pending():
             xp = x.doc.meta.get("payload") or {}
@@ -575,15 +575,17 @@ class Runtime:
                                 details=f"Purpose: {purpose[:500]}\nAccess: {'act' if write else 'read'}\n"
                                         f"Rule: {ent['approval'].replace('_', ' ')}",
                                 payload={"entry": entry_id, "member": member_id, "project": project, "key": key,
-                                         "rule": ent.get("approval", "first_use"), "mode": ent.get("mode", "read")})
+                                         "rule": ent.get("approval", "first_use"), "mode": ent.get("mode", "read"),
+                                         "write": bool(write)})
 
-    def vault_ready(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool = False) -> Ask | None:
+    def vault_ready(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool = False,
+                    system: bool = False) -> Ask | None:
         """Before an action that will use a Vault secret is put up for approval: is the secret usable? Returns the
         vault_use request to wait for when the entry's rule needs the owner first (nothing is spent), else None.
         Scope/mode refusals raise as usual."""
         from .vault import NeedsApproval
         try:
-            self.vault.check(entry_id, member_id, project, write, peek=True)
+            self.vault.check(entry_id, member_id, project, write, peek=True, system=system)
         except NeedsApproval:
             ask = self._vault_ask(member_id, project, entry_id, purpose, write)
             self._audit("vault", member_id, "use blocked: needs approval", entry_id,
@@ -594,13 +596,14 @@ class Runtime:
             raise
         return None
 
-    def vault_use(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool = False) -> str:
+    def vault_use(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool = False,
+                  system: bool = False) -> str:
         """The only way a tool gets a Vault secret: checks scope/mode/approval, audits, never logs the value.
         When the entry's rule needs approval, files one approval request (deduplicated) and raises NeedsApproval
         (its `ask_id` names the request)."""
         from .vault import NeedsApproval
         try:
-            e = self.vault.check(entry_id, member_id, project, write)
+            e = self.vault.check(entry_id, member_id, project, write, system=system)
         except NeedsApproval as err:
             ask = self._vault_ask(member_id, project, entry_id, purpose, write)
             err.ask_id = ask.id
@@ -616,7 +619,7 @@ class Runtime:
             from .vault import VaultError
             raise VaultError(f"No secret is stored for {e['platform']} — the owner must add it in the Vault.")
         try:
-            self.vault.consume(entry_id, member_id, project)   # every_use: spent only by a use that got its value
+            self.vault.consume(entry_id, member_id, project, write)   # every_use: spent only by a use that got its value
         except NeedsApproval:
             self._audit("vault", member_id, "use blocked: needs approval", entry_id,
                         {"project": project, "purpose": purpose[:200]})
@@ -2342,6 +2345,7 @@ class Runtime:
             p = pre.doc.meta.get("payload") or {}
             try:
                 self.vault.grant(p.get("entry", ""), p.get("member", ""), p.get("project", ""),
+                                 write=p["write"] if isinstance(p.get("write"), bool) else None,
                                  rule=p.get("rule"), mode=p.get("mode"))
             except VaultError as e:
                 raise AskError(f"{pre.id} is still open — {e}") from None

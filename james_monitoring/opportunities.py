@@ -50,6 +50,7 @@ PLATFORMS = {
     "alignerr": ("Alignerr", "tracker", "https://www.alignerr.com"),
 }
 FEEDS = ("remoteok", "remotive", "himalayas", "hn")
+MIN_HUNT_HOURS = 6        # feeds ask for polite polling; scheduled hunts never run more often than this
 
 
 class OppError(ValueError):
@@ -69,8 +70,10 @@ class Profile:
     hunter: str = ""                                        # member id of the AI business developer
     min_score: int = 60                                     # qualify threshold (0-100)
     daily_proposals: int = 5                                # hard cap on proposals drafted per day
-    every_hours: int = 6                                    # hunt cadence
+    every_hours: int = 6                                    # hunt cadence (at least MIN_HUNT_HOURS)
     freelancer_entry: str = ""                              # Vault entry with a Freelancer.com OAuth token
+    freelancer_auto: bool = False                           # scheduled hunts may search the Freelancer.com API
+                                                            # (ToS §33: off unless the founder opts in explicitly)
     portfolio: str = ""                                     # proof points the hunter may cite (owner-written)
 
 
@@ -81,7 +84,7 @@ def parse_profile(raw) -> Profile:
     try:
         min_score = max(0, min(100, int(raw.get("min_score", 60))))
         cap = max(0, min(50, int(raw.get("daily_proposals", 5))))
-        every = max(1, min(168, int(raw.get("every_hours", 6))))
+        every = max(MIN_HUNT_HOURS, min(168, int(raw.get("every_hours", 6))))
     except (TypeError, ValueError):
         raise ValueError("opportunities: min_score, daily_proposals and every_hours are numbers") from None
     return Profile(enabled=raw.get("enabled") is True, headline=str(raw.get("headline") or "")[:300],
@@ -89,11 +92,18 @@ def parse_profile(raw) -> Profile:
                    rate=str(raw.get("rate") or "")[:80], sources=sources, hunter=str(raw.get("hunter") or ""),
                    min_score=min_score, daily_proposals=cap, every_hours=every,
                    freelancer_entry=str(raw.get("freelancer_entry") or ""),
+                   freelancer_auto=raw.get("freelancer_auto") is True,
                    portfolio=str(raw.get("portfolio") or "")[:3000])
 
 
 def oid(platform: str, ext: str) -> str:
     return "O-" + hashlib.sha1(f"{platform}:{ext}".encode()).hexdigest()[:10]
+
+
+def safe_url(url) -> str:
+    """Only http(s) links are kept (a javascript: or data: link from a feed would run in the founder's browser)."""
+    url = str(url or "").strip()[:500]
+    return url if re.match(r"(?i)https?://[^\s]+$", url) else ""
 
 
 def clean(text: str, limit: int = 3000) -> str:
@@ -146,12 +156,16 @@ class OppStore:
             self._write(d)
         return new
 
-    def update(self, i: str, note: str = "", **fields) -> dict:
+    def update(self, i: str, note: str = "", when=None, **fields) -> dict:
+        """Change a lead. `when(lead)` (optional) is checked under the lock: it returns an error text to refuse the
+        change because the lead moved on (compare-and-set), or None to go ahead."""
         with self._lock, path_lock(self.path):
             d = self._read()
             o = d["items"].get(i)
             if not o:
                 raise OppError(f"No opportunity {i}.")
+            if when is not None and (why := when(o)):
+                raise OppError(why)
             if "status" in fields and fields["status"] not in STATUSES:
                 raise OppError("Unknown status.")
             o.update(fields)
@@ -228,6 +242,7 @@ def fetch_feed(source: str, keywords: list[str], limit: int = 40, get=_get_json)
         raise OppError(f"{source} isn't a feed.")
     out = []
     for r in rows[:limit]:
+        r["url"] = safe_url(r.get("url"))
         r["id"] = oid(r["platform"], r["ext"])
         r["title"] = clean(r["title"], 200)
         r["client"] = clean(r["client"], 120)
@@ -256,7 +271,7 @@ def freelancer_search(token: str, keywords: list[str], limit: int = 30, opener=N
         cur = (p.get("currency") or {}).get("code", "")
         rows.append({"platform": "freelancer", "ext": str(p.get("id")), "id": oid("freelancer", str(p.get("id"))),
                      "title": clean(p.get("title", ""), 200), "client": "",
-                     "url": f"https://www.freelancer.com/projects/{p.get('seo_url', p.get('id'))}",
+                     "url": safe_url(f"https://www.freelancer.com/projects/{p.get('seo_url', p.get('id'))}"),
                      "description": clean(p.get("description") or p.get("preview_description") or ""),
                      "tags": [j.get("name", "") for j in p.get("jobs") or []],
                      "budget": f"{b.get('minimum', '')}–{b.get('maximum', '')} {cur}".strip("– "),
@@ -323,22 +338,42 @@ async def ask_json(rt, member, system: str, payload: dict) -> dict:
 # -- the pipeline (called from the server and the scheduler) -------------------------------------------------
 def hunter_of(rt, profile: Profile):
     m = rt.cfg.member(profile.hunter) if profile.hunter else None
-    return m if m and not m.assistant else rt.cfg.monitor
+    if m and not m.assistant:
+        return m
+    try:
+        return rt.cfg.monitor
+    except (IndexError, AttributeError):          # no team at all
+        return None
+
+
+NO_HUNTER = "No hunter: pick a teammate in Opportunities setup (or add a manager to the team)."
+
+
+def need_hunter(rt, profile: Profile):
+    m = hunter_of(rt, profile)
+    if m is None:
+        raise OppError(NO_HUNTER)
+    return m
 
 
 def mode_of(platform: str) -> str:
     return PLATFORMS.get(platform, ("", "assisted", ""))[1]
 
 
-async def hunt(rt, store: OppStore, profile: Profile, fetch=None) -> dict:
-    """Pull new leads from the enabled sources, drop excluded ones, score the new ones. Read-only on platforms."""
+async def hunt(rt, store: OppStore, profile: Profile, fetch=None, manual: bool = False) -> dict:
+    """Pull new leads from the enabled sources, drop excluded ones, score the new ones. Read-only on platforms.
+    The Freelancer.com API is searched only by a manual hunt, or by scheduled ones when the founder opted in
+    (`freelancer_auto`, ToS §33)."""
     fetch = fetch or (lambda src, kw: fetch_feed(src, kw))      # looked up at call time (tests patch it)
+    hunter = hunter_of(rt, profile)
+    if hunter is None:
+        return {"new": 0, "scored": 0, "errors": {"hunter": NO_HUNTER}}
     found, errors = [], {}
     for src in profile.sources:
         try:
             if src in FEEDS:
                 rows = await asyncio.to_thread(fetch, src, profile.keywords)
-            elif src == "freelancer" and profile.freelancer_entry:
+            elif src == "freelancer" and profile.freelancer_entry and (manual or profile.freelancer_auto):
                 token = _vault_read(rt, profile)
                 rows = await asyncio.to_thread(freelancer_search, token, profile.keywords)
             else:
@@ -354,21 +389,23 @@ async def hunt(rt, store: OppStore, profile: Profile, fetch=None) -> dict:
     scored, score_errors = await score(rt, store, profile, todo) if todo else (0, [])
     if score_errors:
         errors["scoring"] = "; ".join(score_errors)[:300]
-    rt._audit("system", hunter_of(rt, profile).id, "hunt", "", {"new": len(new_ids), "scored": scored,
+    rt._audit("system", hunter.id, "hunt", "", {"new": len(new_ids), "scored": scored,
                                                                  "errors": errors})
     return {"new": len(new_ids), "scored": scored, "errors": errors}
 
 
 def _vault_read(rt, profile: Profile) -> str:
-    """The Freelancer.com token for read-only search: the hunter's scoped Vault entry (read access)."""
-    m = hunter_of(rt, profile)
+    """The Freelancer.com token for read-only search: the hunter's scoped Vault entry, read access only — so an
+    every_use grant given for a bid (act) is never spent by a search. A system use (Foundry's own path)."""
+    m = need_hunter(rt, profile)
     e = rt.vault.get(profile.freelancer_entry)
     project = (e.get("projects") or [""])[0]
-    return rt.vault_use(m.id, project, profile.freelancer_entry, "search Freelancer.com projects", write=False)
+    return rt.vault_use(m.id, project, profile.freelancer_entry, "search Freelancer.com projects", write=False,
+                        system=True)
 
 
 async def score(rt, store: OppStore, profile: Profile, ids: list[str]) -> tuple[int, list[str]]:
-    m = hunter_of(rt, profile)
+    m = need_hunter(rt, profile)
     n, problems = 0, []
     for i in range(0, len(ids), 8):
         batch = [store.get(x) for x in ids[i:i + 8]]
@@ -390,10 +427,17 @@ async def score(rt, store: OppStore, profile: Profile, ids: list[str]) -> tuple[
                 continue
             flags = [str(x)[:120] for x in (s.get("red_flags") or [])][:5]
             status = "qualified" if sc >= profile.min_score and not flags else "skipped"
-            store.update(s["id"], note=str(s.get("why", ""))[:300], status=status, score=sc,
-                         why=str(s.get("why", ""))[:300], red_flags=flags)
+            try:            # only leads still waiting for a score: never overwrite one the founder moved on
+                store.update(s["id"], note=str(s.get("why", ""))[:300], status=status, score=sc,
+                             why=str(s.get("why", ""))[:300], red_flags=flags,
+                             when=lambda o: None if o["status"] == "found" else "moved on")
+            except OppError:
+                continue
             n += 1
     return n, problems
+
+
+DRAFTABLE = ("found", "qualified", "skipped", "approved")
 
 
 def _check_draftable(o: dict) -> None:
@@ -404,32 +448,53 @@ def _check_draftable(o: dict) -> None:
 async def draft_proposal(rt, store: OppStore, profile: Profile, opp_id: str) -> dict:
     o = store.get(opp_id)
     _check_draftable(o)
-    if o["status"] not in ("found", "qualified", "skipped", "approved"):
+    if o["status"] not in DRAFTABLE:
         raise OppError(f"{opp_id} is {o['status']} — a proposal is already in progress or done.")
     if store.drafted_today() >= profile.daily_proposals:
         raise OppError(f"Today's proposal limit ({profile.daily_proposals}) is reached — raise it in Opportunities "
                        "settings if you really want more.")
-    m = hunter_of(rt, profile)
-    v = await ask_json(rt, m, PROPOSAL_SYSTEM, {"profile": profile_payload(profile), "lead": {
-        k: o.get(k, "") for k in ("title", "client", "budget", "description", "tags", "url")}})
-    text = str(v.get("proposal") or "").strip()
-    if len(text) < 40:
-        raise OppError("The proposal came back empty — try again or write it yourself.")
+    m = need_hunter(rt, profile)
+    prev = o["status"]
+    # Lock the lead first: a second draft (or a hunt's scoring) can't run over this one while the model works.
+    store.update(opp_id, note="drafting a proposal", status="drafting",
+                 when=lambda x: None if x["status"] in DRAFTABLE
+                 else f"{opp_id} is {x['status']} — a proposal is already in progress or done.")
+    try:
+        v = await ask_json(rt, m, PROPOSAL_SYSTEM, {"profile": profile_payload(profile), "lead": {
+            k: o.get(k, "") for k in ("title", "client", "budget", "description", "tags", "url")}})
+        text = str(v.get("proposal") or "").strip()
+        if len(text) < 40:
+            raise OppError("The proposal came back empty — try again or write it yourself.")
+    except BaseException:
+        try:
+            store.update(opp_id, note="drafting failed", status=prev,
+                         when=lambda x: None if x["status"] == "drafting" else "moved on")
+        except OppError:
+            pass
+        raise
     try:
         amount = float(v.get("amount") or 0)
         days = int(v.get("days") or 0)
     except (TypeError, ValueError):
         amount, days = 0.0, 0
+    amount = amount if amount > 0 else 0.0
+    days = days if 1 <= days <= 365 else 0
     ask = rt.asks.create(requester=m.id, level="red", kind="proposal", default="wait",
                          summary=f"Send a proposal: {o['title'][:90]} ({PLATFORMS[o['platform']][0]})",
                          details=f"{text}\n\nPrice: {v.get('price', '')}  ·  Timeline: {days or '?'} days\n"
                                  f"Risks: {'; '.join(str(x) for x in v.get('risks') or []) or '-'}\n"
                                  f"Lead: {o.get('url', '')}",
                          payload={"opp": opp_id})
-    store.update(opp_id, note=f"proposal drafted ({ask.id})", status="proposal_pending", proposal=text,
-                 price=str(v.get("price") or "")[:80], amount=amount, days=days,
-                 questions=[str(q)[:200] for q in v.get("questions") or []][:3],
-                 risks=[str(r)[:200] for r in v.get("risks") or []][:5], ask=ask.id, drafted_at=int(time.time()))
+    try:
+        store.update(opp_id, note=f"proposal drafted ({ask.id})", status="proposal_pending", proposal=text,
+                     price=str(v.get("price") or "")[:80], amount=amount, days=days,
+                     questions=[str(q)[:200] for q in v.get("questions") or []][:3],
+                     risks=[str(r)[:200] for r in v.get("risks") or []][:5], ask=ask.id, drafted_at=int(time.time()),
+                     when=lambda x: None if x["status"] == "drafting"
+                     else f"{opp_id} changed while the proposal was drafted ({x['status']}) — draft discarded.")
+    except OppError:
+        rt.asks.decide(ask.id, "rejected", by="foundry", note="the lead changed while this was drafted")
+        raise
     rt._audit("agent", m.id, "proposal drafted", opp_id, ask.id)
     return store.get(opp_id)
 
@@ -440,8 +505,13 @@ async def draft_reply(rt, store: OppStore, profile: Profile, opp_id: str, client
     msg = str(client_message or "").strip()[:4000]
     if not msg:
         raise OppError("Paste the client's message.")
+    if o["status"] not in REPLYABLE:
+        raise OppError(f"{opp_id} is {o['status']} — replies are drafted once the proposal is out.")
+    prev_ask = o.get("reply_ask") or ""
+    if prev_ask and _ask_pending(rt, prev_ask):
+        raise OppError(f"Approve or reject the pending reply ({prev_ask}) first.")
     thread = (o.get("thread") or [])[-12:] + [{"from": "client", "text": msg, "at": int(time.time())}]
-    m = hunter_of(rt, profile)
+    m = need_hunter(rt, profile)
     v = await ask_json(rt, m, REPLY_SYSTEM, {"profile": profile_payload(profile), "lead": {
         k: o.get(k, "") for k in ("title", "client", "description")}, "proposal": o.get("proposal", ""),
         "thread": thread})
@@ -453,9 +523,25 @@ async def draft_reply(rt, store: OppStore, profile: Profile, opp_id: str, client
                          details=f"Client wrote:\n{msg[:1500]}\n\nDraft reply:\n{reply}\n\n"
                                  f"Risks: {'; '.join(str(x) for x in v.get('risks') or []) or '-'}",
                          payload={"opp": opp_id})
-    store.update(opp_id, note=f"reply drafted ({ask.id})", status="conversation", thread=thread,
-                 reply_draft=reply, reply_ask=ask.id)
+    try:
+        store.update(opp_id, note=f"reply drafted ({ask.id})", status="conversation", thread=thread,
+                     reply_draft=reply, reply_ask=ask.id,
+                     when=lambda x: None if x["status"] in REPLYABLE and (x.get("reply_ask") or "") == prev_ask
+                     else f"{opp_id} changed while the reply was drafted — draft discarded.")
+    except OppError:
+        rt.asks.decide(ask.id, "rejected", by="foundry", note="the lead changed while this was drafted")
+        raise
     return store.get(opp_id)
+
+
+REPLYABLE = ("approved", "sent", "conversation")
+
+
+def _ask_pending(rt, ask_id: str) -> bool:
+    try:
+        return rt.asks.get(ask_id).status == "pending"
+    except Exception:  # noqa: BLE001 — an archived/unknown ask isn't pending
+        return False
 
 
 async def brief_from_won(rt, store: OppStore, profile: Profile, opp_id: str) -> dict:
@@ -463,7 +549,7 @@ async def brief_from_won(rt, store: OppStore, profile: Profile, opp_id: str) -> 
     from .project_setup import clean_brief
     o = store.get(opp_id)
     _check_draftable(o)
-    m = hunter_of(rt, profile)
+    m = need_hunter(rt, profile)
     v = await ask_json(rt, m, BRIEF_SYSTEM, {"job": {k: o.get(k, "") for k in ("title", "client", "budget",
                                                                                  "description", "url")},
                                               "proposal": o.get("proposal", ""), "thread": o.get("thread", [])[-12:]})
