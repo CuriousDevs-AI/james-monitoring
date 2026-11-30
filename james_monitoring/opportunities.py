@@ -211,13 +211,23 @@ class OppStore:
     def update(self, i: str, note: str = "", when=None, **fields) -> dict:
         """Change a lead. `when(lead)` (optional) is checked under the lock: it returns an error text to refuse the
         change because the lead moved on (compare-and-set), or None to go ahead."""
+        def apply(o: dict) -> dict:
+            if when is not None and (why := when(o)):
+                raise OppError(why)
+            return fields
+        return self.update_with(i, apply, note=note)
+
+    def update_with(self, i: str, fn, note="") -> dict:
+        """Change a lead from its current value: under the store lock the lead is re-read and `fn(lead)` (given a
+        copy) returns the fields to set (None: no change) or raises OppError to refuse. Merges (threads, seen ids)
+        therefore never write back a stale snapshot. `note` may be a callable `note(fields)`, evaluated after `fn`."""
         with self._lock, path_lock(self.path):
             d = self._read()
             o = d["items"].get(i)
             if not o:
                 raise OppError(f"No opportunity {i}.")
-            if when is not None and (why := when(o)):
-                raise OppError(why)
+            fields = fn(json.loads(json.dumps(o))) or {}
+            note = str((note(fields) if callable(note) else note) or "")
             if "status" in fields and fields["status"] not in STATUSES:
                 raise OppError("Unknown status.")
             o.update(fields)
@@ -565,11 +575,15 @@ async def draft_reply(rt, store: OppStore, profile: Profile, opp_id: str, client
                          details=f"Client wrote:\n{msg[:1500]}\n\nDraft reply:\n{reply}\n\n"
                                  f"Risks: {'; '.join(str(x) for x in v.get('risks') or []) or '-'}",
                          payload={"opp": opp_id})
+    added = thread[-1] if append else None
+
+    def merge(x: dict) -> dict:                          # the current thread (a sync may have added to it meanwhile)
+        if x["status"] not in REPLYABLE or (x.get("reply_ask") or "") != prev_ask:
+            raise OppError(f"{opp_id} changed while the reply was drafted — draft discarded.")
+        cur = list(x.get("thread") or []) + ([added] if added else [])
+        return {"status": "conversation", "thread": cur[-100:], "reply_draft": reply, "reply_ask": ask.id}
     try:
-        store.update(opp_id, note=f"reply drafted ({ask.id})", status="conversation", thread=thread,
-                     reply_draft=reply, reply_ask=ask.id,
-                     when=lambda x: None if x["status"] in REPLYABLE and (x.get("reply_ask") or "") == prev_ask
-                     else f"{opp_id} changed while the reply was drafted — draft discarded.")
+        store.update_with(opp_id, merge, note=f"reply drafted ({ask.id})")
     except OppError:
         rt.asks.decide(ask.id, "rejected", by="foundry", note="the lead changed while this was drafted")
         raise

@@ -16,6 +16,7 @@ export interface Opp {
   project?: string; notes?: string; drafted_at?: number; history?: HistoryEntry[]
   /** The send attempt for `ask` — "uncertain" when an API bid may or may not have gone out. */
   ask_execution?: string
+  reply_execution?: string
   /** Freelancer.com sync: last read, the project thread, an award (and its "start the project?" approval). */
   fl_synced_at?: number; fl_thread?: string; awarded?: string; award_ask?: string; lost_reason?: string
 }

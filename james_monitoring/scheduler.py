@@ -10,6 +10,7 @@ from .schedule_history import ScheduleHistory
 from .util import now, parse_hhmm
 
 log = logging.getLogger("jm.scheduler")
+HUNT_CAP = 600          # seconds: the opportunity hunt and the Freelancer.com sync each stop after this
 
 
 def due_jobs(cfg, state: dict, at: datetime) -> list[str]:
@@ -88,7 +89,7 @@ class Scheduler:
             jobs = ["checks"]
         for job in jobs:
             try:
-                if job.startswith("work:") or job == "github":
+                if job.startswith("work:") or job in ("github", "hunt"):
                     # Claims are acquired inside the coroutine: cancellation before its first instruction
                     # cannot leak an OS lock. A slow handler never blocks the other schedule families.
                     self.rt._spawn(self._run_job(job, at, require_due=True))
@@ -140,16 +141,7 @@ class Scheduler:
                     elif job == "flow":
                         await self.rt.run_flow()
                     elif job == "hunt":
-                        from .opportunities import OppStore, hunt
-                        try:
-                            await hunt(self.rt, OppStore(self.rt.ws.root), self.rt.cfg.opportunities)
-                        except Exception:  # noqa: BLE001 — never block the next hunt
-                            log.exception("hunt failed")
-                        from .connectors.freelancer import sync as freelancer_sync
-                        try:                     # bids, awards and messages — only with the freelancer_auto opt-in
-                            await freelancer_sync(self.rt, OppStore(self.rt.ws.root), self.rt.cfg.opportunities)
-                        except Exception:  # noqa: BLE001
-                            log.exception("freelancer sync failed")
+                        await self._hunt()
                     else:
                         raise ValueError("Unknown scheduled job")
                     record["status"] = "completed"
@@ -163,6 +155,21 @@ class Scheduler:
                 record["finished_at"] = now(self.rt.cfg.timezone).isoformat(timespec="seconds")
                 self.history.save(record)
             return record["status"] in ("completed", "skipped")
+
+    async def _hunt(self) -> None:
+        """The opportunity hunt, then the Freelancer.com sync (only with the freelancer_auto opt-in). Each runs under
+        a total time cap; the job itself is spawned (run_once), so reports, work sessions and flows never wait."""
+        from .connectors.freelancer import sync as freelancer_sync
+        from .opportunities import OppStore, hunt
+        for name, make in (("hunt", lambda: hunt(self.rt, OppStore(self.rt.ws.root), self.rt.cfg.opportunities)),
+                           ("freelancer sync", lambda: freelancer_sync(self.rt, OppStore(self.rt.ws.root),
+                                                                       self.rt.cfg.opportunities))):
+            try:
+                await asyncio.wait_for(make(), HUNT_CAP)
+            except asyncio.TimeoutError:
+                log.error("%s stopped after %ss", name, HUNT_CAP)
+            except Exception:  # noqa: BLE001 — never block the next hunt
+                log.exception("%s failed", name)
 
     def _first_start_catchup(self, state: dict, at: datetime) -> bool:
         """On the very first start, don't fire today's already-passed report/work sessions all at once."""

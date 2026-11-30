@@ -236,6 +236,10 @@ function NextStep({ o, data, onWon }: { o: Opp; data: OppData; onWon: () => void
     )
   }
 
+  if (['approved', 'sent', 'conversation'].includes(o.status) && ['uncertain', 'started'].includes(o.reply_execution ?? '')) {
+    return <UncertainSend o={o} label={label} reply />
+  }
+
   if (o.status === 'sent' || o.status === 'conversation') {
     return <Conversation o={o} data={data} onWon={onWon} />
   }
@@ -261,20 +265,22 @@ function NextStep({ o, data, onWon }: { o: Opp; data: OppData; onWon: () => void
   )
 }
 
-/** A send attempt (an API bid) that may or may not have gone out: the founder checks the platform and says. */
-function UncertainSend({ o, label }: { o: Opp; label: string }) {
+/** A send attempt (an API bid or client reply) that may or may not have gone out: the founder checks and says. */
+function UncertainSend({ o, label, reply = false }: { o: Opp; label: string; reply?: boolean }) {
   const ui = useUI()
   const { can } = useSession()
   const act = useOppAction()
-  const settle = (sent: boolean) => act.mutate({ action: 'outcome', id: o.id, sent },
-    { onSuccess: () => ui.toast(sent ? 'Recorded as sent' : 'Recorded as not sent — back to qualified') })
+  const ask = reply ? o.reply_ask : o.ask
+  const settle = (sent: boolean) => act.mutate({ action: 'outcome', id: o.id, sent, ...(reply ? { what: 'reply' } : {}) },
+    { onSuccess: () => ui.toast(sent ? 'Recorded as sent' : reply ? 'Recorded as not sent' : 'Recorded as not sent — back to qualified') })
   const href = o.url
   return (
-    <Panel icon={<ShieldAlert />} title="Did the proposal go out?" tone="warn">
+    <Panel icon={<ShieldAlert />} title={reply ? 'Did the reply go out?' : 'Did the proposal go out?'} tone="warn">
       <p className="text-[13px] text-muted">
-        Sending it{o.ask ? <> (<span className="font-mono">{o.ask}</span>)</> : null} failed part-way, so Foundry can’t tell whether {label} received it.
-        Nothing will be retried. Check the job on {label}, then record what you found.
+        Sending it{ask ? <> (<span className="font-mono">{ask}</span>)</> : null} failed part-way, so Foundry can’t tell whether {label} received it.
+        Nothing will be retried. Check the {reply ? 'conversation' : 'job'} on {label}, then record what you found.
       </p>
+      {reply && o.reply_draft && <TextBlock text={o.reply_draft} />}
       {href && (
         <a href={href} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex items-center gap-1 text-[13px] text-accent hover:underline">
           Open the job on {label} <ExternalLink className="size-3" />

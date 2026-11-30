@@ -33,6 +33,7 @@ class FakeFL:
         self.messages: list[dict] = []
         self.posted: list[tuple[str, str]] = []
         self.fail_post = False
+        self.newest_first = True                      # the order messages pages come in
 
     def __call__(self, req, timeout=30):
         self.reqs.append(req)
@@ -53,7 +54,10 @@ class FakeFL:
             return _R({"result": {"threads": [{"id": int(t), "context": {"type": "project", "id": int(p)}}
                                               for p, t in self.threads.items() if p in q["contexts[]"]]}})
         if u.path.endswith("/messages/0.1/messages/"):
-            return _R({"result": {"messages": [m for m in self.messages if str(m["thread_id"]) in q["threads[]"]]}})
+            ms = sorted((m for m in self.messages if str(m["thread_id"]) in q["threads[]"]),
+                        key=lambda m: (m["time_created"], m["id"]), reverse=self.newest_first)
+            off, lim = int(q.get("offset", ["0"])[0]), int(q["limit"][0])
+            return _R({"result": {"messages": ms[off:off + lim]}})
         if "/messages/0.1/threads/" in u.path and req.get_method() == "POST":
             if self.fail_post:
                 raise TimeoutError("read timed out")
@@ -302,3 +306,183 @@ def test_sync_without_a_token_is_refused(app, fake):
     with pytest.raises(ValueError, match="token"):
         _sync(app)
     assert op.freelancer_post_message is fl.freelancer_post_message      # re-exported for compatibility
+
+
+# -- audit third pass: bounded reads, pagination, locked merges, one sync at a time, settling an uncertain reply ------
+def test_messages_page_until_the_last_seen_one_newest_first(app, fake):
+    _setup(app)
+    oid_ = _lead(app)
+    fake.threads["77"] = "500"
+    fake.say("77", 1, "first")
+    app.fake.push({"reply": "ok", "risks": []})
+    _sync(app)
+    app.rt.asks.decide(app._opps().get(oid_)["reply_ask"], "rejected", by="Maria", note="later")
+    for i in range(2, 252):                                              # 250 new messages: 3 pages
+        fake.say("77", i, f"msg {i}")
+    _age(app, oid_)
+    app.fake.push({"reply": "ok", "risks": []})
+    out = _sync(app)
+    assert out["messages"] == 250 and out["requests"] == 4 + 3
+    th = app._opps().get(oid_)["thread"]
+    assert len(th) == fl.THREAD_KEEP and th[-1]["text"] == "msg 251"
+    app.rt.asks.decide(app._opps().get(oid_)["reply_ask"], "rejected", by="Maria", note="later")
+    fake.say("77", 252, "one more")
+    _age(app, oid_)
+    app.fake.push({"reply": "ok", "risks": []})
+    out = _sync(app)
+    assert out["messages"] == 1 and out["requests"] == 4 + 1               # stops at the first page (seen ids)
+
+
+def test_messages_oldest_first_continue_from_the_remembered_offset(app, fake):
+    _setup(app)
+    fake.newest_first = False
+    oid_ = _lead(app)
+    fake.threads["77"] = "500"
+    for i in range(1, 151):
+        fake.say("77", i, f"msg {i}", me=True)
+    out = _sync(app)
+    assert out["requests"] == 4 + 2 and app._opps().get(oid_)["fl_offsets"] == {"500": 100}
+    fake.say("77", 151, "new from the client")
+    _age(app, oid_)
+    app.fake.push({"reply": "ok", "risks": []})
+    out = _sync(app)
+    assert out["messages"] == 1 and out["requests"] == 4 + 1
+    assert app._opps().get(oid_)["thread"][-1]["text"] == "new from the client"
+
+
+def test_sync_merges_into_the_current_lead_not_a_stale_snapshot(app, fake, monkeypatch):
+    _setup(app)
+    oid_ = _lead(app)
+    fake.threads["77"] = "500"
+    fake.say("77", 1, "Hello?")
+    real = fl.freelancer_threads
+
+    def threads_and_a_concurrent_write(*a, **kw):                        # e.g. a reply sent while the sync reads
+        app._opps().update_with(oid_, lambda cur: {"thread": list(cur.get("thread") or []) + [
+            {"id": "777", "from": "you", "text": "sent meanwhile", "at": 1}], "fl_seen": ["777"]})
+        return real(*a, **kw)
+    monkeypatch.setattr(fl, "freelancer_threads", threads_and_a_concurrent_write)
+    app.fake.push({"reply": "Hi!", "risks": []})
+    _sync(app)
+    lead = app._opps().get(oid_)
+    assert [m["text"] for m in lead["thread"]][:2] == ["sent meanwhile", "Hello?"] and "777" in lead["fl_seen"]
+
+
+def test_only_one_sync_runs_at_a_time(app, fake):
+    _setup(app)
+    _lead(app)
+    assert fl._SYNC_LOCK.acquire(blocking=False)
+    try:
+        out = _sync(app)
+        assert out["skipped"] == "a sync is already running" and not fake.reqs
+    finally:
+        fl._SYNC_LOCK.release()
+    assert _sync(app)["checked"] == 1
+
+
+def test_freelancer_reads_are_bounded_in_time_size_and_depth():
+    class Slow:
+        def read1(self, n):
+            time.sleep(0.01)
+            return b" "
+    with pytest.raises(fl.FreelancerError, match="in time"):
+        fl._get("t", "/x/", opener=lambda req, timeout: Slow(), timeout=0.1)
+
+    class Deep:
+        def read(self, n=-1):
+            return b"[" * 1_000_000 + b"]" * 1_000_000
+    with pytest.raises(fl.FreelancerError, match="nested"):
+        fl._get("t", "/x/", opener=lambda req, timeout: Deep())
+
+    class Big:
+        def read1(self, n):
+            return b"x" * n
+    with pytest.raises(fl.FreelancerError, match="too large"):
+        fl._get("t", "/x/", opener=lambda req, timeout: Big())
+
+
+def test_uncertain_reply_can_be_settled_and_auto_drafting_resumes(app, fake):
+    _setup(app)
+    oid_ = _lead(app)
+    fake.threads["77"] = "500"
+    fake.say("77", 1, "Hello?")
+    app.fake.push({"reply": "Hi there!", "risks": []})
+    _sync(app)
+    ask = app._opps().get(oid_)["reply_ask"]
+    fake.fail_post = True
+    with pytest.raises(Exception, match="uncertain"):
+        app.decide(ask, "approved")
+    shown = next(o for o in app.opportunities_state()["items"] if o["id"] == oid_)
+    assert shown["reply_execution"] == "uncertain"
+    fake.say("77", 2, "Still there?")                                   # blocked while the reply is uncertain
+    _age(app, oid_)
+    assert _sync(app)["drafts"] == 0
+    with pytest.raises(PermissionError):
+        app.opportunities_post({"action": "outcome", "id": oid_, "what": "reply", "sent": True},
+                               {"name": "Tom", "role": "admin"})
+    app.opportunities_post({"action": "outcome", "id": oid_, "what": "reply", "sent": True})
+    a = app.rt.asks.get(ask)
+    assert a.status == "approved" and a.execution["status"] == "reconciled" and fake.posted == []
+    lead = app._opps().get(oid_)
+    assert lead["thread"][-1]["from"] == "you" and lead["thread"][-1]["text"] == "Hi there!"
+    assert lead["status"] == "conversation"
+    with pytest.raises(ValueError, match="No uncertain reply"):
+        app.opportunities_post({"action": "outcome", "id": oid_, "what": "reply", "sent": False})
+    # the manually sent reply coming back from the API takes its id instead of being added twice
+    fake.messages.append({"id": 8001, "thread_id": 500, "from_user": ME, "message": "Hi there!",
+                          "time_created": int(time.time())})
+    fake.say("77", 3, "Great, when can you start?")
+    _age(app, oid_)
+    app.fake.push({"reply": "Tomorrow.", "risks": []})
+    out = _sync(app)
+    assert out["drafts"] == 1                                            # unblocked
+    th = app._opps().get(oid_)["thread"]
+    assert [m["text"] for m in th].count("Hi there!") == 1 and any(m.get("id") == "8001" for m in th)
+
+
+def test_uncertain_reply_settled_as_not_sent(app, fake):
+    _setup(app)
+    oid_ = _lead(app)
+    fake.threads["77"] = "500"
+    fake.say("77", 1, "Hello?")
+    app.fake.push({"reply": "Hi there!", "risks": []})
+    _sync(app)
+    ask = app._opps().get(oid_)["reply_ask"]
+    fake.fail_post = True
+    with pytest.raises(Exception):
+        app.decide(ask, "approved")
+    app.opportunities_post({"action": "outcome", "id": oid_, "what": "reply", "sent": False})
+    assert app.rt.asks.get(ask).status == "rejected"
+    assert all(m["from"] == "client" for m in app._opps().get(oid_)["thread"])
+    app.fake.push({"reply": "Hello — yes.", "risks": []})                # a manual re-draft is allowed again
+    app.opportunities_post({"action": "reply", "id": oid_, "message": "Hello?"})
+
+
+def test_scheduled_hunt_is_capped_and_never_holds_the_tick(app, monkeypatch):
+    import asyncio
+
+    from james_monitoring import scheduler as sch
+
+    async def forever(*a, **kw):
+        await asyncio.sleep(30)
+    monkeypatch.setattr(op, "hunt", forever)
+    monkeypatch.setattr(fl, "sync", forever)
+    s = sch.Scheduler(app.rt)
+    monkeypatch.setattr(sch, "HUNT_CAP", 0.1)
+    t0 = time.monotonic()
+    app.submit(s._hunt())
+    assert time.monotonic() - t0 < 3                                     # both stopped at the cap
+    monkeypatch.setattr(sch, "HUNT_CAP", 60)
+    monkeypatch.setattr(sch, "due_jobs", lambda *a, **kw: ["hunt"])
+    s._first = False
+
+    async def tick():
+        t = time.monotonic()
+        done = await s.run_once()
+        took = time.monotonic() - t
+        for task in list(app.rt._bg):
+            task.cancel()
+        await asyncio.gather(*list(app.rt._bg), return_exceptions=True)
+        return done, took
+    done, took = app.submit(tick())
+    assert done == ["hunt"] and took < 2

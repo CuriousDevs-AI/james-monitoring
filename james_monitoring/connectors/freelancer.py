@@ -11,11 +11,17 @@ Every read uses the Vault entry with READ access (`write=False`), so it never sp
 message. Endpoints and parameters follow the official API/SDK (freelancer-sdk-python): `projects[]`, `bidders[]`,
 `threads[]`, `contexts[]` + `context_type=project`; a reply is form-encoded `message=` on
 `POST /messages/0.1/threads/<id>/messages/`.
+
+Reads are chunked against a wall-clock deadline and a byte cap (a trickling server fails cleanly). One sync runs at a
+time per process (manual and scheduled share the mutex). Messages are read per thread, page by page (`limit` +
+`offset`, as the SDK documents), only until the last message already seen; every write to a lead re-reads it under the
+store lock (`OppStore.update_with`), so a sync never writes back a stale snapshot.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -27,11 +33,37 @@ SYNC_MAX_REQUESTS = 20                    # per sync, all endpoints together
 SYNC_MIN_GAP = 15 * 60                    # a lead is re-synced at most every 15 minutes
 SYNC_BATCH = 20                           # leads per sync (ids are batched into one request per endpoint)
 THREAD_KEEP = 100                         # messages kept per lead
+MSG_PAGE = 100                            # messages per request
+MSG_PAGES_PER_THREAD = 5                  # pages read for one thread in one sync (then it continues next time)
+READ_MAX = 4_000_000                      # bytes per answer
+READ_TIMEOUT = 30                         # seconds for a whole answer, however slowly it trickles
 SEEN_KEEP = 500                           # message ids remembered for dedupe
 SYNCABLE = ("sent", "conversation")
 AWARDED = ("awarded", "pending")          # pending = awarded, waiting for the freelancer to accept
 LOST_BID = {"rejected": "the client rejected the bid", "revoked": "the award was revoked",
             "canceled": "the award was cancelled", "cancelled": "the award was cancelled"}
+
+
+_SYNC_LOCK = threading.Lock()             # one sync at a time in this process (manual "Sync now" + scheduled)
+
+
+class FreelancerError(ValueError):
+    pass
+
+
+def _read_json(resp, timeout: float = READ_TIMEOUT):
+    """The answer's JSON, read in chunks against a total deadline and READ_MAX bytes."""
+    from .mcp import read_bounded
+    try:
+        body = read_bounded(resp, READ_MAX, time.monotonic() + timeout, "Freelancer.com", err=FreelancerError)
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+    try:
+        return json.loads(body or b"null")
+    except (RecursionError, MemoryError):
+        raise FreelancerError("Freelancer.com sent JSON that is too deeply nested or too large.") from None
 
 
 def _ua() -> str:
@@ -45,7 +77,7 @@ def _get(token: str, path: str, params: list[tuple[str, str]] | dict | None = No
     req = urllib.request.Request(f"{FL_API}{path}{'?' + q if q else ''}",
                                  headers={"freelancer-oauth-v1": token, "User-Agent": _ua(),
                                           "Accept": "application/json"})
-    return json.loads((opener or urlopen)(req, timeout=timeout).read(4_000_000))
+    return _read_json((opener or urlopen)(req, timeout=timeout), timeout)
 
 
 # -- search / bid (moved from opportunities.py; re-exported there) -----------------------------------------
@@ -115,10 +147,23 @@ def freelancer_threads(token: str, project_ids: list[str], opener=None) -> dict[
     return out
 
 
-def freelancer_messages(token: str, thread_ids: list[str], opener=None) -> list[dict]:
-    params = [("threads[]", str(t)) for t in thread_ids] + [("limit", "100")]
+def freelancer_messages(token: str, thread_ids: list[str], offset: int = 0, opener=None,
+                        limit: int = MSG_PAGE) -> list[dict]:
+    """One page of messages, in the API's own order (the sync works out whether it is newest-first)."""
+    params = [("threads[]", str(t)) for t in thread_ids] + [("limit", str(limit)), ("offset", str(int(offset)))]
     msgs = (_get(token, "/messages/0.1/messages/", params, opener=opener).get("result") or {}).get("messages") or []
-    return sorted((m for m in msgs if isinstance(m, dict)), key=lambda m: (m.get("time_created") or 0, m.get("id") or 0))
+    return [m for m in msgs if isinstance(m, dict)]
+
+
+def _msg_key(m: dict):
+    mid = str(m.get("id") or "")
+    return (m.get("time_created") or 0, int(mid) if mid.isdigit() else 0)
+
+
+def _newest_first(page: list[dict]) -> bool | None:
+    if len(page) < 2:
+        return None
+    return _msg_key(page[0]) > _msg_key(page[-1])
 
 
 def freelancer_post_message(token: str, thread_id: str, text: str, opener=None) -> dict:
@@ -165,7 +210,18 @@ class _Budget:
 
 async def sync(rt, store, profile, manual: bool = False, opener=None, now: float | None = None) -> dict:
     """Read bids, project status and messages for Freelancer.com leads that are out. Read-only on the platform.
-    Scheduled runs only with the `freelancer_auto` opt-in (ToS §33); "Sync now" may run any time."""
+    Scheduled runs only with the `freelancer_auto` opt-in (ToS §33); "Sync now" may run any time. One sync at a time:
+    a second one (manual or scheduled) returns at once with `skipped`."""
+    if not _SYNC_LOCK.acquire(blocking=False):
+        return {"checked": 0, "awards": 0, "lost": 0, "messages": 0, "drafts": 0, "requests": 0, "errors": {},
+                "skipped": "a sync is already running"}
+    try:
+        return await _sync(rt, store, profile, manual, opener, now)
+    finally:
+        _SYNC_LOCK.release()
+
+
+async def _sync(rt, store, profile, manual: bool, opener, now: float | None) -> dict:
     from ..opportunities import OppError, _vault_read, hunter_of
     from ..vault import NeedsApproval
     out = {"checked": 0, "awards": 0, "lost": 0, "messages": 0, "drafts": 0, "requests": 0, "errors": {}}
@@ -202,31 +258,61 @@ async def sync(rt, store, profile, manual: bool = False, opener=None, now: float
         return fn(token, *a, opener=opener)
 
     ids = [str(o["ext"]) for o in leads]
-    bids, projects, threads, msgs, me = {}, {}, {}, [], None
+    bids, projects, threads, me = {}, {}, {}, None
+    by_thread: dict[str, list[dict]] = {}
+    offsets: dict[str, int] = {}                         # where an oldest-first thread continues next time
+    done_threads: set[str] = set()                       # threads read up to the newest message
+
+    async def read_thread(tid: str, seen: set[str], start: int) -> None:
+        """Pages of one thread until a page reaches a message already seen (newest-first) or the end."""
+        got: list[dict] = []
+        offset, restarted = start, False
+        try:
+            for _ in range(MSG_PAGES_PER_THREAD):
+                page = await asyncio.to_thread(call, freelancer_messages, [tid], offset)
+                order = _newest_first(page)
+                hit = any(str(m.get("id") or "") in seen for m in page)
+                if offset == start and start > 0 and not restarted and (order is True or (page and not hit)):
+                    offset, restarted = 0, True               # the remembered position no longer lines up
+                    continue
+                got += page
+                if len(page) < MSG_PAGE:
+                    offsets[tid] = offset if order is not True else 0
+                    done_threads.add(tid)
+                    return
+                if order is True and hit:
+                    offsets[tid] = 0
+                    done_threads.add(tid)
+                    return
+                offset += MSG_PAGE
+            offsets[tid] = 0 if _newest_first(got) else offset   # page cap: oldest-first continues from here
+        finally:
+            by_thread[tid] = sorted(got, key=_msg_key)
+
     try:
         me = await asyncio.to_thread(call, freelancer_self_id)
         bids = await asyncio.to_thread(call, freelancer_bids, me, ids)
         projects = await asyncio.to_thread(call, freelancer_projects, ids)
         threads = await asyncio.to_thread(call, freelancer_threads, ids)
-        tids = [t for p in ids for t in threads.get(p, [])]
-        for i in range(0, len(tids), 20):
-            msgs += await asyncio.to_thread(call, freelancer_messages, tids[i:i + 20])
+        for o in leads:
+            seen = {str(x) for x in o.get("fl_seen") or []} | {str(m["id"]) for m in o.get("thread") or []
+                                                                 if isinstance(m, dict) and m.get("id")}
+            for tid in threads.get(str(o["ext"]), []):
+                await read_thread(tid, seen, int((o.get("fl_offsets") or {}).get(tid) or 0))
     except _OutOfBudget:
         out["errors"]["rate"] = f"stopped at {SYNC_MAX_REQUESTS} requests; the rest syncs next time"
     except Exception as e:  # noqa: BLE001 — nothing is written for a sync that couldn't read
         out["errors"]["api"] = f"{type(e).__name__}: {str(e)[:160]}"
         if me is None or not bids and not projects:
             return out
-    by_thread: dict[str, list[dict]] = {}
-    for m in msgs:
-        by_thread.setdefault(str(m.get("thread_id")), []).append(m)
-
     for o in leads:
         pid = str(o["ext"])
+        tids = threads.get(pid, [])
         try:
             await _sync_lead(rt, store, profile, o, me, bids.get(pid), projects.get(pid),
-                             [m for t in threads.get(pid, []) for m in by_thread.get(t, [])],
-                             (threads.get(pid) or [""])[0], out, now)
+                             sorted((m for t in tids for m in by_thread.get(t, [])), key=_msg_key),
+                             (tids or [""])[0], out, now, complete=all(t in done_threads for t in tids),
+                             offsets={t: offsets[t] for t in tids if t in offsets})
         except OppError as e:
             out["errors"][o["id"]] = str(e)[:160]
         out["checked"] += 1
@@ -240,36 +326,50 @@ class _OutOfBudget(Exception):
 
 
 async def _sync_lead(rt, store, profile, o: dict, me, bid, project, msgs: list[dict], thread_id: str,
-                     out: dict, now: float) -> None:
+                     out: dict, now: float, complete: bool = True, offsets: dict | None = None) -> None:
     from ..opportunities import REPLYABLE, OppError, _ask_pending, draft_reply
     oid_ = o["id"]
-    # 1) messages: append new ones (dedupe by id, keep the last THREAD_KEEP)
-    seen = set(str(x) for x in o.get("fl_seen") or [])
-    thread = list(o.get("thread") or [])
-    seen |= {str(m["id"]) for m in thread if m.get("id")}
+    # 1) messages: merged into the lead as it is now, under the store lock (dedupe by id, keep THREAD_KEEP)
     new_client: list[str] = []
-    for m in msgs:
-        mid = str(m.get("id") or "")
-        if not mid or mid in seen:
-            continue
-        seen.add(mid)
-        mine = me is not None and str(m.get("from_user")) == str(me)
-        text = str(m.get("message") or "").strip()[:4000]
-        if not text:
-            continue
-        thread.append({"id": mid, "from": "you" if mine else "client", "text": text,
-                       "at": int(m.get("time_created") or now)})
-        if not mine:
-            new_client.append(text)
-    thread = thread[-THREAD_KEEP:]
-    fields = {"fl_synced_at": int(now), "fl_seen": sorted(seen, key=lambda s: (len(s), s))[-SEEN_KEEP:],
-              "thread": thread}
-    if thread_id:
-        fields["fl_thread"] = thread_id
-    note = f"{len(new_client)} new client message(s) on Freelancer.com" if new_client else ""
-    if new_client and o["status"] == "sent":
-        fields["status"] = "conversation"
-    store.update(oid_, note=note, when=lambda x: None if x["status"] in SYNCABLE else "moved on", **fields)
+
+    def merge(cur: dict) -> dict:
+        if cur["status"] not in SYNCABLE:
+            raise OppError("moved on")
+        new_client.clear()
+        thread = list(cur.get("thread") or [])
+        seen = {str(x) for x in cur.get("fl_seen") or []} | {str(m["id"]) for m in thread if m.get("id")}
+        for m in msgs:
+            mid = str(m.get("id") or "")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            mine = me is not None and str(m.get("from_user")) == str(me)
+            text = str(m.get("message") or "").strip()[:4000]
+            if not text:
+                continue
+            if mine:                                     # a reply recorded without its id (settled by hand)
+                twin = next((t for t in reversed(thread) if t.get("from") == "you" and not t.get("id")
+                             and t.get("text", "").strip() == text), None)
+                if twin is not None:
+                    twin["id"] = mid
+                    continue
+            thread.append({"id": mid, "from": "you" if mine else "client", "text": text,
+                           "at": int(m.get("time_created") or now)})
+            if not mine:
+                new_client.append(text)
+        fields = {"fl_seen": sorted(seen, key=lambda s: (len(s), s))[-SEEN_KEEP:], "thread": thread[-THREAD_KEEP:]}
+        if complete:                                     # a thread cut short by the request cap is re-read soon
+            fields["fl_synced_at"] = int(now)
+        if offsets:
+            fields["fl_offsets"] = {**(cur.get("fl_offsets") or {}), **offsets}
+        if thread_id:
+            fields["fl_thread"] = thread_id
+        if new_client and cur["status"] == "sent":
+            fields["status"] = "conversation"
+        return fields
+    lead = store.update_with(oid_, merge, note=lambda f: f"{len(new_client)} new client message(s) on "
+                             "Freelancer.com" if new_client else "")
+    thread = lead.get("thread") or []
     out["messages"] += len(new_client)
 
     # 2) award / lost

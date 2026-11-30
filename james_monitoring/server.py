@@ -1127,6 +1127,11 @@ class App:
                     o["ask_execution"] = str(self.rt.asks.get(o["ask"]).execution.get("status") or "")
                 except AskError:
                     o["ask_execution"] = ""
+            if o["status"] in ("approved", "sent", "conversation") and o.get("reply_ask"):
+                try:
+                    o["reply_execution"] = str(self.rt.asks.get(o["reply_ask"]).execution.get("status") or "")
+                except AskError:
+                    o["reply_execution"] = ""
         return {"profile": asdict(p), "items": shown, "counts": counts, "drafted_today": store.drafted_today(),
                 "hunter": {"id": h.id, "name": h.name} if h else None,
                 "platforms": {k: {"label": v[0], "mode": mode_for(k, p), "url": v[2]} for k, v in PLATFORMS.items()},
@@ -1437,6 +1442,8 @@ class App:
                 if user.get("role", "owner") != "owner":
                     raise PermissionError("Only the owner can settle an uncertain send.")
                 sent = b.get("sent") is True
+                if b.get("what") == "reply":
+                    return self._settle_reply(store, oid_, sent, by, str(b.get("evidence") or "").strip())
                 o = store.get(oid_)
                 ask_id = str(o.get("ask") or "")
                 try:
@@ -1460,6 +1467,30 @@ class App:
         except OppError as e:
             raise ValueError(str(e)) from None
         raise ValueError("Unknown opportunities action.")
+
+    def _settle_reply(self, store, oid_: str, sent: bool, by: str, evidence: str) -> dict:
+        """An uncertain Freelancer.com reply, settled by the owner: reconciled on the ask (never re-sent), the reply
+        recorded in the thread when it did go out. The settled ask is no longer pending, so the next client message
+        is auto-drafted again."""
+        import time as _t
+        from .opportunities import OppError
+        o = store.get(oid_)
+        ask_id = str(o.get("reply_ask") or "")
+        try:
+            ex = self.rt.asks.get(ask_id).execution.get("status") if ask_id else ""
+        except AskError:
+            ex = ""
+        if ex not in ("started", "uncertain"):
+            raise OppError("No uncertain reply to settle for this lead.")
+        evidence = evidence or ("the founder checked Freelancer.com: the reply is in the thread (sent manually or by "
+                                "the attempt)" if sent else "the founder checked Freelancer.com: the reply was not sent")
+        self.submit(self.rt.reconcile_ask(ask_id, "completed" if sent else "not_completed", by, evidence), timeout=60)
+        if sent:
+            text = str(o.get("reply_draft") or "").strip()
+            return store.update_with(oid_, lambda cur: _with_sent_reply(cur, text, "", int(_t.time())),
+                                     note="reply sent (confirmed by the founder)")
+        return store.update(oid_, note="reply not sent (confirmed by the founder) — draft it again or answer on "
+                                       "Freelancer.com")
 
     def _opportunity_won(self, store, prof, oid_: str, by: str) -> dict:
         import time as _t
@@ -1631,6 +1662,10 @@ class App:
             msg = str(err).replace(token, "[secret]") if token else str(err)
             rt._audit("system", by, "connector test failed", platform, {"error": msg[:300]})
             return {"platform": platform, "ok": False, "error": msg[:500]}
+        except Exception as err:  # noqa: BLE001 — a hostile answer (deep JSON, …) is a readable failure, not a 500
+            rt._audit("system", by, "connector test failed", platform, {"error": type(err).__name__})
+            return {"platform": platform, "ok": False,
+                    "error": f"The {spec.label} MCP server's answer couldn't be read ({type(err).__name__})."}
         rt._audit("system", by, "connector test", platform, {"tools": len(out["tools"]), "missing": out["missing"]})
         return {**out, "ok": True}
 
@@ -1735,10 +1770,8 @@ class App:
         asks.decide(pre.id, "approved", by=by, note=note)
         asks.finish_execution(pre.id, "succeeded")
         mid = str((res.get("result") or {}).get("id") or "")
-        sent = {"from": "you", "text": text, "at": int(_t.time()), **({"id": mid} if mid else {})}
-        store.update(o["id"], note=f"reply sent via Freelancer.com API ({mid or 'ok'})", reply_approved=text,
-                     thread=(list(store.get(o["id"]).get("thread") or []) + [sent])[-100:],
-                     fl_seen=(list(store.get(o["id"]).get("fl_seen") or []) + ([mid] if mid else []))[-500:])
+        store.update_with(o["id"], lambda cur: _with_sent_reply(cur, text, mid, int(_t.time())),
+                          note=f"reply sent via Freelancer.com API ({mid or 'ok'})")
         rt._audit("decision", by, "approved", pre.id, {"opp": o["id"], "sent": "freelancer api"})
         return f"{pre.id} approved — reply sent on Freelancer.com"
 
@@ -3282,6 +3315,19 @@ AUDIT_LABEL = {"/api/money": "money", "/api/tasks": "create task", "/api/task": 
 
 _STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
                  ".woff2": "font/woff2", ".woff": "font/woff", ".png": "image/png", ".ico": "image/x-icon"}
+
+
+def _with_sent_reply(cur: dict, text: str, mid: str, at: int) -> dict:
+    """Fields recording a reply we sent, merged into the lead as it is now (OppStore.update_with): appended once
+    (a sync may already have stored it by id) and its id remembered so the sync never adds it again."""
+    from .connectors.freelancer import SEEN_KEEP, THREAD_KEEP
+    thread = list(cur.get("thread") or [])
+    seen = [str(x) for x in cur.get("fl_seen") or []]
+    if not (mid and any(str(m.get("id") or "") == mid for m in thread)):
+        thread.append({"from": "you", "text": text, "at": at, **({"id": mid} if mid else {})})
+    if mid and mid not in seen:
+        seen.append(mid)
+    return {"reply_approved": text, "thread": thread[-THREAD_KEEP:], "fl_seen": seen[-SEEN_KEEP:]}
 
 
 def _static_file(web, path: str) -> tuple[bytes, str] | None:

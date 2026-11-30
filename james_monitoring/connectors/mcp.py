@@ -8,6 +8,10 @@ connection pinned to a validated public IP, no environment proxies, redirects ne
 Flow: `initialize` → `notifications/initialized` → `tools/list` (paginated) → `tools/call`. A response may come as
 `application/json` or as a `text/event-stream` (SSE) whose events carry JSON-RPC messages; the server's
 `Mcp-Session-Id` header is sent back on every later request.
+
+Every read is chunked against a wall-clock deadline (the client's `timeout`, for the whole answer) and a byte cap, so
+a server that trickles bytes can't hold a caller longer than that. A 404 on a request that carried a session id means
+the session expired: a read (`tools/list`, a search) re-initialises once and retries; a write is never retried.
 """
 from __future__ import annotations
 
@@ -25,12 +29,55 @@ SCHEMES = ("https",)               # tests widen this to http for a loopback fak
 MAX_BYTES = 2_000_000              # per response
 MAX_TOOLS = 500
 MAX_PAGES = 10
+CHUNK = 16_384
+READ_VERBS = {"find", "search", "get", "list", "fetch", "read", "lookup", "query"}
+WRITE_WORDS = {"create", "confirm", "submit", "send", "draft", "drafts", "prepare", "update", "delete", "apply", "post",
+               "proposal", "propose", "accept", "withdraw", "set", "add", "remove", "edit", "save", "publish"}
 UA = "Foundry-connector/1.0 (self-hosted)"
 CLIENT_INFO = {"name": "foundry", "version": "1.0"}
 
 
 class MCPError(ValueError):
     pass
+
+
+class SessionExpired(MCPError):
+    pass
+
+
+def read_bounded(r, cap: int, deadline: float, what: str = "The server", err=MCPError) -> bytes:
+    """The whole body of `r`, read in chunks: at most `cap` bytes, finished by the monotonic `deadline`. Each chunk is
+    one socket read (`read1`), so a trickling server is caught between chunks, not after the cap fills."""
+    read1 = getattr(r, "read1", None)
+    if read1 is None:                                    # not a socket stream (a test double): one bounded read
+        body = r.read(cap + 1) or b""
+        if len(body) > cap:
+            raise err(f"{what}'s answer is too large.")
+        return body
+    buf = bytearray()
+    while True:
+        if time.monotonic() > deadline:
+            raise err(f"{what} didn't answer in time.")
+        chunk = read1(min(CHUNK, cap + 1 - len(buf)))
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+        if len(buf) > cap:
+            raise err(f"{what}'s answer is too large.")
+
+
+def _loads(payload):
+    """json.loads that turns a hostile nesting depth / size into a clean MCPError."""
+    try:
+        return json.loads(payload)
+    except (RecursionError, MemoryError):
+        raise MCPError("The MCP server sent JSON that is too deeply nested or too large.") from None
+
+
+def is_read_tool(name: str) -> bool:
+    """A tool whose name says it only reads (find_jobs, get_job_posting, …) — safe to retry on an expired session."""
+    words = [w for w in re.split(r"[^a-z]+", re.sub(r"([a-z])([A-Z])", r"\1_\2", name or "").lower()) if w]
+    return bool(words) and words[0] in READ_VERBS and not WRITE_WORDS.intersection(words)
 
 
 def check_url(url: str) -> str:
@@ -93,38 +140,46 @@ class MCPClient:
             if e.code in (401, 403):
                 raise MCPError(f"The MCP server refused the token ({e.code}) — check the Vault entry.") from None
             if e.code == 404 and self.session:
-                raise MCPError("The MCP session expired (404) — try again.") from None
+                raise SessionExpired("The MCP session expired (404).") from None
             raise MCPError(f"The MCP server answered {e.code}: {self._scrub(body)[:300]}") from None
         except (urllib.error.URLError, TimeoutError, OSError, web.ToolError) as e:
             raise MCPError(f"Couldn't reach the MCP server: {self._scrub(getattr(e, 'reason', e))}"[:300]) from None
 
-    def _read_json(self, r) -> object:
-        body = r.read(self.max_bytes + 1)
-        if len(body) > self.max_bytes:
-            raise MCPError("The MCP server's answer is too large.")
+    def _read_json(self, r, deadline: float | None = None) -> object:
+        deadline = time.monotonic() + self.timeout if deadline is None else deadline
+        body = read_bounded(r, self.max_bytes, deadline, "The MCP server")
         try:
-            return json.loads(body or b"null")
+            return _loads(body or b"null")
+        except MCPError:
+            raise
         except ValueError:
             raise MCPError("The MCP server sent invalid JSON.") from None
 
-    def _read_sse(self, r, want_id: int):
-        """Read events until the response with our id arrives (server notifications/requests in between are
-        skipped). Bounded by size and time."""
-        deadline = time.monotonic() + self.timeout
-        total, data = 0, []
+    def _lines(self, r, deadline: float):
+        """The stream's lines, read in chunks (never a blocking readline): bounded by size and the deadline."""
+        read1 = getattr(r, "read1", None) or r.read
+        total, buf = 0, b""
         while True:
             if time.monotonic() > deadline:
                 raise MCPError("The MCP server didn't answer in time.")
-            line = r.readline(self.max_bytes + 1)
-            total += len(line)
+            chunk = read1(CHUNK)
+            total += len(chunk or b"")
             if total > self.max_bytes:
                 raise MCPError("The MCP server's answer is too large.")
-            if not line:                                   # stream ended
-                if data:
-                    found = self._match("\n".join(data), want_id)
-                    if found is not None:
-                        return found
-                raise MCPError("The MCP server closed the stream without an answer.")
+            if not chunk:
+                if buf:
+                    yield buf
+                return
+            buf += chunk
+            *done, buf = buf.split(b"\n")
+            yield from done
+
+    def _read_sse(self, r, want_id: int, deadline: float | None = None):
+        """Read events until the response with our id arrives (server notifications/requests in between are
+        skipped). Bounded by size and time."""
+        deadline = time.monotonic() + self.timeout if deadline is None else deadline
+        data: list[str] = []
+        for line in self._lines(r, deadline):
             text = line.decode("utf-8", "replace").rstrip("\r\n")
             if text == "":
                 if data:
@@ -138,11 +193,18 @@ class MCPClient:
             field, _, value = text.partition(":")
             if field == "data":
                 data.append(value[1:] if value.startswith(" ") else value)
+        if data:                                           # stream ended
+            found = self._match("\n".join(data), want_id)
+            if found is not None:
+                return found
+        raise MCPError("The MCP server closed the stream without an answer.")
 
     @staticmethod
     def _match(payload: str, want_id: int):
         try:
-            msg = json.loads(payload)
+            msg = _loads(payload)
+        except MCPError:
+            raise
         except ValueError:
             return None
         for m in msg if isinstance(msg, list) else [msg]:
@@ -158,7 +220,24 @@ class MCPClient:
             self.session = sid
 
     # -- JSON-RPC ----------------------------------------------------------------------------
-    def request(self, method: str, params: dict | None = None):
+    def request(self, method: str, params: dict | None = None, read_only: bool = False):
+        """One JSON-RPC call. `read_only`: on an expired session (404) re-initialise once and retry; otherwise an
+        expired session is reported and the call is never repeated (a write must not be sent twice)."""
+        try:
+            return self._request(method, params)
+        except SessionExpired:
+            if not read_only:
+                raise MCPError(f"The MCP session expired (404) before {method} — nothing was confirmed and nothing "
+                               "will be retried. Try again.") from None
+        self.session, self.protocol = "", ""
+        self.initialize()
+        try:
+            return self._request(method, params)
+        except SessionExpired:
+            raise MCPError("The MCP session expired again right after reconnecting — try again later.") from None
+
+    def _request(self, method: str, params: dict | None = None):
+        deadline = time.monotonic() + self.timeout
         self._next += 1
         rid = self._next
         msg = {"jsonrpc": "2.0", "id": rid, "method": method, **({"params": params} if params is not None else {})}
@@ -167,9 +246,9 @@ class MCPClient:
                 self._session_from(r)
             ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype == "text/event-stream":
-                resp = self._read_sse(r, rid)
+                resp = self._read_sse(r, rid, deadline)
             elif ctype == "application/json":
-                resp = self._read_json(r)
+                resp = self._read_json(r, deadline)
                 if isinstance(resp, list):
                     resp = next((m for m in resp if isinstance(m, dict) and m.get("id") == rid), None)
             else:
@@ -184,7 +263,7 @@ class MCPClient:
     def notify(self, method: str, params: dict | None = None) -> None:
         msg = {"jsonrpc": "2.0", "method": method, **({"params": params} if params is not None else {})}
         with self._send(msg) as r:
-            r.read(64_000)                                 # 202 Accepted, normally empty
+            read_bounded(r, 64_000, time.monotonic() + self.timeout, "The MCP server")   # 202, normally empty
 
     def initialize(self) -> dict:
         res = self.request("initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
@@ -199,7 +278,7 @@ class MCPClient:
     def list_tools(self) -> list[dict]:
         tools, cursor = [], None
         for _ in range(MAX_PAGES):
-            res = self.request("tools/list", {"cursor": cursor} if cursor else {})
+            res = self.request("tools/list", {"cursor": cursor} if cursor else {}, read_only=True)
             if not isinstance(res, dict):
                 raise MCPError("The MCP server's tools/list answer is malformed.")
             for t in res.get("tools") or []:
@@ -212,10 +291,13 @@ class MCPClient:
                 break
         return tools[:MAX_TOOLS]
 
-    def call_tool(self, name: str, arguments: dict):
+    def call_tool(self, name: str, arguments: dict, read_only: bool | None = None):
         """The tool's result: its structured content if any, else its text parsed as JSON when possible, else the
-        text. A tool-level error (`isError`) raises with the tool's message (scrubbed)."""
-        res = self.request("tools/call", {"name": name, "arguments": arguments})
+        text. A tool-level error (`isError`) raises with the tool's message (scrubbed). `read_only` (default: from
+        the tool's name, see `is_read_tool`) allows one reconnect on an expired session."""
+        if read_only is None:
+            read_only = is_read_tool(name)
+        res = self.request("tools/call", {"name": name, "arguments": arguments}, read_only=read_only)
         if not isinstance(res, dict):
             raise MCPError(f"{name}: malformed result.")
         texts = [str(c.get("text") or "") for c in res.get("content") or []
@@ -226,7 +308,9 @@ class MCPClient:
             return res["structuredContent"]
         joined = "\n".join(texts)
         try:
-            return json.loads(joined)
+            return _loads(joined)
+        except MCPError:
+            raise
         except ValueError:
             return joined
 

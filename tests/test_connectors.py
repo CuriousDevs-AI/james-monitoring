@@ -3,6 +3,7 @@ answers, session id), runtime tool discovery with aliases, a clear mismatch mess
 proposal sent as draft + confirm exactly once on the founder's approval — with the token never in results/audit."""
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -42,6 +43,9 @@ class FakeMCP:
         self.methods: list[str] = []
         self.sessions_seen: list[str] = []
         self.fail_confirm = False
+        self.expire: set[str] = set()                  # methods answered once with 404 (an expired session)
+        self.raw: dict[str, bytes] = {}                # methods answered with this exact JSON body
+        self.trickle: set[str] = set()                 # methods answered one byte at a time, slowly
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -58,9 +62,32 @@ class FakeMCP:
                     fake.sessions_seen.append(self.headers.get("Mcp-Session-Id", ""))
                     if self.headers.get("Mcp-Session-Id") != "sess-42":
                         return self._send(400, {"error": "no session"})
+                if method in fake.expire:
+                    fake.expire.discard(method)
+                    return self._send(404, {"error": "session not found"})
                 if "id" not in body:                       # a notification
                     self.send_response(202)
                     self.end_headers()
+                    return
+                if method in fake.raw:
+                    data = fake.raw[method]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if method in fake.trickle:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    try:
+                        for _ in range(400):               # ":" comment bytes, slowly, never an answer
+                            self.wfile.write(b":")
+                            self.wfile.flush()
+                            time.sleep(0.02)
+                    except OSError:
+                        pass
                     return
                 result = fake.handle(method, body.get("params") or {})
                 msg = {"jsonrpc": "2.0", "id": body["id"], **result}
@@ -323,3 +350,56 @@ def test_contra_uses_its_own_aliases_and_no_label(app, loopback):
         assert cn == "confirm_proposal" and ca == {"confirmationToken": "D-9"}
     finally:
         s.close()
+
+
+# -- bounded reads, hostile JSON, expired sessions (audit 3.H2, 3.L2, 3.L4) --------------------------------------------
+def test_a_trickling_server_fails_cleanly_within_the_deadline(server):
+    c = MCPClient(server.url, TOKEN, timeout=0.6)
+    c.initialize()
+    server.trickle.add("tools/list")
+    t0 = time.monotonic()
+    with pytest.raises(MCPError, match="in time"):
+        c.list_tools()
+    assert time.monotonic() - t0 < 3
+
+
+def test_bounded_reader_caps_bytes_and_time():
+    class Slow:
+        def read1(self, n):
+            time.sleep(0.01)
+            return b"x"
+    with pytest.raises(MCPError, match="in time"):
+        mcp.read_bounded(Slow(), 10_000, time.monotonic() + 0.1)
+    with pytest.raises(MCPError, match="too large"):
+        mcp.read_bounded(Slow(), 5, time.monotonic() + 5)
+
+
+def test_deeply_nested_json_is_a_clean_error_and_the_test_button_never_500s(app, server):
+    deep = b'{"jsonrpc": "2.0", "id": 2, "result": ' + b"[" * 900_000 + b"]" * 900_000 + b"}"
+    server.raw["tools/list"] = deep
+    c = MCPClient(server.url, TOKEN)
+    c.initialize()
+    with pytest.raises(MCPError, match="nested"):
+        c.list_tools()
+    eid = _connect_upwork(app, server)
+    app.rt.vault.grant(eid, "ravi", "sales")
+    out = app.opportunities_post({"action": "test_connector", "platform": "upwork"})
+    assert out["ok"] is False and "nested" in out["error"] and TOKEN not in json.dumps(out)
+
+
+def test_expired_session_reconnects_for_reads_never_for_writes(server):
+    c = MCPClient(server.url, TOKEN)
+    c.initialize()
+    server.expire.add("tools/list")
+    assert [t["name"] for t in c.list_tools()] == [t["name"] for t in UPWORK_TOOLS]
+    assert server.methods.count("initialize") == 2
+    server.expire.add("tools/call")
+    assert c.call_tool("find_jobs", {"query": "x"})["jobs"]                # a read: one reconnect, then the answer
+    assert server.methods.count("initialize") == 3
+    server.expire.add("tools/call")
+    with pytest.raises(MCPError, match="nothing was confirmed"):
+        c.call_tool("confirm_draft", {"draft_id": "D-9"})
+    assert server.methods.count("initialize") == 3                         # never retried
+    assert ("confirm_draft", {"draft_id": "D-9"}) not in server.calls
+    assert mcp.is_read_tool("get_job_posting") and not mcp.is_read_tool("create_proposal_draft")
+    assert not mcp.is_read_tool("get_and_confirm_draft") and not mcp.is_read_tool("submit")
