@@ -240,6 +240,32 @@ class TaskStore:
             return
         self._changed(t)
 
+    def mark_tainted(self, task_id: str, source: str, hours: float = 24) -> None:
+        """A turn that had read untrusted content wrote to this task (or a file for it): turns working on the task
+        in the next `hours` start tainted too (see Runtime._turn). Extends, never shortens, an existing mark."""
+        import time as _t
+        until = int(_t.time() + hours * 3600)
+        try:
+            with self._editing(task_id) as t:
+                if int(t.doc.meta.get("tainted_until") or 0) >= until:
+                    return
+                t.doc.meta["tainted_until"] = until
+                t.doc.meta["tainted_source"] = str(source)[:120]
+                self._write(t)
+        except TaskError:
+            return
+
+    def taint_of(self, task_id: str) -> str:
+        """The untrusted source a task carries, while its mark lasts ("" when clean)."""
+        import time as _t
+        try:
+            t = self.get(task_id)
+        except TaskError:
+            return ""
+        if int(t.doc.meta.get("tainted_until") or 0) > _t.time():
+            return str(t.doc.meta.get("tainted_source") or "untrusted content")
+        return ""
+
     def _changed(self, task: Task) -> None:
         if self.on_change:
             try:

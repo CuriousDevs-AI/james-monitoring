@@ -431,3 +431,56 @@ def test_live_tab_hides_agent_logs_from_viewers(app):
     viewer = {"id": "v", "name": "Vic", "role": "viewer"}
     assert app.project_live("site", viewer)["agents"][0]["log"] == []
     assert any("private DM" in x for x in app.project_live("site", app.owner_user())["agents"][0]["log"])
+
+
+def test_failed_push_is_retried_on_the_next_sync_even_without_changes(app, tmp_path):
+    pid, repo, _ = started(app)
+    origin = tmp_path / "later.git"                                   # the remote isn't there yet: push fails
+    git(repo, "remote", "add", "origin", str(origin))
+    app.rt.cfg.projects[pid].push = True
+    app.rt.tasks.create(title="One", owner="riya", created_by="maria", project=pid)
+    assert app.rt.sync_project_repo(pid)
+    assert (app.rt.ws.state().get("unpushed") or {}).get(pid)
+    git(tmp_path, "init", "-q", "--bare", str(origin))
+    assert not app.rt.sync_project_repo(pid)                          # nothing new to commit…
+    assert git(origin, "rev-parse", "foundry/state") == git(repo, "rev-parse", "foundry/state")   # …pushed anyway
+    assert not (app.rt.ws.state().get("unpushed") or {}).get(pid)
+    app.rt._repo_sync.take_pending()
+
+
+def test_half_done_hire_is_finished_on_retry_not_repeated(app, monkeypatch):
+    """A crash after the teammate was added but before it was recorded: the retry adopts that hire."""
+    team = {"members": ["riya"], "lead": "h1", "hires": [{"key": "h1", "name": "Lena", "role": "Copywriter"}]}
+    r = app.project_draft({"brief": BRIEF, "repo": REPO, "team": team})
+    pid = r["id"]
+    real = App._note_activation
+    calls = []
+
+    def flaky(self, p, **changes):
+        if "hired" in changes and not calls:
+            calls.append(1)
+            raise RuntimeError("power cut")
+        return real(self, p, **changes)
+    monkeypatch.setattr(App, "_note_activation", flaky)
+    with pytest.raises(AskError, match="part-way"):
+        app.decide(r["ask"], "approved")
+    assert [m["id"] for m in app.raw()["team"] if m["name"] == "Lena"] == ["lena"]
+    assert (app._activation(pid).get("planned") or {}).get("h1") == "Lena"
+    assert not (app._activation(pid).get("hired") or {})
+    app.reconcile_ask({"id": r["ask"], "outcome": "not_completed", "evidence": "still a draft"}, app.owner_user())
+    r2 = app.project_draft({"id": pid, "brief": BRIEF, "repo": REPO, "team": team})
+    app.fake.push({"tasks": []})
+    assert "approved" in app.decide(r2["ask"], "approved")["result"]
+    cfg = app.rt.cfg
+    assert [m.id for m in cfg.team if m.name == "Lena"] == ["lena"] and cfg.projects[pid].lead == "lena"
+    assert (app.rt.ws.root / "team" / "lena" / "persona.md").exists()
+
+
+def test_started_project_cannot_go_back_to_proposed(app):
+    pid, _, _ = started(app)
+    with pytest.raises(ValueError, match="proposed"):
+        app.project_save({"id": pid, "status": "proposed"})
+    assert app.rt.cfg.projects[pid].status == "active"
+    app.project_save({"name": "Other", "members": ["riya"]})
+    with pytest.raises(ValueError, match="proposed"):
+        app.project_save({"id": "other", "status": "proposed"})

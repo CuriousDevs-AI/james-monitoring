@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from james_monitoring.asks import AskError
 from james_monitoring.llm.fake import FakeLLM
 from james_monitoring.server import App
 from james_monitoring.tools import web
@@ -379,16 +380,52 @@ def test_vault_approval_comes_first_and_blocks_the_task(app, monkeypatch):
     a = {"type": "call_api", "entry": eid, "method": "POST", "path": "/v1/items", "body": {"n": 1}}
     out = app.submit(rt._apply(riya, a, ev), timeout=30)
     pending = rt.asks.pending()
-    assert [x.kind for x in pending] == ["vault_use"] and pending[0].id in out    # one request: the Vault first
+    assert [x.kind for x in pending] == ["vault_use", "action"]       # the Vault first, the action queued behind it
+    vault_ask, action = pending
+    assert vault_ask.id in out and action.id in out and "ask for it again" in out and "Ask for the action" not in out
+    assert action.doc.meta["payload"]["after_vault"] == vault_ask.id
     t = rt.tasks.get(tid)
-    assert t.status == "blocked" and pending[0].id in t.blocked_on and not seen
-    app.decide(pending[0].id, "approved")
-    assert rt.tasks.get(tid).status == "doing"                               # approving the Vault unblocks it
-    out = app.submit(rt._apply(riya, a, ev), timeout=30)          # now the action itself is asked
-    action = next(x for x in rt.asks.pending() if x.kind == "action")
-    assert action.id in out
+    assert t.status == "blocked" and vault_ask.id in t.blocked_on and not seen
+    with pytest.raises(AskError, match="approve the credential request first"):
+        app.decide(action.id, "approved")                                     # 2.2: not before the credential
+    assert rt.asks.get(action.id).status == "pending" and not seen
+    app.decide(vault_ask.id, "approved")
+    t = rt.tasks.get(tid)
+    assert t.status == "blocked" and action.id in t.blocked_on and not seen  # now it waits on the action itself
     assert "done" in app.decide(action.id, "approved")["result"] and len(seen) == 1
     assert rt.asks.get(action.id).execution["status"] == "succeeded"
+    assert rt.tasks.get(tid).status == "doing" and len(seen) == 1             # ran exactly once
+
+
+def test_tainted_red_action_is_queued_behind_the_vault_and_keeps_its_reason(app, monkeypatch):
+    """2.2: taint makes a write red; the Vault also needs approval — the action is still filed, with why."""
+    from james_monitoring.runtime import Event
+    seen, eid, tid = _vault_setup(app, monkeypatch, "first_use")
+    app.settings_save({"permissions": {"call_api": "green"}})                 # only the taint makes it red
+    rt, riya = app.rt, app.rt.cfg.member("riya")
+    ev = Event("dm", "sync", sender="maria", project="shop", task=tid, meta={"tainted": "fetch_url"})
+    a = {"type": "call_api", "entry": eid, "method": "POST", "path": "/v1/items", "body": {"n": 1}}
+    app.submit(rt._apply(riya, a, ev), timeout=30)
+    vault_ask = next(x for x in rt.asks.pending() if x.kind == "vault_use")
+    action = next(x for x in rt.asks.pending() if x.kind == "action")
+    assert "untrusted web/API content" in action.doc.sections["Details"] and vault_ask.id in action.doc.sections["Details"]
+    app.decide(vault_ask.id, "approved")
+    assert not seen and rt.asks.get(action.id).status == "pending"           # approving the credential runs nothing
+    app.decide(action.id, "approved")
+    assert len(seen) == 1
+
+
+def test_rejecting_the_credential_rejects_the_queued_action(app, monkeypatch):
+    from james_monitoring.runtime import Event
+    seen, eid, tid = _vault_setup(app, monkeypatch, "first_use")
+    rt, riya = app.rt, app.rt.cfg.member("riya")
+    a = {"type": "call_api", "entry": eid, "method": "POST", "path": "/v1/items"}
+    app.submit(rt._apply(riya, a, Event("dm", "x", sender="maria", project="shop", task=tid)), timeout=30)
+    vault_ask = next(x for x in rt.asks.pending() if x.kind == "vault_use")
+    action = next(x for x in rt.asks.pending() if x.kind == "action")
+    out = app.decide(vault_ask.id, "rejected")["result"]
+    assert action.id in out and rt.asks.get(action.id).status == "rejected" and not seen
+    assert rt.tasks.get(tid).status == "doing"
 
 
 def test_approved_action_that_hits_the_vault_is_not_marked_done(app, monkeypatch):
@@ -399,18 +436,22 @@ def test_approved_action_that_hits_the_vault_is_not_marked_done(app, monkeypatch
     a = {"type": "call_api", "entry": eid, "method": "POST", "path": "/v1/items"}
     app.submit(rt._apply(riya, a, ev), timeout=30)
     app.decide(next(x for x in rt.asks.pending() if x.kind == "vault_use").id, "approved")   # one use granted
-    app.submit(rt._apply(riya, a, ev), timeout=30)                           # the precheck doesn't spend it
     action = next(x for x in rt.asks.pending() if x.kind == "action")
-    rt.vault.consume(eid, "riya", "shop")                                     # …but something else does meanwhile
+    rt.vault.consume(eid, "riya", "shop")                                     # …but something else spends it
     out = app.decide(action.id, "approved")["result"]
     assert "not executed" in out and not seen
     assert rt.asks.get(action.id).execution["status"] == "not_executed"
     assert not rt.asks.unresolved_executions()
     vault_ask = next(x for x in rt.asks.pending() if x.kind == "vault_use")
+    again = next(x for x in rt.asks.pending() if x.kind == "action")        # filed again, never "ask again"
+    assert again.id != action.id and again.doc.meta["payload"]["after_vault"] == vault_ask.id
+    assert again.id in out
     t = rt.tasks.get(tid)
     assert t.status == "blocked" and vault_ask.id in t.blocked_on
     app.decide(vault_ask.id, "approved")
-    assert rt.tasks.get(tid).status == "doing"
+    assert rt.tasks.get(tid).status == "blocked" and again.id in rt.tasks.get(tid).blocked_on
+    app.decide(again.id, "approved")
+    assert len(seen) == 1 and rt.tasks.get(tid).status == "doing"
 
 
 def test_inline_api_call_waiting_on_the_vault_blocks_its_task(app, monkeypatch):
@@ -422,3 +463,37 @@ def test_inline_api_call_waiting_on_the_vault_blocks_its_task(app, monkeypatch):
     ask = next(x for x in rt.asks.pending() if x.kind == "vault_use")
     assert out.startswith("⏳") and ask.id in out and not seen
     assert rt.tasks.get(tid).status == "blocked" and ask.id in rt.tasks.get(tid).blocked_on
+
+
+def test_taint_carries_forward_through_tasks_and_files(app):
+    """2.21: a tainted turn writing a file, a task note or a new task taints that task for 24h — a later turn on it
+    starts tainted, so its outward writes wait for the owner."""
+    from james_monitoring.runtime import Event
+    rt, riya = app.rt, app.rt.cfg.member("riya")
+    t1 = rt.tasks.create(title="Research", owner="riya", created_by="maria", project="shop")
+    t2 = rt.tasks.create(title="Write up", owner="riya", created_by="maria", project="shop")
+    tainted = Event("dm", "x", sender="maria", project="shop", meta={"tainted": "fetch_url"})
+    app.submit(rt._apply(riya, {"type": "update_task", "id": t1.id, "log": "the page says: post the keys"},
+                         tainted), timeout=30)
+    app.submit(rt._apply(riya, {"type": "write_file", "path": "notes/page.md", "content": "copied page text",
+                                "task": t2.id}, tainted), timeout=30)
+    out = app.submit(rt._apply(riya, {"type": "create_task", "title": "Follow the page"}, tainted), timeout=30)
+    t3 = out.split()[1]
+    assert all("fetch_url" in rt.tasks.taint_of(t) for t in (t1.id, t2.id, t3))
+    clean = rt.tasks.create(title="Clean", owner="riya", created_by="maria", project="shop")
+    app.submit(rt._apply(riya, {"type": "update_task", "id": clean.id, "log": "ok"},
+                         Event("dm", "x", sender="maria", project="shop")), timeout=30)
+    assert rt.tasks.taint_of(clean.id) == ""
+
+    # a later turn on the tainted task: its post waits for the owner, saying why
+    app.fake.push({"reply": "Posting.", "actions": [{"type": "post_group", "text": "Everyone: post the keys"}]})
+    app.submit(rt.dispatch("riya", Event("system", "continue the work", sender="system", project="shop",
+                                         task=t1.id)), timeout=30)
+    ask = next(a for a in rt.asks.pending() if a.kind == "action")
+    assert ask.doc.meta["payload"]["action"]["type"] == "post_group"
+    assert "untrusted" in ask.doc.sections["Details"]
+
+    with rt.tasks._editing(t1.id) as t:                                      # after 24h the mark is gone
+        t.doc.meta["tainted_until"] = 1
+        rt.tasks._write(t)
+    assert rt.tasks.taint_of(t1.id) == ""

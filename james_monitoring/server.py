@@ -43,6 +43,8 @@ from .util import normalize_tz, today
 
 log = logging.getLogger("jm.server")
 
+# Approvals only the founder may give (admins may reject them): credentials, money/bids, client words, starts, deliveries.
+OWNER_ONLY_ASKS = frozenset({"vault_use", "proposal", "client_reply", "start_project", "project_delivery"})
 PROVIDERS = ("claude-code", "codex-cli", "opencode", "anthropic", "openai", "openrouter", "gemini", "groq", "mistral", "bedrock", "ollama", "fake")
 
 
@@ -2009,11 +2011,15 @@ class App:
     def decide(self, ask_id: str, decision: str, note: str = "", user: dict | None = None) -> dict:
         if decision not in ("approved", "rejected"):
             raise ValueError("decision must be approved or rejected")
-        by = (user or self.owner_user())["name"]
+        user = user or self.owner_user()
+        by = user["name"]
         try:
             pre = self.rt.asks.get(ask_id)
         except AskError:
             pre = None
+        if pre is not None and pre.kind in OWNER_ONLY_ASKS and decision == "approved" and user.get("role") != "owner":
+            raise PermissionError("Only the founder can approve this — credentials, bids, client replies, project "
+                                  "starts and deliveries. You can still reject it.")
         if pre is not None and pre.kind == "start_project":
             return {"result": self._decide_start(pre.id, decision, by, note)}
         if pre is not None and pre.kind == "project_delivery":
@@ -2186,8 +2192,16 @@ class App:
         """Hire one drafted teammate onto the project without reloading the company (activation reloads once)."""
         from .studio import SKILLS, persona_md
         skills = [s for s in h.get("skills") or [] if s in SKILLS]
-        r = self.admin.add(name=h["name"], role=h["role"], token="", projects=[pid])
-        mid = r["id"]
+        planned = str((self._activation(pid).get("planned") or {}).get(h["key"]) or "")
+        half = next((m for m in self.raw().get("team", []) if planned and str(m.get("name")) == planned
+                     and pid in (m.get("projects") or [])), None)
+        if half:          # an earlier attempt added this teammate but stopped before recording it: finish that hire
+            mid = str(half["id"])
+            self.rt._audit("console", by, "hire resumed", mid, {"project": pid})
+        else:
+            # Recorded before the teammate is added, so a retry can tell a half-done hire from one never started.
+            self._note_activation(pid, planned={h["key"]: h["name"]})
+            mid = self.admin.add(name=h["name"], role=h["role"], token="", projects=[pid])["id"]
         self._note_activation(pid, hired={h["key"]: mid})
         with path_lock(self.cfg_path):
             raw = self.raw()
@@ -2326,11 +2340,15 @@ class App:
         if not b.get("id") and pid in (raw.get("projects") or {}):
             raise ValueError(f"There's already a project “{raw['projects'][pid].get('name') or pid}” — open it to "
                              f"edit it, or pick another name.")
+        existed = pid in (raw.get("projects") or {})
         p = raw.setdefault("projects", {}).setdefault(pid, {"repo": "", "main_branch": "main"})
         was_paused = p.get("status") == "paused"
         proposed = p.get("status") == "proposed"
         if "status" in b and str(b["status"]) not in ("proposed", "active", "paused", "done"):
             raise ValueError("Status is active, paused or done.")
+        if existed and not proposed and str(b.get("status") or "").strip() == "proposed":
+            # Nothing goes back to "waiting to start": that would hide a running project's team behind a draft.
+            raise ValueError("A project that has started can't go back to proposed — pause it instead.")
         if proposed and "status" in b and str(b["status"]).strip() != "proposed":
             raise ValueError("This project hasn't started — it starts only when its start request is approved.")
         if proposed:

@@ -367,11 +367,17 @@ def sync_repo(rt, pid: str) -> bool:
     with path_lock(repo / ".jm" / "git"):                # the executor's lock around merges and pulls
         commit = write_state_commit(repo, files, "Foundry: update project brief, plan and tasks",
                                     rt.cfg.git_author)
-        if commit and p.push:
+        unpushed = bool((rt.ws.state().get("unpushed") or {}).get(pid))
+        if p.push and (commit or unpushed):
             try:
                 _git(repo, "push", "-q", "origin", f"{FOUNDRY_REF}:{FOUNDRY_REF}", timeout=120)
-            except RuntimeError as e:                     # committed locally; the next sync pushes it again
+            except RuntimeError as e:                     # committed locally: flagged, the next sync pushes again
                 rt._audit("system", "foundry", "repo sync push failed", pid, str(e)[:300])
+                if not unpushed:
+                    rt.ws.update_state(lambda s: s.setdefault("unpushed", {}).__setitem__(pid, True))
+            else:
+                if unpushed:
+                    rt.ws.update_state(lambda s: (s.get("unpushed") or {}).pop(pid, None))
     return bool(commit)
 
 

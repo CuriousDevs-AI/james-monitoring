@@ -171,13 +171,20 @@ class Vault:
             cur["once"].remove(key)
             self._write(data)
 
-    def grant(self, eid: str, member: str, project: str) -> None:
-        """The owner approved a use: first_use → allowed from now on; every_use → one use."""
+    def grant(self, eid: str, member: str, project: str, rule: str | None = None, mode: str | None = None) -> None:
+        """The owner approved a use: first_use → allowed from now on; every_use → one use. `rule`/`mode` are the
+        entry's approval rule and access when the request was filed: if either changed since, nothing is granted
+        (an approval asked under one rule never becomes a grant under another) and VaultError is raised."""
         with self._lock, path_lock(self.path):
             data = self._read()
             e = data["entries"].get(eid)
             if not e:
                 return
+            now_rule, now_mode = e.get("approval", "first_use"), e.get("mode", "read")
+            if (rule is not None and rule != now_rule) or (mode is not None and mode != now_mode):
+                raise VaultError(f"{e.get('platform', eid)}'s approval rule or access changed since this was asked "
+                                 f"(was {rule or now_rule}/{mode or now_mode}, now {now_rule}/{now_mode}) — nothing "
+                                 "was granted. Reject it; a new request is filed under the current rule.")
             key = f"{project}:{member}"
             bucket = "once" if e.get("approval") == "every_use" else "approved"
             if key not in e.setdefault(bucket, []) or bucket == "once":

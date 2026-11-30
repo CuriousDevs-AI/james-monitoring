@@ -84,7 +84,9 @@ class ConsoleBus:
 
 
 class VaultWaiting(ToolError):
-    """An approved action could not run: its Vault secret still needs the owner's approval (nothing was sent)."""
+    """An approved action could not run: its Vault secret still needs the owner's approval (nothing was sent).
+    `ask_id` names that vault_use request."""
+    ask_id: str = ""
 
 
 @dataclass
@@ -558,17 +560,20 @@ class Runtime:
     def _vault_ask(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool) -> Ask:
         """The pending vault_use request for this entry/project/member — filed once, reused while it waits."""
         key = f"{entry_id}:{project}:{member_id}"
-        for x in self.asks.pending():
-            if x.kind == "vault_use" and (x.doc.meta.get("payload") or {}).get("key") == key:
-                return x
         ent = self.vault.get(entry_id)
+        for x in self.asks.pending():
+            xp = x.doc.meta.get("payload") or {}
+            if x.kind == "vault_use" and xp.get("key") == key and xp.get("rule", ent.get("approval")) == \
+                    ent.get("approval") and xp.get("mode", ent.get("mode")) == ent.get("mode"):
+                return x                                  # (one filed under an older rule can't be approved)
         m = self.cfg.member(member_id)
         return self.asks.create(requester=member_id, level="red", kind="vault_use", default="wait",
                                 summary=f"{m.name if m else member_id} wants to use {ent['platform']}"
                                         f"{' (' + ent['label'] + ')' if ent.get('label') else ''} on {project}",
                                 details=f"Purpose: {purpose[:500]}\nAccess: {'act' if write else 'read'}\n"
                                         f"Rule: {ent['approval'].replace('_', ' ')}",
-                                payload={"entry": entry_id, "member": member_id, "project": project, "key": key})
+                                payload={"entry": entry_id, "member": member_id, "project": project, "key": key,
+                                         "rule": ent.get("approval", "first_use"), "mode": ent.get("mode", "read")})
 
     def vault_ready(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool = False) -> Ask | None:
         """Before an action that will use a Vault secret is put up for approval: is the secret usable? Returns the
@@ -1185,6 +1190,11 @@ class Runtime:
     async def _turn(self, m: Member, ev: Event) -> str:
         # This turn's own copy of meta: "tainted" (untrusted content seen this turn) stays with this turn only.
         ev = replace(ev, meta=dict(ev.meta))
+        if ev.task and not ev.meta.get("tainted") and not ev.meta.get("approved"):
+            # A task a tainted turn wrote to (see _carry_taint) carries that taint into every turn working on it.
+            src = self.tasks.taint_of(ev.task)
+            if src:
+                ev.meta["tainted"] = f"task {ev.task} ({src})"
         cap = self.cfg.daily_tokens_per_agent
         # Owner messages that mention a task are feedback on that task — captured in git, not lost in chat.
         is_question = ev.text.rstrip().endswith("?")
@@ -1465,6 +1475,13 @@ class Runtime:
             level = "red"  # untrusted web/API content is in this turn's context: it may be steering this write
         return level
 
+    def _carry_taint(self, ev: Event, tid: str) -> None:
+        """A tainted turn wrote a file for / changed / created this task: the taint moves with the task for 24h,
+        so a later turn can't launder injected text through a file or task into an outward write."""
+        if tid and ev.meta.get("tainted"):
+            self.tasks.mark_tainted(tid, str(ev.meta["tainted"]))
+            self._audit("agent", "foundry", "task tainted", tid, str(ev.meta["tainted"])[:200])
+
     @staticmethod
     def _taint_sensitive(a: dict) -> bool:
         """Actions that send, publish or change things outside the agent's own notes — after untrusted content
@@ -1506,33 +1523,54 @@ class Runtime:
                     str(a.get("integration") or "")).name)}
                 if not a["page_url"]:
                     raise BrowserError("no page is open for that integration — browser_open it first")
+        vask = None
         if t in ("call_api", "deploy") and a.get("entry"):
-            # Check the secret first: if the Vault needs the owner's OK, that is the one request to wait for —
-            # never an approved action that then can't run.
+            # Check the secret first. If the Vault needs the owner's OK, that request comes first — and this action
+            # is still filed (red, with why it waits), queued behind it: it can't be approved before the credential
+            # is, and the agent never re-asks it later from a turn that no longer knows why it was red.
             purpose, write = self._vault_purpose(a)
             vask = self.vault_ready(m.id, self.action_project(a, ev), str(a["entry"]), purpose, write)
-            if vask:
-                tid = str(a.get("task") or ev.task or "")
-                if tid:
-                    self._block_task_on(vask, tid)
-                return (f"⏳ {vask.id}: the Vault needs {self.cfg.owner_name}'s approval before I can "
-                        f"{self.describe(m, a)}" + (f"; {tid} is blocked until then" if tid else "")
-                        + ". Ask for the action again once it's approved.")
         if not why and ev.meta.get("tainted") and self._taint_sensitive(a):
             why = "this turn read untrusted web/API content, so this action needs your review"
+        ask = await self._file_action_ask(m, a, project=ev.project, room=ev.room, event_task=ev.task or "",
+                                          why=why, after_vault=vask.id if vask else "")
+        if vask:
+            tid = str(a.get("task") or ev.task or "")
+            if tid:
+                self._block_task_on(vask, tid)
+            return (f"🙋 {vask.id} then {ask.id}: the Vault needs {self.cfg.owner_name}'s approval first, then "
+                    f"this action — {self.describe(m, a)}" + (f"; {tid} is blocked until then" if tid else "")
+                    + ". It runs by itself once both are approved — don't ask for it again.")
+        return f"🙋 {ask.id}: waiting for {self.cfg.owner_name} to approve — {self.describe(m, a)}"
+
+    async def _file_action_ask(self, m: Member, a: dict, *, project: str, room: str, event_task: str,
+                               why: str = "", after_vault: str = "") -> Ask:
+        """File (and show) one red approval request for exactly this action. `after_vault` names the vault_use
+        request it waits behind: the action can't be approved before that one is (see _decide_ask)."""
+        payload = {"action": a, "project": project, "room": room, "event_task": event_task}
+        if why:
+            payload["why"] = why
+        if after_vault:
+            payload["after_vault"] = after_vault
+            why = (why + "; " if why else "") + f"it uses a Vault credential — approve {after_vault} first"
         ask = self.asks.create(requester=m.id, summary=f"{m.name} wants to {self.describe(m, a)}",
                                details=(f"Why it waits: {why}\n\n" if why else "")
                                + "Review this exact action, including its destination and content:\n\n"
                                + json.dumps(a, ensure_ascii=False, indent=2), level="red",
-                               task=str(a.get("task") or a.get("id") or ev.task or ""), kind="action",
-                               payload={"action": a, "project": ev.project, "room": ev.room,
-                                        "event_task": ev.task})
+                               task=str(a.get("task") or a.get("id") or event_task or ""), kind="action",
+                               payload=payload)
+        if after_vault:                                   # the vault request knows what waits behind it
+            from .fileio import atomic_write as _aw, path_lock as _pl
+            with _pl(self.asks.get(after_vault).path):
+                cur = self.asks.get(after_vault)
+                cur.doc.meta.setdefault("payload", {}).setdefault("then", []).append(ask.id)
+                _aw(cur.path, cur.doc.render())
         post = getattr(self.bus, "post", None)
-        if post and ev.room and ev.room.startswith(PROJECT_ROOM):   # asked in a project room → the card is there
-            await post(ev.room, m.id, ask.card(self.cfg.monitor.name), kind="ask", ask=ask)
+        if post and room and room.startswith(PROJECT_ROOM):   # asked in a project room → the card is there
+            await post(room, m.id, ask.card(self.cfg.monitor.name), kind="ask", ask=ask)
         else:
             await self.bus.send_owner(m.id, ask.summary, ask=ask, urgent=True)
-        return f"🙋 {ask.id}: waiting for {self.cfg.owner_name} to approve — {self.describe(m, a)}"
+        return ask
 
     # -- browser -----------------------------------------------------------------
     def _browser_precheck(self, m: Member, a: dict, ev: Event) -> None:
@@ -1657,7 +1695,9 @@ class Runtime:
         msg = (f"{err} Waiting for {self.cfg.owner_name} to approve {ask_id or 'the Vault request'}"
                + (f"; {tid} is blocked until then" if tid else "") + ".")
         if ev.meta.get("approved"):
-            raise VaultWaiting(msg)
+            w = VaultWaiting(msg)
+            w.ask_id = ask_id
+            raise w
         return f"⏳ {msg} Stop here and tell them why you need it."
 
     def _block_task_on(self, ask: Ask, tid: str) -> None:
@@ -1784,11 +1824,13 @@ class Runtime:
                 self._spawn(self._deliver(owner, Event("inbox", f"New task assigned to you: {task.line(self.cfg.timezone)}",
                                                        sender=m.id, hop=ev.hop + 1, task=task.id,
                                                        project=task.project)))
+            self._carry_taint(ev, task.id)
             return f"📝 {task.id} created → {owner}"
         if t == "update_task":
             tid = a["id"]
             msgs = []
             task0 = self.tasks.get(tid)
+            self._carry_taint(ev, tid)
             changes = [k for k in ("status", "priority", "due", "done_means", "output") if a.get(k)]
             if task0.owner != m.id and not m.monitor and changes:
                 # Someone else's task: add a note or message them — only they (or the founder) change it.
@@ -1902,6 +1944,7 @@ class Runtime:
             p, rel = self._doc_path(str(a.get("path", "")))
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content.rstrip("\n") + "\n")
+            self._carry_taint(ev, str(a.get("task") or ev.task or ""))
             if a.get("task"):
                 self.tasks.set_output(a["task"], m.id, rel)
             self.ws.log(m.id, f"wrote {rel}")
@@ -2206,6 +2249,15 @@ class Runtime:
                 raise AskError(f"{pre.id} is still open — its action is missing or unsupported. Reject this request.")
             if via != "console" and len(pre.doc.sections.get("Details", "")) > 1500:
                 raise AskError("This action exceeds the chat preview. Review the full details in the console.")
+            after = str(payload.get("after_vault") or "")
+            if after:                                     # queued behind a credential request: that one first
+                try:
+                    vst = self.asks.get(after).status
+                except AskError:
+                    vst = "missing"
+                if vst != "approved":
+                    raise AskError(f"{pre.id} is still open — approve the credential request first ({after}"
+                                   + (f" is {vst}; reject this one" if vst != "pending" else "") + ").")
             event_task = payload.get("event_task", pre.doc.meta.get("task", ""))
             try:
                 self._check_action_access(m, action, event_task)
@@ -2262,10 +2314,17 @@ class Runtime:
                     await self.on_done(done)               # whatever waited on it is unblocked
                 except TaskError:
                     pass
-        ask = self.asks.decide(ask_id, decision, by=by, note=note)
         if pre.kind == "vault_use" and decision == "approved":
+            # Granted before the request is marked approved: a rule/mode changed since filing refuses the grant
+            # and the request stays open (to reject).
+            from .vault import VaultError
             p = pre.doc.meta.get("payload") or {}
-            self.vault.grant(p.get("entry", ""), p.get("member", ""), p.get("project", ""))
+            try:
+                self.vault.grant(p.get("entry", ""), p.get("member", ""), p.get("project", ""),
+                                 rule=p.get("rule"), mode=p.get("mode"))
+            except VaultError as e:
+                raise AskError(f"{pre.id} is still open — {e}") from None
+        ask = self.asks.decide(ask_id, decision, by=by, note=note)
         if pre.kind in ("merge", "github_change") and decision == "approved":
             ask = self.asks.finish_execution(ask.id, "succeeded")
         result = f"{ask.id} {decision}{merged}" + (f" — {github_result}" if github_result else "")
@@ -2290,6 +2349,14 @@ class Runtime:
                 except VaultWaiting as e:
                     ask = self.asks.finish_execution(ask.id, "not_executed", "VaultWaiting")
                     result += f" — not executed: {e}"
+                    if e.ask_id:
+                        # Filed again behind the new credential request — still red, still saying why — so the
+                        # agent never has to re-ask it (a fresh turn would no longer know it was tainted).
+                        again = await self._file_action_ask(
+                            m, p["action"], project=p.get("project", ""), room=p.get("room", ""),
+                            event_task=p.get("event_task", ""), after_vault=e.ask_id, why=str(p.get("why") or ""))
+                        ask.doc.meta.setdefault("payload", {})["refiled"] = again.id
+                        result += f" — filed again as {again.id}, after {e.ask_id}"
                 except BaseException as e:
                     ask = self.asks.finish_execution(ask.id, "uncertain", type(e).__name__)
                     await self._hold_task_for(ask)
@@ -2300,6 +2367,14 @@ class Runtime:
                     ask = self.asks.finish_execution(ask.id, "succeeded")
         if not merged and ask.execution.get("status") != "uncertain":
             self._release_task_for(ask)
+        if ask.kind == "vault_use":
+            result += self._vault_decided_followers(ask, decision, by)
+        refiled = (ask.doc.meta.get("payload") or {}).get("refiled")
+        if refiled:                                   # the task waits on the credential again, not on nothing
+            again = self.asks.get(refiled)
+            tid = str(again.doc.meta.get("task") or "")
+            if tid:
+                self._block_task_on(self.asks.get(again.doc.meta["payload"]["after_vault"]), tid)
         await asyncio.to_thread(self.ws.commit, f"{ask.id}: {decision} by {by}", self.cfg.owner_name)
         decided = getattr(self.bus, "ask_decided", None)
         if decided:
@@ -2313,12 +2388,52 @@ class Runtime:
             self._spawn(self._notify_requester(ask, decision, note))
         return result
 
+    def _queued_actions(self, vault_ask: Ask) -> list[Ask]:
+        """Pending action requests filed behind this vault_use request."""
+        out = []
+        for aid in (vault_ask.doc.meta.get("payload") or {}).get("then") or []:
+            try:
+                x = self.asks.get(str(aid))
+            except AskError:
+                continue
+            if x.status == "pending" and x.kind == "action":
+                out.append(x)
+        return out
+
+    def _vault_decided_followers(self, vault_ask: Ask, decision: str, by: str) -> str:
+        """A credential request was decided: the actions queued behind it now wait for their own decision (their
+        task stays blocked on them), or — the credential refused — they are rejected with it."""
+        queued = self._queued_actions(vault_ask)
+        if not queued:
+            return ""
+        if decision != "approved":
+            for x in queued:
+                try:
+                    self.asks.decide(x.id, "rejected", by=by, note=f"its credential request {vault_ask.id} was rejected")
+                    self._release_task_for(self.asks.get(x.id))
+                except AskError:
+                    pass
+            return f" — {', '.join(x.id for x in queued)} rejected with it"
+        for x in queued:
+            tid = str(x.doc.meta.get("task") or "")
+            if tid:
+                self._block_task_on(x, tid)
+        return f" — now decide {', '.join(x.id for x in queued)} (the action itself)"
+
     async def _notify_requester(self, ask: Ask, decision: str, note: str) -> None:
+        refiled = (ask.doc.meta.get("payload") or {}).get("refiled")
+        queued = self._queued_actions(ask) if ask.kind == "vault_use" else []
         execution_note = (" The approved action was already executed by the runtime. Do not repeat it."
                           if ask.execution.get("status") == "succeeded" else
+                          f" The approved action did NOT run: its Vault credential still needs the owner's approval. "
+                          f"It was filed again as {refiled} and runs by itself once approved — do not ask for it again."
+                          if ask.execution.get("status") == "not_executed" and refiled else
                           " The approved action did NOT run: its Vault credential still needs the owner's approval "
-                          "(see the task's blocker). Wait for that, then ask again."
-                          if ask.execution.get("status") == "not_executed" else "")
+                          "(see the task's blocker). Wait for that."
+                          if ask.execution.get("status") == "not_executed" else
+                          f" {', '.join(x.id for x in queued)} (the action you wanted) still waits for the owner's "
+                          "own approval and runs by itself once approved — do not ask for it again or repeat it."
+                          if queued else "")
         reply = await self.dispatch(ask.requester, Event(
             "system", f"{ask.id} ('{ask.summary}') was {decision} by {self.cfg.owner_name}"
                       + (f" with note: {note}" if note else "") + execution_note + ". Continue accordingly and tell the owner "

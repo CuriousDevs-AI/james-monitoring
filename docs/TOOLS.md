@@ -33,6 +33,23 @@ Once a turn has read untrusted content (`web_search`, `fetch_url`, `call_api`, a
 for the owner in that turn whatever the policy says: `call_api` writes (non-GET), `deploy`, `message_agent`,
 `post_group`, `post_room`. `remember` is refused in that turn. The approval card says why it waits.
 
+**Taint carries forward through tasks.** When a tainted turn writes a file for a task (`write_file`), changes a task
+(`update_task`: log, output, status, …) or creates one (`create_task`), that task is marked tainted for 24 hours
+(task meta `tainted_until`, `tainted_source`). Any later turn working on a tainted task starts tainted, so its outward
+writes wait for the owner too — injected text can't be laundered through a file or a task note into the next turn.
+
+**Red actions that need a Vault credential.** When an action is red (taint, policy, `deploy`) and its Vault entry also
+needs the owner's approval, both requests are filed: the credential request first, and the action itself queued
+behind it (`after_vault`, with why it waits). The action can't be approved until the credential request is ("approve
+the credential request first"); approving the credential runs nothing by itself, and rejecting it rejects the queued
+action. Once both are approved the action runs exactly once. The agent is told not to ask again — a re-ask from a later
+turn would no longer know why the action was red.
+
+**Founder-only approvals.** Credential use (`vault_use`), bids (`proposal`), client replies, project starts and
+deliveries can be approved only by the founder; admins can reject them. A credential approval records the entry's
+approval rule and access at filing time: if either changed before it is approved, nothing is granted and a fresh
+request is filed under the current rule.
+
 ## Google Sheets / Docs
 
 No dedicated connector yet: store a Google access token (or one minted for a service account) in the Vault with base
