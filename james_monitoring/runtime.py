@@ -229,7 +229,50 @@ def _compact(actions: list[dict]) -> list[dict]:
     return out
 
 
+class RepoSyncState:
+    """Repo-sync timers, per-project locks and what each task looked like when last mirrored. One per running
+    app: a reloaded Runtime reuses it (like the per-person locks), so a reload never leaves a second timer or
+    lock behind. Timers sync through `rt`, the current runtime, never the one that started them."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.timers: dict[str, threading.Timer] = {}
+        self.due: dict[str, float] = {}                 # pid → monotonic time its pending timer fires
+        self.project_locks: dict[str, threading.Lock] = {}
+        self.last_commit: dict[str, float] = {}         # pid → monotonic time of the last foundry/state commit
+        self.keys: dict[str, str] = {}                  # task id → change key last seen
+        self.status: dict[str, str] = {}                # task id → status last seen
+        self.rt: "Runtime | None" = None
+
+    def project_lock(self, pid: str) -> threading.Lock:
+        with self.lock:
+            return self.project_locks.setdefault(pid, threading.Lock())
+
+    def fire(self, pid: str) -> None:
+        with self.lock:
+            if self.timers.get(pid) is threading.current_thread():
+                self.timers.pop(pid, None)
+                self.due.pop(pid, None)
+            rt = self.rt
+        if rt is not None:
+            rt.sync_project_repo(pid)
+
+    def take_pending(self) -> list[str]:
+        """Cancel every pending timer and return their projects (to sync them now, e.g. on shutdown)."""
+        with self.lock:
+            pids = list(self.timers)
+            for t in self.timers.values():
+                t.cancel()
+            self.timers.clear()
+            self.due.clear()
+            return pids
+
+
 class Runtime:
+    REPO_SYNC_DEBOUNCE = 60.0          # a task change waits at least this long, so a burst becomes one commit
+    REPO_SYNC_INTERVAL = 600.0         # at most one foundry/state commit per project per 10 minutes …
+    REPO_SYNC_URGENT = ("done", "review", "blocked")   # … unless a task just moved to one of these
+
     def __init__(self, cfg: Config, llm: LLM, bus: Bus | None = None, ws: Workspace | None = None,
                  shared: "Runtime | None" = None):
         """`shared`: the runtime this one replaces (a reload). Per-person locks and background work carry over,
@@ -241,12 +284,11 @@ class Runtime:
         self.ws.ensure()
         self.owner_id = cfg.owner_key
         self.tasks = TaskStore(self.ws.root, cfg.timezone, owner_id=self.owner_id)
-        self.tasks.on_change = lambda t: self.schedule_repo_sync(t.project)
+        self._repo_sync = shared._repo_sync if shared is not None else RepoSyncState()
+        self._repo_sync.rt = self
+        self.tasks.on_change = self.on_task_change
         from .vault import Vault
         self.vault = Vault(self.ws.root)
-        self._repo_sync_timers: dict[str, threading.Timer] = {}
-        self._repo_sync_lock = threading.Lock()
-        self._locks_sync: dict[str, threading.Lock] = {}
         self.asks = AskStore(self.ws.root, cfg.timezone, cfg.ask_default_hours)
         self.executor = Executor(cfg)
         self.executor.title_of = lambda tid: self.tasks.get(tid).title
@@ -420,28 +462,75 @@ class Runtime:
                 return ""
         return ""
 
-    def schedule_repo_sync(self, pid: str, delay: float = 3.0) -> None:
-        """Debounced: many task edits in a burst become one commit in the project's repo (.foundry/)."""
+    def on_task_change(self, t) -> float | None:
+        """TaskStore hook. Schedules a repo sync only when what the repo mirrors (or the task's feedback) changed —
+        never for spent time, edit dates or log lines. Returns the delay scheduled, or None when skipped."""
+        from .project_setup import change_key
+        pid = t.project
         if not pid or not (self.cfg.projects.get(pid) and self.cfg.projects[pid].repo):
-            return
-        with self._repo_sync_lock:
-            old = self._repo_sync_timers.pop(pid, None)
+            return None
+        st = self._repo_sync
+        shareable = self.cfg.agent_can_access(t.owner)
+        key = change_key(t) if shareable else ""
+        with st.lock:
+            if shareable and st.keys.get(t.id) == key:
+                return None
+            if not shareable and t.id not in st.keys:
+                return None                                # a private task: never mirrored, nothing to remove
+            prev_status = st.status.get(t.id)
+            if shareable:
+                st.keys[t.id], st.status[t.id] = key, t.status
+            else:                                          # moved to a private owner: the next sync drops it
+                st.keys.pop(t.id, None)
+                st.status.pop(t.id, None)
+        urgent = shareable and t.status in self.REPO_SYNC_URGENT and prev_status != t.status
+        return self.schedule_repo_sync(pid, urgent=urgent)
+
+    def schedule_repo_sync(self, pid: str, urgent: bool = False) -> float | None:
+        """Batched: the first change waits REPO_SYNC_DEBOUNCE (60s) and later changes ride along with it; a project
+        gets at most one commit per REPO_SYNC_INTERVAL (10 min) unless `urgent` (a task just reached
+        done/review/blocked), which syncs within the debounce. Returns the delay until the sync runs."""
+        if not pid or not (self.cfg.projects.get(pid) and self.cfg.projects[pid].repo):
+            return None
+        st = self._repo_sync
+        now_ = time.monotonic()
+        with st.lock:
+            wait = self.REPO_SYNC_DEBOUNCE
+            last = st.last_commit.get(pid)
+            if not urgent and last is not None:
+                wait = max(wait, last + self.REPO_SYNC_INTERVAL - now_)
+            fire_at = now_ + wait
+            if pid in st.timers and st.due.get(pid, float("inf")) <= fire_at:
+                return st.due[pid] - now_                  # already due soon enough: this change rides along
+            old = st.timers.pop(pid, None)
             if old:
                 old.cancel()
-            timer = threading.Timer(delay, self.sync_project_repo, args=(pid,))
+            timer = threading.Timer(wait, st.fire, args=(pid,))
             timer.daemon = True
-            self._repo_sync_timers[pid] = timer
+            st.timers[pid], st.due[pid] = timer, fire_at
             timer.start()
+        return wait
 
     def sync_project_repo(self, pid: str) -> bool:
+        """Mirror the project onto its repo's foundry/state branch now. True when a commit was made."""
         from .project_setup import sync_repo
-        with self._locks_sync.setdefault(pid, threading.Lock()):
+        st = self._repo_sync
+        with st.project_lock(pid):
             try:
-                return sync_repo(self, pid)
+                made = sync_repo(self, pid)
             except Exception as e:  # noqa: BLE001 — recorded, never breaks the team's work
                 log.warning("repo sync for %s failed: %s", pid, e)
                 self._audit("system", "foundry", "repo sync failed", pid, str(e)[:300])
                 return False
+        if made:
+            with st.lock:
+                st.last_commit[pid] = time.monotonic()
+        return made
+
+    def flush_repo_syncs(self) -> None:
+        """Run every pending repo sync now (shutdown): batched task changes are not lost."""
+        for pid in self._repo_sync.take_pending():
+            self.sync_project_repo(pid)
 
     def vault_use(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool = False) -> str:
         """The only way a tool gets a Vault secret: checks scope/mode/approval, audits, never logs the value.

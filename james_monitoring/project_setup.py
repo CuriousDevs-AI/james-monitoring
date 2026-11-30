@@ -259,52 +259,133 @@ def clean_repo(repo: dict | None) -> dict:
 
 
 # -- the project's own files inside its repo -----------------------------------------------
-FOUNDRY_DIR = ".foundry"
+# Foundry's record of a project lives on its own branch, `foundry/state`, written with git plumbing: the working
+# tree, the index and HEAD are never touched, so it can't race a merge or add noise to the main branch. It stays
+# local unless the project's push setting is on; then each sync runs `git push origin foundry/state`.
+FOUNDRY_DIR = ".foundry"                      # the folder inside the foundry/state branch's tree
+FOUNDRY_BRANCH = "foundry/state"
+FOUNDRY_REF = f"refs/heads/{FOUNDRY_BRANCH}"
 README = """# .foundry
 
-Kept by Foundry: this project's brief, plan and tasks, committed as work happens so the repository is the
-project's record. Edit tasks in Foundry, not here — this folder is overwritten on every sync.
+Kept by Foundry on the `foundry/state` branch: this project's brief, plan and tasks, committed as work happens
+so the repository holds the project's record. Edit tasks in Foundry, not here — every sync rewrites this branch's
+content. Task files are a redacted view (no feedback, no work log, no private tasks).
 """
+TASK_META = ("id", "title", "status", "owner", "priority", "depends_on", "estimate_min")
+TASK_SECTIONS = ("Goal", "Done means", "Output")
+
+
+def task_view(t) -> str:
+    """The redacted task file mirrored into the repo: the fields and sections a client may see. Never Feedback
+    or Log, never spent time or edit dates (so measured run time alone never changes the mirror)."""
+    from .mdoc import MDoc
+    meta = {}
+    for k in TASK_META:
+        v = list(t.depends_on) if k == "depends_on" else t.doc.meta.get(k)
+        if k in ("id", "title", "status", "owner") or v not in (None, "", []):
+            meta[k] = "" if v is None else v
+    sections = {h: (t.doc.sections.get(h) or "").strip() for h in TASK_SECTIONS}
+    return MDoc(meta=meta, sections=sections).render()
+
+
+def change_key(t) -> str:
+    """What a task edit must change to be worth a repo sync: the mirrored view plus feedback. `spent_sec`,
+    `updated` and log lines don't count."""
+    import hashlib
+    raw = task_view(t) + "\0" + (t.doc.sections.get("Feedback") or "").strip()
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def mirror_files(rt, pid: str) -> dict[str, str]:
+    """Path inside the foundry/state tree → content: the brief, the plan and the project's shareable tasks."""
+    files = {f"{FOUNDRY_DIR}/README.md": README}
+    brief = rt.ws.root / "projects" / pid / "brief.md"
+    if brief.exists():
+        files[f"{FOUNDRY_DIR}/brief.md"] = brief.read_text()
+    plan = rt.ws.root / ".jm" / "project-plans" / f"{pid}.json"
+    if plan.exists():
+        files[f"{FOUNDRY_DIR}/plan.json"] = plan.read_text()
+    for t in rt.tasks.all():
+        if t.project == pid and rt.cfg.agent_can_access(t.owner):        # never private assistant tasks
+            files[f"{FOUNDRY_DIR}/tasks/{t.path.name}"] = task_view(t)
+    return files
+
+
+def _git(repo: Path, *args: str, input: str | None = None, env: dict | None = None, timeout: int = 60) -> str:
+    import os
+    from .workspace import GIT_ENV
+    try:
+        r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=timeout,
+                           input=input, env={**os.environ, **GIT_ENV, **(env or {})},
+                           **({} if input is not None else {"stdin": subprocess.DEVNULL}))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"git {' '.join(args[:2])} timed out.") from None
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args[:2])} failed: {(r.stderr or r.stdout).strip()[:300]}")
+    return r.stdout.strip()
+
+
+def write_state_commit(repo: Path, files: dict[str, str], message: str, author: tuple[str, str]) -> str:
+    """Make `files` the whole tree of refs/heads/foundry/state with plumbing only (hash-object, a private index,
+    write-tree, commit-tree, update-ref). Returns the new commit id, or "" when the tree is unchanged.
+    The caller holds the repo's git lock."""
+    import os
+    import tempfile
+    try:
+        prev = _git(repo, "rev-parse", "--verify", "-q", f"{FOUNDRY_REF}^{{commit}}")
+    except RuntimeError:
+        prev = ""
+    with tempfile.TemporaryDirectory(prefix="foundry-index-") as tmp:
+        env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}        # never the repo's own index
+        entries = [f"100644 {_git(repo, 'hash-object', '-w', '--stdin', input=files[path])}\t{path}"
+                   for path in sorted(files)]
+        _git(repo, "update-index", "--add", "--index-info", input="\n".join(entries) + "\n", env=env)
+        tree = _git(repo, "write-tree", env=env)
+    if prev and _git(repo, "rev-parse", f"{prev}^{{tree}}") == tree:
+        return ""
+    name, email = author
+    who = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_NAME": name,
+           "GIT_COMMITTER_EMAIL": email}
+    commit = _git(repo, "commit-tree", tree, "-m", message, *(["-p", prev] if prev else []), env=who)
+    # Compare-and-swap: never clobber a foundry/state that moved under us.
+    _git(repo, "update-ref", "-m", "foundry sync", FOUNDRY_REF, commit, prev or "0" * len(commit))
+    return commit
 
 
 def sync_repo(rt, pid: str) -> bool:
-    """Mirror the brief, plan and the project's tasks into <repo>/.foundry and commit if anything changed.
-    Returns True when a commit was made. Never touches files outside .foundry."""
+    """Mirror the brief, plan and the project's tasks onto the repo's foundry/state branch (one commit when
+    anything changed). Never touches the working tree, the index, HEAD or any other branch. Pushes the branch
+    only when the project's push setting is on. Returns True when a commit was made."""
+    from .fileio import path_lock
     p = rt.cfg.projects.get(pid)
     if not p or not p.repo:
         return False
-    repo = Path(p.repo).expanduser()
+    repo = Path(p.repo).expanduser().resolve()
     if not (repo / ".git").exists():
         return False
-    out = repo / FOUNDRY_DIR
-    tasks_dir = out / "tasks"
-    tasks_dir.mkdir(parents=True, exist_ok=True)
-    wanted: dict[Path, str] = {out / "README.md": README}
-    brief = rt.ws.root / "projects" / pid / "brief.md"
-    if brief.exists():
-        wanted[out / "brief.md"] = brief.read_text()
-    plan = rt.ws.root / ".jm" / "project-plans" / f"{pid}.json"
-    if plan.exists():
-        wanted[out / "plan.json"] = plan.read_text()
-    for t in rt.tasks.all():
-        if t.project == pid and rt.cfg.agent_can_access(t.owner):        # never private assistant tasks
-            wanted[tasks_dir / t.path.name] = t.path.read_text()
-    changed = False
-    for f in list(tasks_dir.glob("*.md")):
-        if f not in wanted:
-            f.unlink()
-            changed = True
-    for f, text in wanted.items():
-        if not f.exists() or f.read_text() != text:
-            f.write_text(text)
-            changed = True
-    if not changed:
-        return False
-    name, email = rt.cfg.git_author
-    _run(["git", "add", "--", FOUNDRY_DIR], cwd=repo)
-    status = _run(["git", "status", "--porcelain", "--", FOUNDRY_DIR], cwd=repo)
-    if not status:
-        return False
-    _run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-q", "-m",
-          "Foundry: update project brief, plan and tasks", "--", FOUNDRY_DIR], cwd=repo)
-    return True
+    files = mirror_files(rt, pid)
+    with path_lock(repo / ".jm" / "git"):                # the executor's lock around merges and pulls
+        commit = write_state_commit(repo, files, "Foundry: update project brief, plan and tasks",
+                                    rt.cfg.git_author)
+        if commit and p.push:
+            try:
+                _git(repo, "push", "-q", "origin", f"{FOUNDRY_REF}:{FOUNDRY_REF}", timeout=120)
+            except RuntimeError as e:                     # committed locally; the next sync pushes it again
+                rt._audit("system", "foundry", "repo sync push failed", pid, str(e)[:300])
+    return bool(commit)
+
+
+def default_branch(path: str | Path) -> str:
+    """A cloned or created repo's default branch: origin/HEAD when the remote names one, else the local HEAD's
+    branch (also for an empty repo). "main" when neither can be read."""
+    repo = Path(path)
+    for args in (("symbolic-ref", "--short", "refs/remotes/origin/HEAD"), ("symbolic-ref", "--short", "HEAD")):
+        try:
+            ref = _git(repo, *args)
+        except RuntimeError:
+            continue
+        if args[2].startswith("refs/remotes/"):
+            ref = ref.split("/", 1)[1] if "/" in ref else ""      # origin/main → main
+        if ref and re.fullmatch(r"[\w./-]+", ref) and ref != FOUNDRY_BRANCH:
+            return ref
+    return "main"

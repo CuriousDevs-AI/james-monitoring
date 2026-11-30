@@ -119,6 +119,10 @@ class App:
         finally:
             if self.rt is not None:
                 try:
+                    await asyncio.wait_for(asyncio.to_thread(self.rt.flush_repo_syncs), 60)
+                except Exception:  # noqa: BLE001 - never block shutdown on a repo sync
+                    log.exception("flushing repo syncs")
+                try:
                     await asyncio.wait_for(self.rt.browser.close_all(), 30)
                 except Exception:  # noqa: BLE001 - never block shutdown on a browser
                     log.exception("closing browsers")
@@ -2070,7 +2074,7 @@ class App:
             return out
 
     def _activate_project(self, p: dict, by: str) -> str:
-        from .project_setup import prepare_repo
+        from .project_setup import default_branch, prepare_repo
         from .studio import SKILLS
         pid = str(p.get("project") or "")
         proj = self.rt.cfg.projects.get(pid)
@@ -2079,8 +2083,9 @@ class App:
         steps = []
         path = prepare_repo(self.base, pid, p.get("repo") or {}, owner=self.rt.cfg.github.owner)
         if path:
-            self.project_save({"id": pid, "repo": path})
-            steps.append(f"repo ready at {path}")
+            branch = default_branch(path)                # an existing repo may use master/develop, not main
+            self.project_save({"id": pid, "repo": path, "main_branch": branch})
+            steps.append(f"repo ready at {path} (main branch `{branch}`)")
         hired: dict[str, str] = {}
         for h in p.get("hires") or []:
             skills = [s for s in h.get("skills") or [] if s in SKILLS]
@@ -2101,7 +2106,7 @@ class App:
         self.load()
         steps.append(f"{len(members)} people on the project")
         if self.rt.sync_project_repo(pid):
-            steps.append("brief committed to the repo's .foundry/")
+            steps.append("brief committed to the repo's foundry/state branch")
         mgr = self.rt.cfg.monitor
         if mgr and self.hub:
             self.submit(self.hub.post(PROJECT_ROOM + pid, mgr.id,
@@ -2160,6 +2165,11 @@ class App:
         for k in ("name", "description", "lead", "repo", "status"):
             if k in b:
                 p[k] = str(b[k]).strip()
+        if "main_branch" in b:
+            branch = str(b.get("main_branch") or "").strip() or "main"
+            if not re.fullmatch(r"[\w][\w./-]{0,199}", branch) or ".." in branch or branch.endswith((".", "/", ".lock")):
+                raise ValueError("The main branch must be a plain git branch name, like main or master.")
+            p["main_branch"] = branch
         if "channel" in b:
             ch = str(b.get("channel") or "").lower()
             if ch and ch not in ("telegram", "slack", "console"):
