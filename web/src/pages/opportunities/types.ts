@@ -25,7 +25,7 @@ export interface Profile {
   sources: string[]; hunter: string; min_score: number; daily_proposals: number; every_hours: number
   freelancer_entry: string; freelancer_auto: boolean; portfolio: string
   upwork_mcp_url: string; upwork_entry: string; upwork_auto: boolean
-  contra_mcp_url: string; contra_entry: string; ai_label: string
+  contra_mcp_url: string; contra_entry: string; contra_auto: boolean; ai_label: string
 }
 export interface PlatformInfo { label: string; mode: Mode; url: string }
 /** An official MCP connector (Upwork, Contra): "api" mode once both its URL and Vault entry are set. */

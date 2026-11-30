@@ -71,6 +71,14 @@ def config_txn(fn):
     return wrapper
 
 
+CLIENT_ASK_KINDS = ("proposal", "client_reply", "award")     # client text and prices: owner/admin only
+
+
+def _scrub(err, token) -> str:
+    """An error text without the token (raw, JSON-escaped, URL-encoded or base64)."""
+    from .connectors.base import scrub
+    return scrub(str(err), str(token or ""))
+
 class App:
     def __init__(self, base_dir: Path, telegram: bool = True):
         self.base = Path(base_dir).resolve()
@@ -284,8 +292,13 @@ class App:
         return user["role"] in ("owner", "admin") or room == TEAM_ROOM or room.startswith(PROJECT_ROOM)
 
     def can_see_ask(self, user: dict, a) -> bool:
-        """Requests from the personal assistant are the founder's alone."""
-        return user["role"] == "owner" or a.requester not in self.private_rooms()
+        """Requests from the personal assistant are the founder's alone; proposals, client replies and awards
+        (client text, prices) are for the owner and admins only."""
+        if user["role"] == "owner":
+            return True
+        if a.kind in CLIENT_ASK_KINDS and user["role"] != "admin":
+            return False
+        return a.requester not in self.private_rooms()
 
     def is_personal(self, t) -> bool:
         return any(m.id == t.owner for m in self.rt.cfg.assistants)
@@ -770,7 +783,7 @@ class App:
                         "error": rt.model_error(next((m.id for m in cfg.team if m.name == n), "")),
                         "live": self._live_of(next((m.id for m in cfg.team if m.name == n), ""), snap)}
                        for n, st, line in rows],
-            "asks": [self._ask_json(a) for a in snap.pending if self.can_see_ask(user, a)],
+            "asks": [self._ask_json(a, user) for a in snap.pending if self.can_see_ask(user, a)],
             "decisions": open_decisions(rt.ws),
             "review": [self._task_json(t) for t in tasks if t.status == "review" and self._owner_review(t)],
             "blocked_on_you": [self._task_json(t) for t in self._blocked_on_owner(everything)]
@@ -1142,23 +1155,43 @@ class App:
 
     @config_txn
     def opportunities_profile(self, b: dict) -> dict:
-        from .opportunities import ENTRY_KEYS, parse_profile
+        from . import connectors
+        from .connectors import base as cbase
+        from .opportunities import CONNECTED, ENTRY_KEYS, parse_profile
         raw = self.raw()
         cur = dict(raw.get("opportunities") or {})
+        old_prof = parse_profile(cur)
         old_entries = {str(cur.get(k) or "") for k in ENTRY_KEYS} - {""}
         keys = ("enabled", "headline", "skills", "keywords", "exclude", "rate", "sources", "hunter", "min_score",
                 "daily_proposals", "every_hours", "freelancer_entry", "freelancer_auto", "portfolio",
-                "upwork_mcp_url", "upwork_entry", "upwork_auto", "contra_mcp_url", "contra_entry", "ai_label")
+                "upwork_mcp_url", "upwork_entry", "upwork_auto", "contra_mcp_url", "contra_entry", "contra_auto",
+                "ai_label")
         cur.update({k: b[k] for k in keys if k in b})
         prof = parse_profile(cur)
         cur["every_hours"] = prof.every_hours            # stored clamped (feeds: at least every 6h)
         if prof.hunter and not self.rt.cfg.member(prof.hunter):
             raise ValueError(f"No teammate {prof.hunter}.")
+        moved: set[str] = set()                          # entries whose token would now go to a different URL
+        for k in CONNECTED:
+            url, old_url = getattr(prof, f"{k}_mcp_url"), getattr(old_prof, f"{k}_mcp_url")
+            if url and url != old_url:
+                try:
+                    cbase.check_endpoint(connectors.spec(k), url)
+                except connectors.ConnectorError as err:
+                    raise ValueError(str(err)) from None
+            if url != old_url:
+                moved |= {getattr(prof, f"{k}_entry"), getattr(old_prof, f"{k}_entry")} - {""}
         new_entries = {getattr(prof, k) for k in ENTRY_KEYS} - {""}
         for e in new_entries:
             self.rt.vault.get(e)
         raw["opportunities"] = cur
         self.save_raw(raw)
+        # A new URL is a new destination for the token: approvals given for the old one don't carry over.
+        for e in moved:
+            try:
+                self.rt.vault.revoke(e)
+            except ValueError:
+                pass
         # The chosen platform entries (Freelancer.com, Upwork, Contra) are Foundry's own: teammates can't reach
         # them through call_api/deploy.
         for e in old_entries - new_entries:
@@ -1363,16 +1396,26 @@ class App:
         store, prof, rt = self._opps(), self.rt.cfg.opportunities, self.rt
         user = user or self.owner_user()
         by = str(user.get("name") or "owner")
+        owner = user.get("role", "owner") == "owner"
         action = str(b.get("action") or "")
         try:
             if action == "profile":
-                from .opportunities import ENTRY_KEYS
+                from .opportunities import OWNER_KEYS, parse_profile
                 newp = b.get("profile") or {}
-                if user.get("role", "owner") != "owner" and any(
-                        k in newp and str(newp[k] or "") != str(getattr(prof, k)) for k in ENTRY_KEYS):
-                    raise PermissionError("Only the owner can choose a Vault entry for a platform.")
+                if not isinstance(newp, dict):
+                    raise OppError("The profile is an object.")
+                if not owner:
+                    cur = dict(self.raw().get("opportunities") or {})
+                    changed = [k for k in OWNER_KEYS if k in newp
+                               and getattr(parse_profile({**cur, k: newp[k]}), k) != getattr(prof, k)]
+                    if changed:
+                        raise PermissionError(
+                            "Only the owner can change " + ", ".join(changed) + " — connector URLs, Vault entries, "
+                            "automatic searches, the AI label and the hunter decide where the founder's tokens go.")
                 return self.opportunities_profile(newp)
             if action == "test_connector":
+                if not owner:
+                    raise PermissionError("Only the owner can test a connector (it uses the founder's token).")
                 return self._test_connector(str(b.get("platform") or ""), by)
             if action == "hunt":
                 return self.submit(hunt(rt, store, prof, manual=True), timeout=600)
@@ -1392,6 +1435,17 @@ class App:
                 if url and not safe_url(url):
                     raise OppError("The link must start with http:// or https://.")
                 ext = url or title
+                if platform == "freelancer":
+                    # A Freelancer.com lead is an API target (bids, sync): its id is the numeric project id.
+                    pid = str(b.get("project_id") or b.get("ext") or "").strip()
+                    if not pid and url:
+                        m_ = re.search(r"/(\d{1,12})/?(?:[?#].*)?$", url)
+                        pid = m_.group(1) if m_ else ""
+                    if pid and not pid.isdigit():
+                        raise OppError("A Freelancer.com project id is a number.")
+                    if not owner and not pid:
+                        raise OppError("Give the Freelancer.com project id (the number in the project's link).")
+                    ext = pid or ext
                 row = {"id": oid(platform, ext), "platform": platform, "ext": ext, "title": title,
                        "client": clean(b.get("client") or "", 120), "url": url,
                        "description": clean(b.get("description") or "", 6000), "tags": [],
@@ -1418,7 +1472,7 @@ class App:
                     raise OppError("The amount can't be negative.")
                 if "days" in fields and not 0 <= fields["days"] <= 365:
                     raise OppError("The timeline is 1–365 days.")
-                return store.update(oid_, note="edited by the founder", **fields)
+                return self._edit_opportunity(store, prof, oid_, fields, by)
             if action == "status":
                 st = str(b.get("status") or "")
                 if st not in ("qualified", "skipped", "sent", "lost", "archived", "conversation"):
@@ -1439,7 +1493,7 @@ class App:
                 return store.update(oid_, note="proposal withdrawn — back to qualified", status="qualified",
                                     when=lambda x: None if x["status"] == o["status"] else "The lead changed; reload.")
             if action == "outcome":                      # an uncertain send, settled by the founder
-                if user.get("role", "owner") != "owner":
+                if not owner:
                     raise PermissionError("Only the owner can settle an uncertain send.")
                 sent = b.get("sent") is True
                 if b.get("what") == "reply":
@@ -1450,7 +1504,7 @@ class App:
                     ex = rt.asks.get(ask_id).execution.get("status") if ask_id else ""
                 except AskError:
                     ex = ""
-                if ex not in ("started", "uncertain"):
+                if o["status"] not in ("proposal_pending", "approved") or ex != "uncertain":
                     raise OppError("Nothing uncertain to settle for this lead.")
                 evidence = str(b.get("evidence") or "").strip() or (
                     "the founder checked the platform: the proposal is there (sent manually or by the attempt)"
@@ -1463,6 +1517,8 @@ class App:
                                     else "not sent (confirmed by the founder) — back to qualified",
                                     status="sent" if sent else "qualified")
             if action == "won":
+                if not owner:
+                    raise PermissionError("Only the owner can mark a lead won and start a project from it.")
                 return self._opportunity_won(store, prof, oid_, by)
         except OppError as e:
             raise ValueError(str(e)) from None
@@ -1492,6 +1548,38 @@ class App:
         return store.update(oid_, note="reply not sent (confirmed by the founder) — draft it again or answer on "
                                        "Freelancer.com")
 
+    def _edit_opportunity(self, store, prof, oid_: str, fields: dict, by: str) -> dict:
+        """An edit that changes what a pending approval would send (text, label, amount, days) re-files it: the old
+        request is rejected and a new one with the new text and send hash replaces it, so an approval only ever
+        covers the exact text it showed (3.C2). An attempted (uncertain) send can't be edited under."""
+        from .opportunities import OppError, file_ask, need_hunter, send_hash
+        asks = self.rt.asks
+        o = store.get(oid_)
+        new = {**o, **fields}
+        refile = []
+        for kind, key in (("proposal", "ask"), ("reply", "reply_ask")):
+            aid = str(o.get(key) or "")
+            if not aid or send_hash(new, prof, kind) == send_hash(o, prof, kind):
+                continue
+            try:
+                a = asks.get(aid)
+            except AskError:
+                continue
+            if a.execution.get("status") in ("started", "uncertain"):
+                raise OppError(f"{aid}: sending it is uncertain — settle it on the lead before editing.")
+            if a.status == "pending":
+                refile.append((kind, key, aid))
+        if refile:
+            need_hunter(self.rt, prof)                   # can file the new request before retiring the old one
+        for _, _, aid in refile:
+            self._retire_opp_ask(aid, by, "edited by the founder — replaced by a new request")
+        o = store.update(oid_, note="edited by the founder", **fields)
+        for kind, key, aid in refile:
+            ask = file_ask(self.rt, prof, o, kind)
+            o = store.update(oid_, note=f"{kind} edited — new request {ask.id} replaces {aid}", **{key: ask.id})
+            self.rt._audit("decision", by, "re-filed after edit", ask.id, {"opp": oid_, "replaces": aid})
+        return o
+
     def _opportunity_won(self, store, prof, oid_: str, by: str) -> dict:
         import time as _t
         from .opportunities import OppError, brief_from_won
@@ -1503,6 +1591,9 @@ class App:
                 return f"{oid_} is already won (project {x.get('project') or '?'})."
             if x.get("starting") and _t.time() - x["starting"] < 900:
                 return f"{oid_}: a project is already being started from it — wait for it to finish."
+            if x["status"] not in ("approved", "sent", "conversation"):
+                return (f"{oid_} is {x['status']} — a lead is won only after your proposal went out (approved, sent "
+                        "or in conversation).")
             return None
         o = store.update(oid_, starting=int(_t.time()), when=free)
         try:
@@ -1582,13 +1673,43 @@ class App:
             self.rt._audit("decision", by, "approved", pre.id, {"opp": oid_, "sent": "by the founder"})
             return f"{pre.id} approved — copy the text and send it on {o['platform']}; then mark it sent"
 
+    def _pinned(self, pre, oid_: str, kind: str) -> tuple[dict, str]:
+        """Caller holds the ask's decision guard. (the lead as it is now, "") when it would still send exactly what
+        the approval showed (same send hash), else ("", message) after rejecting the stale request and filing a new
+        one with the current text — nothing is sent (3.C2)."""
+        from .opportunities import file_ask, send_hash
+        asks, store, prof, rt = self.rt.asks, self._opps(), self.rt.cfg.opportunities, self.rt
+        o = store.get(oid_)
+        want = str((pre.doc.meta.get("payload") or {}).get("send_hash") or "")
+        if want and want == send_hash(o, prof, kind):
+            return o, ""
+        what = "proposal" if kind == "proposal" else "reply"
+        asks.decide(pre.id, "rejected", by="foundry", note=f"the {what} changed since this request was filed")
+        rt._audit("decision", "foundry", "rejected changed", pre.id, {"opp": oid_})
+        try:
+            ask = file_ask(rt, prof, o, kind)
+            store.update(oid_, note=f"{what} changed — new request {ask.id} replaces {pre.id}",
+                         **{"ask" if kind == "proposal" else "reply_ask": ask.id})
+            new = f" {ask.id}"
+        except Exception:  # noqa: BLE001 — no hunter: the founder drafts again
+            new = ""
+        return {}, (f"{pre.id}: the {what} changed since you approved — review the new request{new}. "
+                    "Nothing was sent.")
+
     def _send_freelancer_bid(self, pre, o: dict, by: str, note: str) -> str:
         """Caller holds the ask's decision guard. Nothing is recorded as an execution until the bid request itself
         starts: terms, the Vault and the account id are settled first, so a missing approval or a bad amount
-        leaves the proposal pending (never "uncertain")."""
+        leaves the proposal pending (never "uncertain"). The bid is sent only if the lead still matches the text and
+        terms the approval showed."""
         from .opportunities import freelancer_bid, freelancer_self_id, hunter_of
         from .vault import NeedsApproval
         asks, store, prof, rt = self.rt.asks, self._opps(), self.rt.cfg.opportunities, self.rt
+        if not str(o.get("ext") or "").isdigit():
+            raise AskError(f"{pre.id}: this lead has no numeric Freelancer.com project id, so it can't be bid on "
+                           "through the API. Nothing was sent.")
+        o, changed = self._pinned(pre, o["id"], "proposal")
+        if changed:
+            return changed
         try:
             amount, days = float(o.get("amount") or 0), int(o.get("days") or 0)
         except (TypeError, ValueError):
@@ -1619,12 +1740,15 @@ class App:
         except Exception as err:  # noqa: BLE001 — a read; no bid was attempted
             raise AskError(f"{pre.id}: couldn't reach Freelancer.com ({type(err).__name__}). Nothing was sent; "
                            "approve again to retry.") from None
+        o, changed = self._pinned(pre, o["id"], "proposal")          # right before the send
+        if changed:
+            return changed
         asks.start_execution(pre, by)
         try:
             res = freelancer_bid(token, o["ext"], bidder, amount, days, o.get("proposal", ""))
         except Exception as err:  # noqa: BLE001
             asks.finish_execution(pre.id, "uncertain", type(err).__name__)
-            raise AskError(f"{pre.id}: sending the bid failed or is uncertain ({str(err)[:160]}). Check "
+            raise AskError(f"{pre.id}: sending the bid failed or is uncertain ({_scrub(err, token)[:160]}). Check "
                            "Freelancer.com, then use “I sent it manually” or “It wasn't sent” on the lead; "
                            "nothing will be retried.") from None
         asks.decide(pre.id, "approved", by=by, note=note)
@@ -1637,7 +1761,8 @@ class App:
 
     def _test_connector(self, platform: str, by: str) -> dict:
         """initialize + tools/list against a connector's MCP server with its Vault token: the tool names it offers
-        and which of them Foundry would use. No tool is called."""
+        and which of them Foundry would use. No tool is called. The URL must be on the platform's hosts before the
+        token is read."""
         from . import connectors
         from .connectors import base as cbase
         from .opportunities import OppError, _vault_read, connector_conf
@@ -1651,6 +1776,10 @@ class App:
         if not url or not entry:
             raise OppError(f"Set {spec.label}'s MCP URL and Vault entry (and save) before testing the connection.")
         try:
+            cbase.check_endpoint(spec, url)
+        except connectors.ConnectorError as err:
+            return {"platform": platform, "ok": False, "error": str(err)[:500]}
+        try:
             token = _vault_read(rt, prof, entry, f"test the {spec.label} MCP connection")
         except NeedsApproval as err:
             return {"platform": platform, "ok": False, "waiting": err.ask_id or "",
@@ -1659,7 +1788,7 @@ class App:
         try:
             out = cbase.discover(spec, url, token)
         except (connectors.MCPError, connectors.ConnectorError) as err:
-            msg = str(err).replace(token, "[secret]") if token else str(err)
+            msg = _scrub(err, token)
             rt._audit("system", by, "connector test failed", platform, {"error": msg[:300]})
             return {"platform": platform, "ok": False, "error": msg[:500]}
         except Exception as err:  # noqa: BLE001 — a hostile answer (deep JSON, …) is a readable failure, not a 500
@@ -1671,16 +1800,25 @@ class App:
 
     def _send_connector_proposal(self, pre, o: dict, by: str, note: str) -> str:
         """Upwork/Contra through their official MCP. Caller holds the ask's decision guard. The founder's console
-        approval is the confirmation: Foundry creates the platform draft, then confirms it. Nothing is recorded as an
-        execution until the confirm (the send) starts, so a Vault wait, a tool mismatch or a failed draft leaves the
-        proposal pending — never "uncertain"."""
+        approval is the confirmation: Foundry creates the platform draft, then confirms it. The URL must be on the
+        platform's hosts before the token is read; the tools and the confirm argument are resolved before anything
+        is written; the execution is recorded before the draft tool (which may already write), so a failure from
+        there on is "uncertain" — a Vault wait or a tool mismatch leaves the proposal pending. The text, label,
+        amount and days must still be exactly what the approval showed."""
         from . import connectors
         from .connectors import base as cbase
-        from .opportunities import PLATFORMS, connector_conf, hunter_of
+        from .opportunities import PLATFORMS, connector_conf, final_text, hunter_of
         from .vault import NeedsApproval
         asks, store, prof, rt = self.rt.asks, self._opps(), self.rt.cfg.opportunities, self.rt
         spec = connectors.spec(o["platform"])
         url, entry = connector_conf(o["platform"], prof)
+        try:
+            cbase.check_endpoint(spec, url)
+        except connectors.ConnectorError as err:
+            raise AskError(f"{pre.id}: {err}") from None
+        o, changed = self._pinned(pre, o["id"], "proposal")
+        if changed:
+            return changed
         m = hunter_of(rt, prof)
         if m is None:
             raise AskError(f"{pre.id}: no hunter to send the proposal as — pick one in Opportunities setup.")
@@ -1699,31 +1837,34 @@ class App:
         except Exception as err:  # noqa: BLE001
             raise AskError(f"{pre.id}: the {spec.label} token isn't usable ({str(err)[:160]}). Nothing was "
                            "sent.") from None
-
-        def scrub(x) -> str:
-            return str(x).replace(token, "[secret]") if token else str(x)
-        text = o.get("proposal", "")
-        if spec.needs_label:
-            text = cbase.with_label(text, prof.ai_label or connectors.DEFAULT_LABEL)
+        o, changed = self._pinned(pre, o["id"], "proposal")          # right before the first write
+        if changed:
+            return changed
+        text = final_text(o, prof)
         try:
             amount, days = float(o.get("amount") or 0), int(o.get("days") or 0)
         except (TypeError, ValueError):
             amount, days = 0.0, 0
+        started: list[bool] = []
+
+        def begin():
+            asks.start_execution(pre, by)
+            started.append(True)
         try:
-            prepared = cbase.prepare_proposal(spec, url, token, str(o["ext"]), text, amount, days)
-        except (connectors.MCPError, connectors.ConnectorError) as err:
-            raise AskError(f"{pre.id}: {scrub(err)[:400]} Nothing was sent; approve again to retry.") from None
-        except Exception as err:  # noqa: BLE001 — the draft is not a send
-            raise AskError(f"{pre.id}: creating the {spec.label} draft failed ({type(err).__name__}). Nothing was "
-                           "sent; approve again to retry.") from None
-        asks.start_execution(pre, by)
-        try:
+            prepared = cbase.prepare_proposal(spec, url, token, str(o["ext"]), text, amount, days,
+                                              before_write=begin)
             cbase.confirm(prepared)
         except Exception as err:  # noqa: BLE001
+            if not started:                              # nothing was written: still pending, approve again
+                if isinstance(err, (connectors.MCPError, connectors.ConnectorError)):
+                    raise AskError(f"{pre.id}: {_scrub(err, token)[:400]} Nothing was sent; approve again to "
+                                   "retry.") from None
+                raise AskError(f"{pre.id}: preparing the {spec.label} proposal failed ({type(err).__name__}). "
+                               "Nothing was sent; approve again to retry.") from None
             asks.finish_execution(pre.id, "uncertain", type(err).__name__)
-            raise AskError(f"{pre.id}: confirming the proposal on {spec.label} failed or is uncertain "
-                           f"({scrub(err)[:160]}). Check {spec.label}, then use “I sent it manually” or “It wasn't "
-                           "sent” on the lead; nothing will be retried.") from None
+            raise AskError(f"{pre.id}: sending the proposal on {spec.label} failed or is uncertain "
+                           f"({_scrub(err, token)[:160]}). Check {spec.label}, then use “I sent it manually” or "
+                           "“It wasn't sent” on the lead; nothing will be retried.") from None
         asks.decide(pre.id, "approved", by=by, note=note)
         asks.finish_execution(pre.id, "succeeded")
         store.update(o["id"], note=f"proposal sent via the {spec.label} MCP connector", status="sent",
@@ -1731,17 +1872,23 @@ class App:
         store.note_sent()
         rt._audit("decision", by, "approved", pre.id, {"opp": o["id"], "sent": f"{o['platform']} mcp"})
         return f"{pre.id} approved — proposal sent on {PLATFORMS[o['platform']][0]}"
+
     def _send_freelancer_reply(self, pre, o: dict, by: str, note: str) -> str:
         """An approved client reply on a Freelancer.com lead → posted to the project thread, exactly once. Caller
         holds the decision guard. As for bids: the Vault is settled before any execution record, so only a send
-        that actually started can be "uncertain"."""
+        that actually started can be "uncertain"; the reply and its thread must still be what the approval showed."""
         import time as _t
         from .opportunities import freelancer_post_message, hunter_of
         from .vault import NeedsApproval
         asks, store, prof, rt = self.rt.asks, self._opps(), self.rt.cfg.opportunities, self.rt
+        o, changed = self._pinned(pre, o["id"], "reply")
+        if changed:
+            return changed
         text = str(o.get("reply_draft") or "").strip()
         if not text:
             raise AskError(f"{pre.id}: the reply is empty — edit it in Opportunities first. Nothing was sent.")
+        if not str(o.get("fl_thread") or "").isdigit():
+            raise AskError(f"{pre.id}: the Freelancer.com thread id isn't a number. Nothing was sent.")
         m = hunter_of(rt, prof)
         if m is None:
             raise AskError(f"{pre.id}: no hunter to send the reply as — pick one in Opportunities setup.")
@@ -1760,13 +1907,17 @@ class App:
         except Exception as err:  # noqa: BLE001
             raise AskError(f"{pre.id}: the Freelancer.com token isn't usable ({str(err)[:160]}). Nothing was "
                            "sent.") from None
+        o, changed = self._pinned(pre, o["id"], "reply")             # right before the send
+        if changed:
+            return changed
+        text = str(o.get("reply_draft") or "").strip()
         asks.start_execution(pre, by)
         try:
             res = freelancer_post_message(token, o["fl_thread"], text)
         except Exception as err:  # noqa: BLE001
             asks.finish_execution(pre.id, "uncertain", type(err).__name__)
-            raise AskError(f"{pre.id}: sending the reply failed or is uncertain ({str(err)[:160]}). Check the "
-                           "conversation on Freelancer.com; nothing will be retried.") from None
+            raise AskError(f"{pre.id}: sending the reply failed or is uncertain ({_scrub(err, token)[:160]}). "
+                           "Check the conversation on Freelancer.com; nothing will be retried.") from None
         asks.decide(pre.id, "approved", by=by, note=note)
         asks.finish_execution(pre.id, "succeeded")
         mid = str((res.get("result") or {}).get("id") or "")
@@ -1882,11 +2033,7 @@ class App:
                 e = v.get(str(b.get("id") or ""))
                 v.save({**e, "projects": e["projects"], "agents": e["agents"]}, set(cfg.projects),
                        {m.id for m in cfg.team})
-                with path_lock(v.path):
-                    data = v._read()
-                    data["entries"][e["id"]]["approved"] = []
-                    data["entries"][e["id"]]["once"] = []
-                    v._write(data)
+                v.revoke(e["id"])
                 return {"id": e["id"]}
             if action == "remove":
                 e = v.remove(str(b.get("id") or ""))
@@ -1941,10 +2088,15 @@ class App:
         mine = sorted((a for a in self.rt.asks.all() if self.can_see_ask(user, a)), key=self._ask_num, reverse=True)
         pending = [a for a in mine if a.status == "pending"]
         decided = [] if status == "pending" else [a for a in mine if a.status != "pending"][:50]
-        return [self._ask_json(a) for a in sorted(pending + decided, key=self._ask_num, reverse=True)]
+        return [self._ask_json(a, user) for a in sorted(pending + decided, key=self._ask_num, reverse=True)]
 
-    def _ask_json(self, a) -> dict:
+    def _ask_json(self, a, user: dict | None = None) -> dict:
         m = a.doc.meta
+        if user is not None and user.get("role") not in ("owner", "admin") and a.kind in CLIENT_ASK_KINDS:
+            return {"id": a.id, "from": a.requester, "summary": "Client request (owner/admin only)",
+                    "level": a.level, "status": a.status, "kind": a.kind, "details": "", "outcome": "",
+                    "execution": {}, "task": "", "deadline": m.get("deadline", ""), "recommendation": "",
+                    "decided_by": "", "decided_at": "", "created": m.get("created", "")}
         return {"id": a.id, "from": a.requester, "summary": a.summary, "level": a.level, "status": a.status,
                 "decided_by": m.get("decided_by", ""), "decided_at": m.get("decided_at", ""),
                 "outcome": a.doc.sections.get("Outcome", ""),

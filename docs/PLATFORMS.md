@@ -64,6 +64,10 @@ message approved by the founder.
 - **Messages** are appended to the lead's thread (dedupe by message id, last 100 kept). A new client message
   that awaits an answer auto-drafts a reply (`client_reply` in the Inbox) unless a reply is still pending; at most
   `daily_proposals` automatic reply drafts per day.
+- Every Freelancer.com request goes through the agent tools' pinned opener (`tools/web.py`): validated public IP,
+  no environment proxies, redirects never followed (the OAuth header never reaches another host). Leads added by an
+  admin need the numeric project id, and a bid/reply is refused before any execution record if the project/thread id
+  isn't numeric.
 - **Approved replies** are posted to the project thread (`POST /messages/0.1/threads/<id>/messages/`, form field
   `message`) exactly once with an execution record; a failed send is "uncertain" and never retried. Other
   platforms keep "copy and send".
@@ -95,29 +99,42 @@ What is built (`james_monitoring/connectors/`):
   (the agent tools' rules in `tools/web.py`), no proxies, **redirects never followed**, 30 s timeout, 2 MB per answer.
 * Auth is `Authorization: Bearer <token>`; the token comes **only** from `Runtime.vault_use` on the Vault entry the
   founder chose (`upwork_entry` / `contra_entry`). Like the Freelancer.com entry, it becomes a **system entry**: agents
-  can't reach it through `call_api`/`deploy`. The token is scrubbed from every error and never written to results or
-  the audit log. Searches and connection tests use read access; a send uses act access (so an every-use grant for a
+  can't reach it through `call_api`/`deploy`. The token is scrubbed from every error (also its JSON-escaped,
+  URL-encoded and base64 forms) and never written to results or the audit log. Each connector is **bound to its
+  platform's hosts** (Upwork: `upwork.com` and subdomains; Contra: `contra.com`): any other URL is refused on save and
+  again in the connector layer before the token is read. Searches and connection tests use read access; a send uses act access (so an every-use grant for a
   send is never spent by a search).
 * Tools are **discovered at runtime** (`tools/list`) and matched to Foundry's operations with a small alias table
-  (`upwork.py`, `contra.py`; a platform prefix like `upwork_find_jobs` also matches). Arguments are filled from each
+  (`upwork.py`, `contra.py`; a platform prefix like `upwork_find_jobs` also matches). The **draft** step matches only
+  draft/prepare-named tools by exact name (never `submit_*`/`apply_*`/`create_proposal`) and never a tool annotated
+  `destructiveHint: true`; the **confirm** tool is matched by exact name from the draft tool's family (e.g.
+  `create_proposal_draft` → `confirm_proposal_draft`/`confirm_draft`), the generic `confirm` only when it's the only
+  confirm tool. Arguments are filled from each
   tool's input schema. If the server's tools don't match, the error lists them: "this server's tools don't match what
   Foundry expects: …".
 * **Hunting:** `search` (Upwork `find_jobs`, Contra `search_jobs`, or aliases) → opportunity rows (`platform`, ext id,
   title, client, link, description, budget). "Hunt now" may search; scheduled hunts search Upwork only with
-  `upwork_auto` (default off).
+  `upwork_auto` and Contra only with `contra_auto` (both default off).
 * **Proposals:** Foundry still drafts the text itself (`draft_proposal`) and files it in the Inbox. When the founder
   approves it in the console, Foundry calls the platform's draft tool (Upwork `create_proposal_draft`/…, Contra
   `prepare_proposal`/…) and then its confirm tool (`confirm_draft` / `confirm_proposal`) — the founder's approval
   **is** the confirmation, and preparing + confirming in one step keeps Contra's 15-minute expiry harmless. Recorded
-  exactly once like the Freelancer.com bid: the Vault is settled first (`vault_ready`), a tool mismatch or a failed
-  draft leaves the proposal pending, and only a confirm that started can end "uncertain" (the founder settles it from
-  the lead; nothing is retried).
+  exactly once like the Freelancer.com bid: the Vault is settled first (`vault_ready`), the tools and the confirm
+  tool's draft-id argument are resolved before anything is written (a mismatch leaves the proposal pending), and the
+  execution is recorded **before the draft tool** — any failure from there on is "uncertain" (the founder settles it
+  from the lead; nothing is retried).
+* **Pinned approvals (all platforms):** at draft time the request stores a `send_hash` (platform, job id, the final
+  text including the Upwork label, amount, days; for a Freelancer.com reply the thread id) and its details show that
+  exact text. Editing the text/terms while the request is pending rejects it and files a new one; every send path
+  recomputes the hash right before sending and refuses on a mismatch ("changed since you approved — review the new
+  request"). Proposal, reply and award requests are visible to the owner and admins only.
 * **Labelling:** every proposal sent through the Upwork connector ends with the profile's `ai_label` (default
   "Drafted with AI assistance, reviewed by me.", editable in Opportunities → Setup).
 * **Settings** (Opportunities → Setup → Official connectors): `upwork_mcp_url` (default `https://mcp.upwork.com/mcp`
   — may differ, editable), `upwork_entry`, `upwork_auto`, `contra_mcp_url` (no default: paste Contra's), `contra_entry`,
-  `ai_label`. A platform is **API** only when both its URL and entry are set; otherwise it stays **Assisted**. Only the
-  owner can choose Vault entries.
+  `contra_auto`, `ai_label`. A platform is **API** only when both its URL and entry are set; otherwise it stays
+  **Assisted**. Only the owner can change the connector URLs, Vault entries, the `*_auto` opt-ins, the AI label and the
+  hunter, or test a connection; changing a connector URL revokes the entry's Vault approvals (it stays reserved).
 * **Test connection:** `POST /api/opportunities {action: "test_connector", platform}` runs `initialize` + `tools/list`
   (no tool call) and returns the tool names and which ones Foundry would use.
 

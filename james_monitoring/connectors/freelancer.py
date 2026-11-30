@@ -27,7 +27,16 @@ import urllib.parse
 import urllib.request
 
 FL_API = "https://www.freelancer.com/api"
-urlopen = urllib.request.urlopen          # looked up at call time: tests swap in a fake opener (no network)
+
+
+def _pinned_open(req: urllib.request.Request, timeout: float = 30):
+    """Every Freelancer.com call: the agent tools' pinned opener (validated public IP, no environment proxies) and
+    redirects never followed — the OAuth header never reaches another host."""
+    from ..tools import web
+    return web._open(req, [], timeout=timeout, follow_redirects=False)
+
+
+urlopen = _pinned_open                    # looked up at call time: tests swap in a fake opener (no network)
 
 SYNC_MAX_REQUESTS = 20                    # per sync, all endpoints together
 SYNC_MIN_GAP = 15 * 60                    # a lead is re-synced at most every 15 minutes

@@ -81,6 +81,7 @@ class Profile:
     upwork_auto: bool = False                               # scheduled hunts may search Upwork (opt-in)
     contra_mcp_url: str = ""
     contra_entry: str = ""
+    contra_auto: bool = False                               # scheduled hunts may search Contra (opt-in)
     ai_label: str = "Drafted with AI assistance, reviewed by me."   # appended to Upwork proposals (their rule)
 
 
@@ -104,7 +105,7 @@ def parse_profile(raw) -> Profile:
                    upwork_mcp_url=_mcp_url(raw.get("upwork_mcp_url", Profile.upwork_mcp_url), "Upwork"),
                    upwork_entry=str(raw.get("upwork_entry") or ""), upwork_auto=raw.get("upwork_auto") is True,
                    contra_mcp_url=_mcp_url(raw.get("contra_mcp_url", ""), "Contra"),
-                   contra_entry=str(raw.get("contra_entry") or ""),
+                   contra_entry=str(raw.get("contra_entry") or ""), contra_auto=raw.get("contra_auto") is True,
                    ai_label=" ".join(str(raw.get("ai_label", Profile.ai_label) or "").split())[:200])
 
 
@@ -120,6 +121,10 @@ def _mcp_url(v, name: str) -> str:
 # -- official MCP connectors (Upwork, Contra) -------------------------------------------------------------
 CONNECTED = ("upwork", "contra")
 ENTRY_KEYS = ("freelancer_entry", "upwork_entry", "contra_entry")       # Vault entries reserved for Foundry
+# Settings only the owner may change: where a platform token is sent (URLs, entries), when it's used unattended
+# (the auto opt-ins), what is appended to sent text (the AI label) and who acts (the hunter).
+OWNER_KEYS = ENTRY_KEYS + ("upwork_mcp_url", "contra_mcp_url", "freelancer_auto", "upwork_auto", "contra_auto",
+                           "ai_label", "hunter")
 
 
 def connector_conf(platform: str, p: Profile) -> tuple[str, str]:
@@ -140,11 +145,13 @@ def mode_for(platform: str, p: Profile) -> str:
 
 
 def auto_allowed(platform: str, p: Profile) -> bool:
-    """May a scheduled (not manual) hunt use this platform's API? Freelancer.com and Upwork need an opt-in."""
+    """May a scheduled (not manual) hunt use this platform's API? Freelancer.com, Upwork and Contra need an opt-in."""
     if platform == "freelancer":
         return p.freelancer_auto
     if platform == "upwork":
         return p.upwork_auto
+    if platform == "contra":
+        return p.contra_auto
     return True
 
 
@@ -409,6 +416,7 @@ async def hunt(rt, store: OppStore, profile: Profile, fetch=None, manual: bool =
         return {"new": 0, "scored": 0, "errors": {"hunter": NO_HUNTER}}
     found, errors = [], {}
     for src in profile.sources:
+        token = None
         try:
             if src in FEEDS:
                 rows = await asyncio.to_thread(fetch, src, profile.keywords)
@@ -419,13 +427,14 @@ async def hunt(rt, store: OppStore, profile: Profile, fetch=None, manual: bool =
                 from . import connectors
                 from .connectors import base as cbase
                 url, entry = connector_conf(src, profile)
+                cbase.check_endpoint(connectors.spec(src), url)          # before any token is read
                 token = _vault_read(rt, profile, entry, f"search {PLATFORMS[src][0]} jobs (MCP)")
                 rows = await asyncio.to_thread(cbase.search_jobs, connectors.spec(src), url, token,
                                                profile.keywords)
             else:
                 continue
         except Exception as e:  # noqa: BLE001 — one source failing never stops the others
-            errors[src] = str(e)[:200]
+            errors[src] = _scrub_any(str(e), token)[:200]
             continue
         found += [r for r in rows if not excluded(r, profile.exclude)]
     new_ids = store.upsert_many(found)
@@ -483,6 +492,76 @@ async def score(rt, store: OppStore, profile: Profile, ids: list[str]) -> tuple[
     return n, problems
 
 
+def _scrub_any(text: str, token) -> str:
+    if not token:
+        return text
+    from .connectors.base import scrub
+    return scrub(text, str(token))
+
+
+# -- what an approval pins (audit 3.C2) ---------------------------------------------------------------------
+def final_text(o: dict, profile: Profile, kind: str = "proposal") -> str:
+    """The exact text that would be sent: a proposal with the Upwork AI label appended, or the reply draft."""
+    if kind != "proposal":
+        return str(o.get("reply_draft") or "").strip()
+    text = str(o.get("proposal") or "")
+    if o.get("platform") == "upwork":
+        from .connectors import DEFAULT_LABEL
+        from .connectors.base import with_label
+        text = with_label(text, profile.ai_label or DEFAULT_LABEL)
+    return text
+
+
+def _num(v, cast):
+    try:
+        return cast(v or 0)
+    except (TypeError, ValueError):
+        return cast(0)
+
+
+def send_hash(o: dict, profile: Profile, kind: str = "proposal") -> str:
+    """sha256 of everything a send would put on the platform: platform, job id, final text (with the label),
+    amount, days and — for a reply — the thread it goes to. Stored in the ask at draft time and recomputed by every
+    send path right before sending."""
+    parts = [str(o.get("platform") or ""), str(o.get("ext") or ""), final_text(o, profile, kind)]
+    if kind == "proposal":
+        parts += [f"{_num(o.get('amount'), float):.2f}", str(_num(o.get("days"), int))]
+    else:
+        parts += [str(o.get("fl_thread") or "")]
+    return hashlib.sha256(json.dumps([kind] + parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def proposal_details(o: dict, profile: Profile) -> str:
+    days = _num(o.get("days"), int)
+    amount = _num(o.get("amount"), float)
+    return (f"Exactly what will be sent:\n\n{final_text(o, profile)}\n\n"
+            f"Price: {o.get('price', '') or '-'}  ·  Amount: {amount:g}  ·  Timeline: {days or '?'} days\n"
+            f"Risks: {'; '.join(str(x) for x in o.get('risks') or []) or '-'}\n"
+            f"Lead: {o.get('url', '')}")
+
+
+def reply_details(o: dict, profile: Profile, client_msg: str = "", risks=None) -> str:
+    if not client_msg:
+        client_msg = next((t.get("text", "") for t in reversed(o.get("thread") or []) if t.get("from") == "client"),
+                          "")
+    return (f"Client wrote:\n{str(client_msg)[:1500]}\n\nExactly what will be sent:\n{final_text(o, profile, 'reply')}"
+            f"\n\nRisks: {'; '.join(str(x) for x in (risks if risks is not None else o.get('reply_risks') or [])) or '-'}")
+
+
+def file_ask(rt, profile: Profile, o: dict, kind: str):
+    """File the proposal / client-reply approval for the lead as it is now, pinned by its send hash."""
+    m = need_hunter(rt, profile)
+    if kind == "proposal":
+        return rt.asks.create(requester=m.id, level="red", kind="proposal", default="wait",
+                              summary=f"Send a proposal: {o['title'][:90]} ({PLATFORMS[o['platform']][0]})",
+                              details=proposal_details(o, profile),
+                              payload={"opp": o["id"], "send_hash": send_hash(o, profile, "proposal")})
+    return rt.asks.create(requester=m.id, level="red", kind="client_reply", default="wait",
+                          summary=f"Reply to {o.get('client') or 'the client'}: {o['title'][:80]}",
+                          details=reply_details(o, profile),
+                          payload={"opp": o["id"], "send_hash": send_hash(o, profile, "reply")})
+
+
 DRAFTABLE = ("found", "qualified", "skipped", "approved")
 
 
@@ -525,17 +604,13 @@ async def draft_proposal(rt, store: OppStore, profile: Profile, opp_id: str) -> 
         amount, days = 0.0, 0
     amount = amount if amount > 0 else 0.0
     days = days if 1 <= days <= 365 else 0
-    ask = rt.asks.create(requester=m.id, level="red", kind="proposal", default="wait",
-                         summary=f"Send a proposal: {o['title'][:90]} ({PLATFORMS[o['platform']][0]})",
-                         details=f"{text}\n\nPrice: {v.get('price', '')}  ·  Timeline: {days or '?'} days\n"
-                                 f"Risks: {'; '.join(str(x) for x in v.get('risks') or []) or '-'}\n"
-                                 f"Lead: {o.get('url', '')}",
-                         payload={"opp": opp_id})
+    fields = dict(proposal=text, price=str(v.get("price") or "")[:80], amount=amount, days=days,
+                  questions=[str(q)[:200] for q in v.get("questions") or []][:3],
+                  risks=[str(r)[:200] for r in v.get("risks") or []][:5])
+    ask = file_ask(rt, profile, {**o, **fields}, "proposal")
     try:
-        store.update(opp_id, note=f"proposal drafted ({ask.id})", status="proposal_pending", proposal=text,
-                     price=str(v.get("price") or "")[:80], amount=amount, days=days,
-                     questions=[str(q)[:200] for q in v.get("questions") or []][:3],
-                     risks=[str(r)[:200] for r in v.get("risks") or []][:5], ask=ask.id, drafted_at=int(time.time()),
+        store.update(opp_id, note=f"proposal drafted ({ask.id})", status="proposal_pending", **fields,
+                     ask=ask.id, drafted_at=int(time.time()),
                      when=lambda x: None if x["status"] == "drafting"
                      else f"{opp_id} changed while the proposal was drafted ({x['status']}) — draft discarded.")
     except OppError:
@@ -570,18 +645,20 @@ async def draft_reply(rt, store: OppStore, profile: Profile, opp_id: str, client
     reply = str(v.get("reply") or "").strip()
     if not reply:
         raise OppError("The reply came back empty — try again or write it yourself.")
+    risks = [str(x)[:200] for x in v.get("risks") or []][:5]
+    pinned = {**o, "thread": thread, "reply_draft": reply, "reply_risks": risks}
     ask = rt.asks.create(requester=m.id, level="red", kind="client_reply", default="wait",
                          summary=f"Reply to {o.get('client') or 'the client'}: {o['title'][:80]}",
-                         details=f"Client wrote:\n{msg[:1500]}\n\nDraft reply:\n{reply}\n\n"
-                                 f"Risks: {'; '.join(str(x) for x in v.get('risks') or []) or '-'}",
-                         payload={"opp": opp_id})
+                         details=reply_details(pinned, profile, msg, risks),
+                         payload={"opp": opp_id, "send_hash": send_hash(pinned, profile, "reply")})
     added = thread[-1] if append else None
 
     def merge(x: dict) -> dict:                          # the current thread (a sync may have added to it meanwhile)
         if x["status"] not in REPLYABLE or (x.get("reply_ask") or "") != prev_ask:
             raise OppError(f"{opp_id} changed while the reply was drafted — draft discarded.")
         cur = list(x.get("thread") or []) + ([added] if added else [])
-        return {"status": "conversation", "thread": cur[-100:], "reply_draft": reply, "reply_ask": ask.id}
+        return {"status": "conversation", "thread": cur[-100:], "reply_draft": reply, "reply_risks": risks,
+                "reply_ask": ask.id}
     try:
         store.update_with(opp_id, merge, note=f"reply drafted ({ask.id})")
     except OppError:

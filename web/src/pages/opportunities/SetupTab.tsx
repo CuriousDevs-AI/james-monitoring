@@ -83,8 +83,8 @@ export function SetupTab({ data }: { data: OppData }) {
         <CardHeader title="The hunter" icon={<Bot />} sub="Which AI teammate finds, scores and drafts — and how hard it may push." />
         <div className="grid gap-4 p-4 sm:grid-cols-2">
           <div className="space-y-2">
-            <Field label="Hunter" hint={!p.hunter ? `Empty uses your manager${manager ? ` (${manager.name})` : ''}.` : undefined}>
-              <Select value={p.hunter} onChange={e => set('hunter', e.target.value)}>
+            <Field label="Hunter" hint={!owner ? 'Only the owner can change the hunter.' : !p.hunter ? `Empty uses your manager${manager ? ` (${manager.name})` : ''}.` : undefined}>
+              <Select value={p.hunter} disabled={!owner} onChange={e => set('hunter', e.target.value)}>
                 <option value="">Manager (default){manager ? ` — ${manager.name}` : ''}</option>
                 {teammates.filter(m => m.manager !== true).map(m => <option key={m.id} value={m.id}>{m.name} — {m.role}</option>)}
               </Select>
@@ -232,7 +232,8 @@ function ConnectorCard({ id, data, p, set, owner, dirty, entries, loading, onVau
         <span className="ml-auto text-[11.5px] text-faint">{ready ? 'Connected (saved)' : 'Not set up'}</span>
       </div>
       <Field label="MCP server URL" hint={info?.default_url ? <>Default <span className="font-mono">{info.default_url}</span> — {c.name} may publish a different one; https only.</> : <>Paste the URL {c.name} gives you; https only.</>}>
-        <Input value={url} maxLength={300} onChange={e => set(c.urlKey, e.target.value.trim())} placeholder="https://…" className="font-mono" />
+        <Input value={url} maxLength={300} disabled={!owner} onChange={e => set(c.urlKey, e.target.value.trim())} placeholder="https://…" className="font-mono" />
+        {!owner && <Note>Only the owner can change where the token is sent.</Note>}
       </Field>
       <div>
         <p className="flex items-center gap-1.5 text-[12.5px] font-medium"><KeyRound className="size-3.5 text-muted" />Access token (from the Vault)</p>
@@ -253,21 +254,28 @@ function ConnectorCard({ id, data, p, set, owner, dirty, entries, loading, onVau
       </div>
       {id === 'upwork' && <>
         <Field label="AI label" hint="Upwork requires agent output to be labelled: this line is appended to every proposal sent through the connector.">
-          <Input value={p.ai_label} maxLength={200} onChange={e => set('ai_label', e.target.value)} placeholder="Drafted with AI assistance, reviewed by me." />
+          <Input value={p.ai_label} maxLength={200} disabled={!owner} onChange={e => set('ai_label', e.target.value)} placeholder="Drafted with AI assistance, reviewed by me." />
         </Field>
         <label className="flex cursor-pointer items-start gap-2 text-[12.5px]">
-          <input type="checkbox" checked={p.upwork_auto} onChange={e => set('upwork_auto', e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--c-accent)]" />
+          <input type="checkbox" checked={p.upwork_auto} disabled={!owner} onChange={e => set('upwork_auto', e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--c-accent)]" />
           <span><b className="font-medium">Search Upwork on scheduled hunts too</b>
             <span className="block text-muted">Off: only “Hunt now” searches it. Tick “Upwork” under Where to look as well.</span></span>
         </label>
       </>}
+      {id === 'contra' && (
+        <label className="flex cursor-pointer items-start gap-2 text-[12.5px]">
+          <input type="checkbox" checked={p.contra_auto} disabled={!owner} onChange={e => set('contra_auto', e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--c-accent)]" />
+          <span><b className="font-medium">Search Contra on scheduled hunts too</b>
+            <span className="block text-muted">Off: only “Hunt now” searches it. Tick “Contra” under Where to look as well.</span></span>
+        </label>
+      )}
       <ul className="list-disc space-y-0.5 pl-4 text-[12px] text-muted">
         {(info?.notes ?? []).map(n => <li key={n}>{n}</li>)}
         <li>Each proposal is a draft you approve in the Inbox; your approval is the confirmation Foundry sends. Client replies stay copy-and-send.</li>
         <li>Built from public descriptions of the server — not yet verified against a live account. Test the connection to see its real tools.</li>
       </ul>
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="secondary" disabled={!ready || dirty} loading={test.isPending}
+        <Button variant="secondary" disabled={!ready || dirty || !owner} loading={test.isPending}
           onClick={() => { setResult(null); test.mutate({ action: 'test_connector', platform: id }) }}>Test connection</Button>
         {dirty && <span className="text-[11.5px] text-faint">Save first</span>}
       </div>

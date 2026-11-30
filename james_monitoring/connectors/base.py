@@ -9,10 +9,24 @@ Operations:
   * search  — find jobs (read) → opportunity rows
   * draft   — create a proposal draft on the platform (nothing is sent yet)
   * confirm — confirm that draft (the send). Called only after the founder approved the proposal in the console.
+
+Safety rules kept here (audit 3.C1/3.H1/3.M7/3.L3):
+  * each connector is bound to its platform's hosts (`Spec.hosts`): any other MCP URL is refused before a token is
+    read (`check_endpoint`);
+  * the draft step only uses draft/prepare-named tools (never submit/apply/create-proposal), and never one the server
+    marks `destructiveHint: true`; the confirm tool is matched by exact name, from the same family as the draft tool,
+    and both it and its argument are resolved before anything is written;
+  * the caller records an execution before the first write-capable call (the draft), so a failure after it is
+    "uncertain", never "approve again";
+  * the token is scrubbed from every error, also JSON-escaped, URL-encoded and base64 forms of it.
 """
 from __future__ import annotations
 
+import base64
+import contextlib
+import json
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 
 from .mcp import MCPClient, MCPError, connect
@@ -41,24 +55,119 @@ class Spec:
     job_url: str = ""                              # fallback link with {id}, when the job has none
     needs_label: bool = False                      # the platform requires agent output to be labelled
     notes: list[str] = field(default_factory=list)
+    hosts: tuple[str, ...] = ()                    # the MCP URL's host must be one of these or a subdomain
+    confirm_for: dict[str, tuple[str, ...]] = field(default_factory=dict)   # draft tool → its confirm tools
 
 
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_")
 
 
+def check_endpoint(spec: Spec, url: str) -> str:
+    """The connector's MCP URL, only on the platform's own hosts. Checked before any token is read."""
+    host = (urllib.parse.urlparse(str(url or "").strip()).hostname or "").lower().rstrip(".")
+    if not host or not any(host == h or host.endswith("." + h) for h in spec.hosts):
+        allowed = ", ".join(spec.hosts) or "(none)"
+        raise ConnectorError(f"{spec.label}: the MCP URL must be on {allowed} — {host or 'no host'} isn't. "
+                             "No token was read and nothing was sent.")
+    return url
+
+
+def scrub(text, token: str) -> str:
+    """The text without the token — also its JSON-escaped, URL-encoded and base64 forms."""
+    text = str(text if text is not None else "")
+    token = str(token or "")
+    if not token:
+        return text
+    forms = {token, json.dumps(token)[1:-1], urllib.parse.quote(token, safe=""), urllib.parse.quote_plus(token),
+             urllib.parse.quote(token)}
+    for raw in (token.encode(), f"Bearer {token}".encode()):
+        for enc in (base64.b64encode(raw), base64.urlsafe_b64encode(raw)):
+            b = enc.decode()
+            forms |= {b, b.rstrip("=")}
+    for f in sorted((f for f in forms if len(f) >= 4), key=len, reverse=True):
+        text = text.replace(f, "[secret]")
+    return text
+
+
+@contextlib.contextmanager
+def _scrubbed(token: str):
+    """MCP/connector errors leave this layer with the token scrubbed in every form."""
+    try:
+        yield
+    except (MCPError, ConnectorError) as e:
+        msg = scrub(str(e), token)
+        if msg == str(e):
+            raise
+        raise type(e)(msg) from None
+
+
+def _exact(spec: Spec, by: dict[str, dict], alias: str) -> dict | None:
+    """A tool named exactly `alias` (normalised), or `<platform>_<alias>`."""
+    a = _norm(alias)
+    return by.get(a) or by.get(f"{_norm(spec.platform)}_{a}")
+
+
+DRAFT_NAME = re.compile(r"(^|_)(draft|prepare)(_|$)")
+SEND_WORDS = re.compile(r"(^|_)(submit|send|apply|confirm|execute|publish|post)(_|$)")
+
+
+def _draft_ok(spec: Spec, tool: dict) -> bool:
+    """A draft step: draft/prepare-named (a send word only after `prepare_`), not marked destructive."""
+    n = _norm(tool["name"])
+    if n.startswith(_norm(spec.platform) + "_"):
+        n = n[len(_norm(spec.platform)) + 1:]
+    if not DRAFT_NAME.search(n):
+        return False
+    if SEND_WORDS.search(n) and not n.startswith("prepare_"):
+        return False
+    ann = tool.get("annotations") if isinstance(tool.get("annotations"), dict) else {}
+    return ann.get("destructiveHint") is not True
+
+
+def _confirm_for(spec: Spec, tools: list[dict], draft_tool: dict | None) -> dict | None:
+    """The confirm tool of the same family as the chosen draft tool (exact names only); the generic `confirm` only
+    when it's the only confirm tool the server offers."""
+    if not draft_tool:
+        return None
+    by = {_norm(t["name"]): t for t in tools}
+    d = _norm(draft_tool["name"])
+    family = next((names for alias, names in spec.confirm_for.items()
+                   if d in (_norm(alias), f"{_norm(spec.platform)}_{_norm(alias)}")), ())
+    for alias in family:
+        hit = _exact(spec, by, alias)
+        if hit:
+            return hit
+    confirms = [t for n, t in by.items() if "confirm" in n.split("_")]
+    generic = _exact(spec, by, "confirm")
+    if generic is not None and len(confirms) == 1 and confirms[0] is generic:
+        return generic
+    return None
+
+
 def match(spec: Spec, tools: list[dict]) -> dict[str, dict]:
-    """op → the server's tool. A tool matches an alias by exact (normalised) name or with a platform prefix
-    (`upwork_find_jobs`, `upwork.find_jobs`)."""
+    """op → the server's tool. Reads match an alias by exact (normalised) name or with a platform prefix
+    (`upwork_find_jobs`, `upwork.find_jobs`). The draft and confirm steps match exact names only (optionally with
+    the platform prefix): the draft must be draft/prepare-named and not destructive, the confirm from its family."""
     by = {_norm(t["name"]): t for t in tools}
     out = {}
     for op, names in spec.aliases.items():
+        if op == "confirm":
+            continue
         for alias in names:
             a = _norm(alias)
-            hit = by.get(a) or next((t for n, t in by.items() if n.endswith("_" + a)), None)
+            if op == "draft":
+                hit = _exact(spec, by, alias)
+                hit = hit if hit and _draft_ok(spec, hit) else None
+            else:
+                hit = by.get(a) or next((t for n, t in by.items() if n.endswith("_" + a)), None)
             if hit:
                 out[op] = hit
                 break
+    if "confirm" in spec.aliases:
+        c = _confirm_for(spec, tools, out.get("draft"))
+        if c:
+            out["confirm"] = c
     return out
 
 
@@ -220,8 +329,10 @@ def with_label(text: str, label: str) -> str:
 # -- the operations ----------------------------------------------------------------------------------------
 def discover(spec: Spec, url: str, token: str) -> dict:
     """initialize + tools/list only (no tool calls): what the server offers and what Foundry would use."""
-    c = connect(url, token)
-    tools = c.list_tools()
+    check_endpoint(spec, url)
+    with _scrubbed(token):
+        c = connect(url, token)
+        tools = c.list_tools()
     found = match(spec, tools)
     return {"platform": spec.platform, "server": {k: str(v)[:80] for k, v in c.server_info.items()
                                                   if k in ("name", "version", "title")},
@@ -231,10 +342,12 @@ def discover(spec: Spec, url: str, token: str) -> dict:
 
 
 def search_jobs(spec: Spec, url: str, token: str, keywords: list[str], limit: int = 30) -> list[dict]:
-    c = connect(url, token)
-    tool = need(spec, c.list_tools(), ("search",))["search"]
-    args = build_args(spec, tool, {QUERY_KEYS: " ".join(keywords[:5]), LIMIT_KEYS: limit})
-    return normalise_jobs(spec, c.call_tool(tool["name"], args), limit)
+    check_endpoint(spec, url)
+    with _scrubbed(token):
+        c = connect(url, token)
+        tool = need(spec, c.list_tools(), ("search",))["search"]
+        args = build_args(spec, tool, {QUERY_KEYS: " ".join(keywords[:5]), LIMIT_KEYS: limit})
+        return normalise_jobs(spec, c.call_tool(tool["name"], args), limit)
 
 
 @dataclass
@@ -243,35 +356,44 @@ class Prepared:
     confirm_tool: dict
     confirm_args: dict
     draft_result: object
+    token: str = ""
 
 
 def prepare_proposal(spec: Spec, url: str, token: str, job_id: str, text: str, amount: float = 0,
-                     days: int = 0) -> Prepared:
-    """Create the platform-side draft (nothing is sent). Raises ConnectorError/MCPError before any send."""
-    c = connect(url, token)
-    tools = need(spec, c.list_tools(), ("draft", "confirm"))
-    args = build_args(spec, tools["draft"], {JOB_ID_KEYS: job_id, TEXT_KEYS: text,
-                                             AMOUNT_KEYS: amount or None, DAYS_KEYS: days or None})
-    res = c.call_tool(tools["draft"]["name"], args)
-    key, value = draft_id(res)
-    if not key:
-        raise ConnectorError(f"{spec.label}: the draft tool {tools['draft']['name']} didn't return a draft id to "
-                             "confirm. Nothing was sent — check the draft on the platform.")
-    props, req = _props(tools["confirm"])
-    if props:
-        k = key if key in props else _pick(props, DRAFT_ID_KEYS) or (req[0] if len(req) == 1 else "")
-        if not k:
-            raise ConnectorError(f"{spec.label}: can't tell which argument of {tools['confirm']['name']} takes the "
-                                 "draft id. Nothing was sent.")
-    else:
-        k = key
-    return Prepared(c, tools["confirm"], {k: value}, res)
+                     days: int = 0, before_write=None) -> Prepared:
+    """Create the platform-side draft. Everything that can be settled without writing is settled first: the host,
+    the draft and confirm tools (same family) and the confirm tool's draft-id argument. `before_write()` runs right
+    before the draft call (the caller records its execution there): an error raised before it means nothing was
+    written; anything after it is uncertain."""
+    check_endpoint(spec, url)
+    with _scrubbed(token):
+        c = connect(url, token)
+        tools = need(spec, c.list_tools(), ("draft", "confirm"))
+        args = build_args(spec, tools["draft"], {JOB_ID_KEYS: job_id, TEXT_KEYS: text,
+                                                 AMOUNT_KEYS: amount or None, DAYS_KEYS: days or None})
+        props, req = _props(tools["confirm"])
+        pre_key = ""
+        if props:
+            pre_key = _pick(props, DRAFT_ID_KEYS) or (req[0] if len(req) == 1 else "")
+            if not pre_key:
+                raise ConnectorError(f"{spec.label}: can't tell which argument of {tools['confirm']['name']} takes "
+                                     "the draft id. Nothing was sent.")
+        if before_write is not None:
+            before_write()
+        res = c.call_tool(tools["draft"]["name"], args)
+        key, value = draft_id(res)
+        if not key:
+            raise ConnectorError(f"{spec.label}: the draft tool {tools['draft']['name']} didn't return a draft id "
+                                 "to confirm. Check the draft on the platform.")
+        k = key if (not props or key in props) else pre_key
+        return Prepared(c, tools["confirm"], {k: value}, res, token)
 
 
 def confirm(p: Prepared):
-    """The send. The caller records the execution as started before calling this."""
-    return p.client.call_tool(p.confirm_tool["name"], p.confirm_args)
+    """The send. The caller recorded the execution before the draft step."""
+    with _scrubbed(p.token):
+        return p.client.call_tool(p.confirm_tool["name"], p.confirm_args)
 
 
 __all__ = ["Spec", "ConnectorError", "MCPError", "discover", "search_jobs", "prepare_proposal", "confirm",
-           "match", "mismatch", "normalise_jobs", "with_label"]
+           "match", "mismatch", "normalise_jobs", "with_label", "check_endpoint", "scrub"]

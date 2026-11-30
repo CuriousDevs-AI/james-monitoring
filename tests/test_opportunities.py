@@ -167,6 +167,7 @@ def test_won_lead_becomes_a_project_start_request(app, monkeypatch):
                    "why": "", "scope": "", "deadlines": "", "inputs": "", "access": "", "rules": "",
                    "stakeholders": "", "constraints": ""})
     app.fake.push({"lead": "ravi", "roles": [{"role": "Builder", "why": "builds it", "member": "ravi"}]})
+    app.opportunities_post({"action": "status", "id": o["id"], "status": "sent"})
     r = app.opportunities_post({"action": "won", "id": o["id"]})
     assert app.rt.cfg.projects[r["project"]].status == "proposed"
     assert app.rt.asks.get(r["ask"]).kind == "start_project"
@@ -279,7 +280,10 @@ def test_bid_terms_are_validated_and_days_editable(app, monkeypatch):
     with pytest.raises(ValueError, match="365"):
         app.opportunities_post({"action": "edit", "id": oid_, "days": 400})
     app.opportunities_post({"action": "edit", "id": oid_, "days": 4, "amount": 120})
-    assert "bid sent" in app.decide(ask.id, "approved")["result"]
+    assert app.rt.asks.get(ask.id).status == "rejected"                     # the edit re-filed the request
+    new = app._opps().get(oid_)["ask"]
+    assert new != ask.id and "Timeline: 4 days" in app.rt.asks.get(new).doc.sections["Details"]
+    assert "bid sent" in app.decide(new, "approved")["result"]
     assert calls[0][3:5] == (120.0, 4)
 
 
@@ -373,6 +377,7 @@ def test_won_runs_once(app):
     """2.25"""
     import time
     o = app.opportunities_post({"action": "add", "platform": "upwork", "title": "Bakery site", "qualified": True})
+    app.opportunities_post({"action": "status", "id": o["id"], "status": "sent"})
     app.fake.push("not json at all")                                      # the brief call fails
     with pytest.raises(Exception):
         app.opportunities_post({"action": "won", "id": o["id"]})
@@ -395,3 +400,99 @@ def test_ingest_drops_non_http_links_and_hunt_without_hunter(app, monkeypatch):
     monkeypatch.setattr(op, "hunter_of", lambda rt, p: None)
     res = app.submit(op.hunt(app.rt, app._opps(), app.rt.cfg.opportunities))
     assert res["new"] == 0 and "hunter" in res["errors"]
+
+
+# -- audit third pass (batch X1) -------------------------------------------------------------------------------
+ADMIN = {"name": "Tom", "role": "admin"}
+
+
+def test_client_asks_are_owner_and_admin_only(app):
+    """3.M2: proposals (client text, prices) aren't shown to members/viewers."""
+    oid_, ask = _draft(app)
+    a = app.rt.asks.get(ask)
+    assert app.can_see_ask({"role": "owner"}, a) and app.can_see_ask(ADMIN, a)
+    for role in ("member", "viewer"):
+        user = {"name": "Kim", "role": role}
+        assert not app.can_see_ask(user, a)
+        assert ask not in [x["id"] for x in app.asks_list(user)]
+        j = app._ask_json(a, user)
+        assert j["details"] == "" and "payload" not in j and PROPOSAL[:20] not in json.dumps(j)
+    assert PROPOSAL[:20] in app._ask_json(a, ADMIN)["details"]
+
+
+def test_won_is_owner_only_and_only_after_the_proposal_went_out(app):
+    """3.M3"""
+    o = app.opportunities_post({"action": "add", "platform": "upwork", "title": "Bakery site", "qualified": True})
+    with pytest.raises(PermissionError):
+        app.opportunities_post({"action": "won", "id": o["id"]}, ADMIN)
+    with pytest.raises(ValueError, match="only after your proposal went out"):
+        app.opportunities_post({"action": "won", "id": o["id"]})
+    assert app._opps().get(o["id"])["status"] == "qualified" and not app._opps().get(o["id"]).get("starting")
+
+
+def test_outcome_only_settles_an_uncertain_send(app, monkeypatch):
+    """3.M3: `outcome` needs a proposal_pending/approved lead with an uncertain execution."""
+    oid_, ask = _draft(app)
+    with pytest.raises(ValueError, match="Nothing uncertain"):
+        app.opportunities_post({"action": "outcome", "id": oid_, "sent": True})
+    app.opportunities_post({"action": "withdraw", "id": oid_})
+    app.opportunities_profile({"daily_proposals": 5})
+    _, fl_oid, fl_ask = _freelancer_lead(app)
+    app.rt.vault.grant(app.rt.cfg.opportunities.freelancer_entry, "ravi", "sales")
+    _bid_spy(monkeypatch, fail=True)
+    with pytest.raises(Exception, match="uncertain"):
+        app.decide(fl_ask.id, "approved")
+    app._opps().update(fl_oid, status="conversation")
+    with pytest.raises(ValueError, match="Nothing uncertain"):
+        app.opportunities_post({"action": "outcome", "id": fl_oid, "sent": True})
+    app._opps().update(fl_oid, status="proposal_pending")
+    app.opportunities_post({"action": "outcome", "id": fl_oid, "sent": True})
+    assert app._opps().get(fl_oid)["status"] == "sent"
+
+
+def test_freelancer_leads_need_a_numeric_project_id(app, monkeypatch):
+    """3.L5"""
+    with pytest.raises(ValueError, match="project id"):
+        app.opportunities_post({"action": "add", "platform": "freelancer", "title": "WP"}, ADMIN)
+    with pytest.raises(ValueError, match="is a number"):
+        app.opportunities_post({"action": "add", "platform": "freelancer", "title": "WP", "project_id": "x1"},
+                               ADMIN)
+    o = app.opportunities_post({"action": "add", "platform": "freelancer", "title": "WP",
+                                "url": "https://www.freelancer.com/projects/php/fix-it/4242"}, ADMIN)
+    assert o["ext"] == "4242" and o["id"] == op.oid("freelancer", "4242")
+    _, oid_, ask = _freelancer_lead(app)
+    app.rt.vault.grant(app.rt.cfg.opportunities.freelancer_entry, "ravi", "sales")
+    calls = _bid_spy(monkeypatch)
+    app._opps().update(oid_, ext="77; DROP")
+    with pytest.raises(Exception, match="numeric Freelancer.com project id"):
+        app.decide(ask.id, "approved")
+    assert not calls and not app.rt.asks.get(ask.id).execution
+
+
+def test_bid_is_refused_when_the_lead_changed_after_the_request(app, monkeypatch):
+    """3.C2: the bid sends only the amount/days/text the approval showed."""
+    _, oid_, ask = _freelancer_lead(app)
+    app.rt.vault.grant(app.rt.cfg.opportunities.freelancer_entry, "ravi", "sales")
+    calls = _bid_spy(monkeypatch)
+    app._opps().update(oid_, amount=5000)
+    out = app.decide(ask.id, "approved")["result"]
+    assert "changed since you approved" in out and not calls and not app.rt.asks.get(ask.id).execution
+    new = app._opps().get(oid_)["ask"]
+    assert "Amount: 5000" in app.rt.asks.get(new).doc.sections["Details"]
+    assert "bid sent" in app.decide(new, "approved")["result"] and calls[0][3] == 5000.0
+
+
+def test_freelancer_calls_use_the_pinned_opener_without_redirects(monkeypatch):
+    """3.H3: no environment proxies, redirects never followed (the OAuth header never leaves freelancer.com)."""
+    from james_monitoring.connectors import freelancer as fl
+    from james_monitoring.tools import web
+    seen = []
+
+    def fake_open(req, blocked, timeout=20, follow_redirects=True):
+        seen.append((req.full_url, follow_redirects))
+        return _R({"result": {"id": 5}})
+    monkeypatch.setattr(web, "_open", fake_open)
+    assert fl.urlopen is fl._pinned_open
+    assert fl.freelancer_self_id("tok") == 5
+    fl.freelancer_bid("tok", "77", 5, 100, 3, "Hi")
+    assert seen and all(f is False for _, f in seen) and seen[0][0].startswith(fl.FL_API)

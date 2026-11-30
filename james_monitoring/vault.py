@@ -155,6 +155,17 @@ class Vault:
                 e.pop("system", None)
             self._write(data)
 
+    def revoke(self, eid: str) -> None:
+        """Clear every approval given for this entry (first-use and every-use); the entry, its scope and its
+        system reservation stay."""
+        with self._lock, path_lock(self.path):
+            data = self._read()
+            e = data["entries"].get(eid)
+            if not e:
+                raise VaultError(f"There's no vault entry {eid}.")
+            e["approved"], e["once"] = [], []
+            self._write(data)
+
     @staticmethod
     def _once_key(project: str, member: str, write: bool | None) -> str:
         """every_use grants are per access: a read-only use never spends a grant given for acting (and back)."""

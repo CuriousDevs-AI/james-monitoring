@@ -229,6 +229,9 @@ def test_approved_reply_is_posted_exactly_once(app, fake):
     _sync(app)
     ask = app._opps().get(oid_)["reply_ask"]
     app.opportunities_post({"action": "edit", "id": oid_, "reply_draft": "Yes — starting at 3pm."})
+    assert app.rt.asks.get(ask).status == "rejected"                   # the edit re-filed the reply
+    ask = app._opps().get(oid_)["reply_ask"]
+    assert "Yes — starting at 3pm." in app.rt.asks.get(ask).doc.sections["Details"]
     assert "reply sent on Freelancer.com" in app.decide(ask, "approved")["result"]
     assert fake.posted == [("500", "Yes — starting at 3pm.")]
     a = app.rt.asks.get(ask)
@@ -262,6 +265,29 @@ def test_failed_reply_send_is_uncertain_and_never_retried(app, fake):
     with pytest.raises(Exception):
         app.decide(ask, "approved")
     assert fake.posted == []
+
+
+def test_reply_is_pinned_to_its_text_and_thread(app, fake):
+    """3.C2 + 3.L5: a reply goes out only as approved, to the thread it was drafted for, and only to a numeric
+    thread id — checked before any execution record."""
+    _setup(app)
+    oid_ = _lead(app)
+    fake.threads["77"] = "500"
+    fake.say("77", 1, "Can you start today?")
+    app.fake.push({"reply": "Yes — starting within the hour.", "risks": []})
+    _sync(app)
+    ask = app._opps().get(oid_)["reply_ask"]
+    assert "Exactly what will be sent:\nYes — starting within the hour." in app.rt.asks.get(ask).doc.sections["Details"]
+    app._opps().update(oid_, fl_thread="501")                          # moved behind the approval
+    out = app.decide(ask, "approved")["result"]
+    assert "changed since you approved" in out and fake.posted == [] and not app.rt.asks.get(ask).execution
+    new = app._opps().get(oid_)["reply_ask"]
+    app._opps().update(oid_, fl_thread="5x")
+    out = app.decide(new, "approved")["result"]                        # changed again → re-filed again
+    newer = app._opps().get(oid_)["reply_ask"]
+    with pytest.raises(Exception, match="thread id isn't a number"):
+        app.decide(newer, "approved")
+    assert fake.posted == [] and not app.rt.asks.get(newer).execution
 
 
 def test_other_platforms_keep_copy_and_send(app, fake):
