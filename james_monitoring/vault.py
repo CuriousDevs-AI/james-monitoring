@@ -27,7 +27,9 @@ class VaultError(ValueError):
 
 
 class NeedsApproval(VaultError):
-    """The entry's rule requires the owner to approve this use first (an approval request is created)."""
+    """The entry's rule requires the owner to approve this use first (an approval request is created).
+    `ask_id` names that request once the runtime filed (or found) it."""
+    ask_id: str = ""
 
 
 def _slug(text: str) -> str:
@@ -139,9 +141,10 @@ class Vault:
         """What this agent may use on this project (metadata only) — shown in its prompt."""
         return [e for e in self.entries() if self.allowed(e, member, project)]
 
-    def check(self, eid: str, member: str, project: str, write: bool) -> dict:
-        """Raise unless this use is allowed right now. Does not read the secret and does not spend an every_use
-        approval — the caller spends it with `consume` once the secret was actually read."""
+    def check(self, eid: str, member: str, project: str, write: bool, peek: bool = False) -> dict:
+        """Raise unless this use is allowed right now. Never reads the secret and never spends an every_use
+        approval — the caller spends it with `consume` once the secret was actually read (`peek` is accepted for
+        callers that only look before filing an approval; checking is always a peek)."""
         e = self.get(eid)
         if not self.allowed(e, member, project):
             raise VaultError(f"{e['platform']} isn't available to {member} on {project or 'this work'}.")

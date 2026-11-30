@@ -158,3 +158,36 @@ def test_scheduler_runs_flow_when_due(tmp_path):
         flow_minutes, working_hours, assistants, github = 15, "", [], None
     assert "flow" in due_jobs(C, {"sched": {"checks": "2026-12-01T10:00:00+01:00"}},
                               datetime(2026, 12, 1, 10, 1, tzinfo=TZ))
+
+
+def test_over_budget_agents_get_no_work_prompts_and_nothing_queued(app):
+    from james_monitoring.runtime import Event
+    rt = app.rt
+    t = rt.tasks.create(title="Hero copy", owner="riya", created_by="maria", project="site", done_means=["copy"])
+    rt._add_usage("riya", rt.cfg.daily_tokens_per_agent, "fake")          # Riya spent today's budget
+    rt.set_paused("quinn", True)
+    calls = len(app.fake.calls)
+    digest = app.submit(rt.run_work_session(manager_round=False), timeout=30)
+    assert "Riya" not in digest and len(app.fake.calls) == calls
+    assert not rt.queued()                                                  # no stale work prompt waits
+
+    ev = Event("system", "Work session. Make progress", sender="system", task=t.id, project="site",
+               meta={"work_session": True})
+    assert app.submit(rt.dispatch("riya", ev), timeout=30).startswith("⏭")  # dropped, not queued
+    app.submit(rt.dispatch("quinn", Event("system", "Work session.", sender="system", project="site",
+                                          meta={"work_session": True})), timeout=30)
+    assert not rt.queued()
+    app.submit(rt.dispatch("riya", Event("dm", "when can you do the copy?", sender="maria")), timeout=30)
+    assert len(rt.queued()) == 1                                            # a real message still waits
+
+
+def test_planner_json_is_parsed_tolerantly_with_one_repair(app):
+    from james_monitoring.project_plans import ProjectPlan
+    plan = ProjectPlan(app.rt, "site")
+    app.fake.push("Sure, here is the plan:")                                # unusable → one repair attempt
+    app.fake.push('```json\n{"tasks": [{"title": "Hero", "owner": "riya", "priority": "P1", "description": "",'
+                  ' "done_means": ["hero in index.html",], "estimate_min": 20},]}\n```')
+    data = app.submit(plan.generate("first milestone", plan.signature()), timeout=30)
+    assert data["tasks"][0]["title"] == "Hero"
+    assert "not usable" in app.fake.calls[-1][1][-1]["content"]
+    assert engine.accept_all(app.rt, "site", by="riya") == 1

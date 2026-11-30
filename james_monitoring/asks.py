@@ -151,7 +151,7 @@ class AskStore:
             return current
 
     def finish_execution(self, ask_id: str, status: str, error_type: str = "") -> Ask:
-        if status not in ("succeeded", "uncertain"):
+        if status not in ("succeeded", "uncertain", "not_executed"):
             raise AskError("Invalid execution outcome.")
         a = self.get(ask_id)
         with path_lock(a.path):

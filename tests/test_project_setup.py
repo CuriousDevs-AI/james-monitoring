@@ -327,3 +327,107 @@ def test_proposal_survives_messy_json_and_retries_once(app):
     p = app.project_propose_team({"consent": True, "brief": BRIEF, "instructions": "keep it small"})
     assert p["roles"][0]["member"] == "riya"
     assert "keep it small" in app.fake.calls[-2][1][0]["content"]
+
+
+REPO = {"mode": "create", "name": "landing"}
+
+
+def test_draft_puts_nobody_on_the_project_and_only_approval_starts_it(app):
+    r = app.project_draft({"brief": BRIEF, "repo": REPO, "team": {"members": ["riya"], "lead": "riya"}})
+    pid = r["id"]
+    cfg = app.rt.cfg
+    assert not cfg.project_members(pid) and pid not in cfg.member("riya").projects    # nobody joined yet
+    assert cfg.projects[pid].lead == "" and cfg.projects[pid].draft_members == ["riya"]
+    j = app.project_detail(pid)
+    assert j["members"] == ["riya"] and j["lead"] == "riya" and j["draft"]             # the wizard still sees it
+    for bypass in (lambda: app.project_save({"id": pid, "status": "active"}),
+                   lambda: app.project_save({"id": pid, "status": "paused"}),
+                   lambda: app.project_save({"id": pid, "members": ["riya", "maria"]}),
+                   lambda: app.project_save({"id": pid, "lead": "someone"}),
+                   lambda: app.project_pause(pid, False),
+                   lambda: app.project_pause(pid, True),
+                   lambda: app.project_members(pid, ["riya"])):
+        with pytest.raises(ValueError, match="hasn't started"):
+            bypass()
+    assert app.rt.cfg.projects[pid].status == "proposed"
+    app.project_save({"id": pid, "description": "still a draft", "lead": "riya", "status": "proposed"})   # settings form
+
+    app.decide(r["ask"], "rejected", "not yet")                                       # reject: nothing leaks
+    assert not app.rt.cfg.project_members(pid)
+    r2 = app.project_draft({"id": pid, "brief": BRIEF, "repo": REPO, "team": {"members": ["riya"]}})
+    assert not app.rt.cfg.project_members(pid) and app.rt.cfg.projects[pid].draft_lead == ""
+    app.fake.push({"tasks": [{"title": "Hero", "owner": "riya", "priority": "P1", "description": "",
+                              "done_means": ["ok"]}]})
+    app.decide(r2["ask"], "approved")
+    p = app.rt.cfg.projects[pid]
+    assert p.status == "active" and [m.id for m in app.rt.cfg.project_members(pid)] == ["riya"]
+    assert not p.draft_members and "draft_members" not in app.raw()["projects"][pid]
+
+
+def test_draft_resubmit_never_races_a_decision(app):
+    r = app.project_draft({"brief": BRIEF, "repo": REPO, "team": {"members": ["riya"]}})
+    with app.rt.asks.decision_guard(r["ask"]):                                        # being decided right now
+        with pytest.raises(AskError, match="being decided"):
+            app.project_draft({"id": r["id"], "brief": BRIEF, "repo": REPO, "team": {"members": ["riya"]}})
+    assert app.rt.asks.get(r["ask"]).status == "pending"
+    r2 = app.project_draft({"id": r["id"], "brief": BRIEF, "repo": REPO, "team": {"members": ["riya"]}})
+    assert app.rt.asks.get(r["ask"]).status == "rejected" and r2["ask"] != r["ask"]
+
+
+def test_activation_resumes_after_uncertain_outcome_without_rehiring(app, monkeypatch):
+    team = {"members": ["riya"], "lead": "h1", "hires": [{"key": "h1", "name": "Lena", "role": "Copywriter"}]}
+    r = app.project_draft({"brief": BRIEF, "repo": REPO, "team": team})
+    pid = r["id"]
+    real = App._set_members
+
+    def boom(raw, p, members):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(App, "_set_members", staticmethod(boom))
+    with pytest.raises(AskError, match="part-way"):
+        app.decide(r["ask"], "approved")
+    assert app.rt.asks.get(r["ask"]).execution["status"] == "uncertain"
+    assert [m["id"] for m in app.raw()["team"] if m["name"] == "Lena"] == ["lena"]   # hired before it stopped
+    assert app.raw()["projects"][pid]["status"] == "proposed"
+    with pytest.raises(ValueError, match="record what happened"):                    # reconcile first
+        app.project_draft({"id": pid, "brief": BRIEF, "repo": REPO, "team": team})
+    app.reconcile_ask({"id": r["ask"], "outcome": "not_completed", "evidence": "project still a draft"},
+                      app.owner_user())
+
+    monkeypatch.setattr(App, "_set_members", staticmethod(real))
+    r2 = app.project_draft({"id": pid, "brief": BRIEF, "repo": REPO, "team": team})
+    loads = []
+    orig_load = app.load
+    monkeypatch.setattr(app, "load", lambda: (loads.append(1), orig_load())[1])
+    app.fake.push({"tasks": [{"title": "Hero copy", "owner": "lena", "priority": "P1", "description": "",
+                              "done_means": ["ok"]}]})
+    out = app.decide(r2["ask"], "approved")["result"]
+    assert "approved" in out and len(loads) == 1                                     # one reload, not one per step
+    cfg = app.rt.cfg
+    assert [m.id for m in cfg.team if m.name == "Lena"] == ["lena"]                  # never hired twice
+    assert cfg.projects[pid].status == "active" and cfg.projects[pid].lead == "lena"
+    assert {m.id for m in cfg.project_members(pid)} == {"riya", "lena"}
+    assert pid not in (app.rt.ws.state().get("activation") or {})
+
+
+def test_asks_list_keeps_every_pending_request_and_filters(app):
+    rt = app.rt
+    for i in range(55):
+        a = rt.asks.create(requester="riya", summary=f"old {i}", level="yellow")
+        rt.asks.decide(a.id, "rejected", by="Maria")
+    pend = [rt.asks.create(requester="riya", summary=f"p{i}", level="red").id for i in range(3)]
+    rt.asks.decide(rt.asks.create(requester="riya", summary="newest decided", level="yellow").id, "approved", by="Maria")
+    owner = app.owner_user()
+    rows = app.asks_list(owner)
+    assert {r["id"] for r in rows if r["status"] == "pending"} == set(pend)
+    assert sum(1 for r in rows if r["status"] != "pending") == 50
+    nums = [int(r["id"].split("-")[1]) for r in rows]
+    assert nums == sorted(nums, reverse=True) and rows[0]["summary"] == "newest decided"
+    assert [r["id"] for r in app.asks_list(owner, "pending")] == sorted(pend, reverse=True)
+
+
+def test_live_tab_hides_agent_logs_from_viewers(app):
+    app.project_save({"name": "Site", "lead": "riya", "members": ["riya"]})
+    app.rt.ws.log("riya", "private DM with the founder")
+    viewer = {"id": "v", "name": "Vic", "role": "viewer"}
+    assert app.project_live("site", viewer)["agents"][0]["log"] == []
+    assert any("private DM" in x for x in app.project_live("site", app.owner_user())["agents"][0]["log"])

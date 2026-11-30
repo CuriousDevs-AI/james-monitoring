@@ -330,7 +330,8 @@ def test_untrusted_content_escalates_writes_in_the_same_turn(app, site, monkeypa
     out = app.submit(app.rt.dispatch("riya", Event("dm", "read the beta page", sender="maria", project="shop")),
                      timeout=30)
     asks = [a for a in app.rt.asks.pending() if a.kind == "action"]
-    assert sorted(a.doc.meta["payload"]["action"]["type"] for a in asks) == ["call_api", "message_agent", "post_group"]
+    # call_api's Vault entry doesn't exist: refused before any approval is filed (vault-first, batch F)
+    assert sorted(a.doc.meta["payload"]["action"]["type"] for a in asks) == ["message_agent", "post_group"]
     assert all("untrusted web/API content" in a.doc.sections.get("Details", "") for a in asks)
     assert "not saved" in out and "evil.example" not in app.rt.ws.memory("riya")
     assert any(t.title == "Follow up on the beta page" for t in app.rt.tasks.all())   # ordinary work still runs
@@ -355,3 +356,69 @@ def test_unknown_actions_default_to_red_but_never_gated_ones_still_work(app):
     assert app.submit(app.rt._apply(riya, {"type": "remember", "note": "Maria likes short updates"}, ev),
                       timeout=30) == ""
     assert "short updates" in app.rt.ws.memory("riya")
+
+
+def _vault_setup(app, monkeypatch, approval):
+    monkeypatch.setattr(web, "check_public_url", lambda url, blocked=None: url)
+    seen = []
+    monkeypatch.setattr(web, "_open", fake_open(seen))
+    eid = app.vault_post({"platform": "Shop API", "kind": "token", "mode": "act", "approval": approval,
+                          "projects": ["shop"], "base_url": "https://api.shop.test", "secret": "tok_SECRET"})["id"]
+    app.settings_save({"permissions": {"call_api": "red"}})
+    rt = app.rt
+    t = rt.tasks.create(title="Sync items", owner="riya", created_by="maria", project="shop", done_means=["synced"])
+    rt.tasks.set_status(t.id, "doing", by="riya")
+    return seen, eid, t.id
+
+
+def test_vault_approval_comes_first_and_blocks_the_task(app, monkeypatch):
+    from james_monitoring.runtime import Event
+    seen, eid, tid = _vault_setup(app, monkeypatch, "first_use")
+    rt, riya = app.rt, app.rt.cfg.member("riya")
+    ev = Event("dm", "sync the items", sender="maria", project="shop", task=tid)
+    a = {"type": "call_api", "entry": eid, "method": "POST", "path": "/v1/items", "body": {"n": 1}}
+    out = app.submit(rt._apply(riya, a, ev), timeout=30)
+    pending = rt.asks.pending()
+    assert [x.kind for x in pending] == ["vault_use"] and pending[0].id in out    # one request: the Vault first
+    t = rt.tasks.get(tid)
+    assert t.status == "blocked" and pending[0].id in t.blocked_on and not seen
+    app.decide(pending[0].id, "approved")
+    assert rt.tasks.get(tid).status == "doing"                               # approving the Vault unblocks it
+    out = app.submit(rt._apply(riya, a, ev), timeout=30)          # now the action itself is asked
+    action = next(x for x in rt.asks.pending() if x.kind == "action")
+    assert action.id in out
+    assert "done" in app.decide(action.id, "approved")["result"] and len(seen) == 1
+    assert rt.asks.get(action.id).execution["status"] == "succeeded"
+
+
+def test_approved_action_that_hits_the_vault_is_not_marked_done(app, monkeypatch):
+    from james_monitoring.runtime import Event
+    seen, eid, tid = _vault_setup(app, monkeypatch, "every_use")
+    rt, riya = app.rt, app.rt.cfg.member("riya")
+    ev = Event("dm", "sync the items", sender="maria", project="shop", task=tid)
+    a = {"type": "call_api", "entry": eid, "method": "POST", "path": "/v1/items"}
+    app.submit(rt._apply(riya, a, ev), timeout=30)
+    app.decide(next(x for x in rt.asks.pending() if x.kind == "vault_use").id, "approved")   # one use granted
+    app.submit(rt._apply(riya, a, ev), timeout=30)                           # the precheck doesn't spend it
+    action = next(x for x in rt.asks.pending() if x.kind == "action")
+    rt.vault.consume(eid, "riya", "shop")                                     # …but something else does meanwhile
+    out = app.decide(action.id, "approved")["result"]
+    assert "not executed" in out and not seen
+    assert rt.asks.get(action.id).execution["status"] == "not_executed"
+    assert not rt.asks.unresolved_executions()
+    vault_ask = next(x for x in rt.asks.pending() if x.kind == "vault_use")
+    t = rt.tasks.get(tid)
+    assert t.status == "blocked" and vault_ask.id in t.blocked_on
+    app.decide(vault_ask.id, "approved")
+    assert rt.tasks.get(tid).status == "doing"
+
+
+def test_inline_api_call_waiting_on_the_vault_blocks_its_task(app, monkeypatch):
+    from james_monitoring.runtime import Event
+    seen, eid, tid = _vault_setup(app, monkeypatch, "first_use")
+    rt, riya = app.rt, app.rt.cfg.member("riya")
+    out = app.submit(rt._do_tool(riya, {"type": "call_api", "entry": eid, "method": "GET", "path": "/v1/items"},
+                                 Event("system", "work", sender="system", project="shop", task=tid)), timeout=30)
+    ask = next(x for x in rt.asks.pending() if x.kind == "vault_use")
+    assert out.startswith("⏳") and ask.id in out and not seen
+    assert rt.tasks.get(tid).status == "blocked" and ask.id in rt.tasks.get(tid).blocked_on

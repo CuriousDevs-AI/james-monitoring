@@ -83,6 +83,10 @@ class ConsoleBus:
             print(f"\n[HQ group] {from_id}: {text}")
 
 
+class VaultWaiting(ToolError):
+    """An approved action could not run: its Vault secret still needs the owner's approval (nothing was sent)."""
+
+
 @dataclass
 class Event:
     source: str                  # dm | group | inbox | system
@@ -551,27 +555,50 @@ class Runtime:
         for pid in self._repo_sync.take_pending():
             self.sync_project_repo(pid)
 
+    def _vault_ask(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool) -> Ask:
+        """The pending vault_use request for this entry/project/member — filed once, reused while it waits."""
+        key = f"{entry_id}:{project}:{member_id}"
+        for x in self.asks.pending():
+            if x.kind == "vault_use" and (x.doc.meta.get("payload") or {}).get("key") == key:
+                return x
+        ent = self.vault.get(entry_id)
+        m = self.cfg.member(member_id)
+        return self.asks.create(requester=member_id, level="red", kind="vault_use", default="wait",
+                                summary=f"{m.name if m else member_id} wants to use {ent['platform']}"
+                                        f"{' (' + ent['label'] + ')' if ent.get('label') else ''} on {project}",
+                                details=f"Purpose: {purpose[:500]}\nAccess: {'act' if write else 'read'}\n"
+                                        f"Rule: {ent['approval'].replace('_', ' ')}",
+                                payload={"entry": entry_id, "member": member_id, "project": project, "key": key})
+
+    def vault_ready(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool = False) -> Ask | None:
+        """Before an action that will use a Vault secret is put up for approval: is the secret usable? Returns the
+        vault_use request to wait for when the entry's rule needs the owner first (nothing is spent), else None.
+        Scope/mode refusals raise as usual."""
+        from .vault import NeedsApproval
+        try:
+            self.vault.check(entry_id, member_id, project, write, peek=True)
+        except NeedsApproval:
+            ask = self._vault_ask(member_id, project, entry_id, purpose, write)
+            self._audit("vault", member_id, "use blocked: needs approval", entry_id,
+                        {"project": project, "purpose": purpose[:200], "ask": ask.id})
+            return ask
+        except Exception as err:
+            self._audit("vault", member_id, "use refused", entry_id, {"project": project, "why": str(err)[:200]})
+            raise
+        return None
+
     def vault_use(self, member_id: str, project: str, entry_id: str, purpose: str, write: bool = False) -> str:
         """The only way a tool gets a Vault secret: checks scope/mode/approval, audits, never logs the value.
-        When the entry's rule needs approval, files one approval request (deduplicated) and raises NeedsApproval."""
+        When the entry's rule needs approval, files one approval request (deduplicated) and raises NeedsApproval
+        (its `ask_id` names the request)."""
         from .vault import NeedsApproval
         try:
             e = self.vault.check(entry_id, member_id, project, write)
-        except NeedsApproval:
-            pending = [a for a in self.asks.pending() if a.kind == "vault_use"
-                       and (a.doc.meta.get("payload") or {}).get("key") == f"{entry_id}:{project}:{member_id}"]
-            if not pending:
-                ent = self.vault.get(entry_id)
-                m = self.cfg.member(member_id)
-                self.asks.create(requester=member_id, level="red", kind="vault_use", default="wait",
-                                 summary=f"{m.name if m else member_id} wants to use {ent['platform']}"
-                                         f"{' (' + ent['label'] + ')' if ent.get('label') else ''} on {project}",
-                                 details=f"Purpose: {purpose[:500]}\nAccess: {'act' if write else 'read'}\n"
-                                         f"Rule: {ent['approval'].replace('_', ' ')}",
-                                 payload={"entry": entry_id, "member": member_id, "project": project,
-                                          "key": f"{entry_id}:{project}:{member_id}"})
+        except NeedsApproval as err:
+            ask = self._vault_ask(member_id, project, entry_id, purpose, write)
+            err.ask_id = ask.id
             self._audit("vault", member_id, "use blocked: needs approval", entry_id,
-                        {"project": project, "purpose": purpose[:200]})
+                        {"project": project, "purpose": purpose[:200], "ask": ask.id})
             raise
         except Exception as err:
             self._audit("vault", member_id, "use refused", entry_id, {"project": project, "why": str(err)[:200]})
@@ -1084,6 +1111,9 @@ class Runtime:
         pid = self.project_of(ev)
         if pid and not ev.project:
             ev = replace(ev, project=pid)
+        if (why or self.project_paused(pid)) and ev.source == "system" and (ev.meta or {}).get("work_session"):
+            # a work-session prompt is regenerated on the next tick — queueing it would replay stale work later
+            return f"⏭ skipped this work session ({why or 'project paused'})."
         if not why and self.project_paused(pid):
             p = self.cfg.projects[pid]
             self._enqueue(m, ev, f"{p.name or pid} was paused")
@@ -1100,6 +1130,8 @@ class Runtime:
 
         async with self._locks[m.id]:
             if cap and self._usage_today(m.id) >= cap:    # re-checked: others may have spent it while we waited
+                if ev.source == "system" and (ev.meta or {}).get("work_session"):
+                    return "⏭ skipped this work session (over today's budget)."
                 self._enqueue(m, ev, "over today's budget")
                 return f"💸 I've used today's budget ({cap:,} tokens) — your message is queued."
             room = self.room_of(m, ev)
@@ -1447,6 +1479,18 @@ class Runtime:
                     str(a.get("integration") or "")).name)}
                 if not a["page_url"]:
                     raise BrowserError("no page is open for that integration — browser_open it first")
+        if t in ("call_api", "deploy") and a.get("entry"):
+            # Check the secret first: if the Vault needs the owner's OK, that is the one request to wait for —
+            # never an approved action that then can't run.
+            purpose, write = self._vault_purpose(a)
+            vask = self.vault_ready(m.id, self.action_project(a, ev), str(a["entry"]), purpose, write)
+            if vask:
+                tid = str(a.get("task") or ev.task or "")
+                if tid:
+                    self._block_task_on(vask, tid)
+                return (f"⏳ {vask.id}: the Vault needs {self.cfg.owner_name}'s approval before I can "
+                        f"{self.describe(m, a)}" + (f"; {tid} is blocked until then" if tid else "")
+                        + ". Ask for the action again once it's approved.")
         if not why and ev.meta.get("tainted") and self._taint_sensitive(a):
             why = "this turn read untrusted web/API content, so this action needs your review"
         ask = self.asks.create(requester=m.id, summary=f"{m.name} wants to {self.describe(m, a)}",
@@ -1542,7 +1586,7 @@ class Runtime:
             try:
                 secret = self.vault_use(m.id, pid, eid, f"{method} {a.get('path', '')}", write=write)
             except NeedsApproval as e:
-                return f"⏳ {e} An approval request is in the founder's Inbox — stop here and tell them why you need it."
+                return self._vault_wait(e, ev, a)
             body = a.get("body")
             if isinstance(body, str):
                 try:
@@ -1561,13 +1605,51 @@ class Runtime:
             try:
                 token = self.vault_use(m.id, pid, eid, f"deploy to {a.get('target')}", write=True)
             except NeedsApproval as e:
-                return f"⏳ {e} An approval request is in the founder's Inbox."
+                return self._vault_wait(e, ev, a)
             from pathlib import Path as _P
             out = await _a.to_thread(webtools.run_deploy, str(a.get("target") or ""), _P(p.repo).expanduser(),
                                      str(a.get("dir") or "."), token, str(a.get("site") or ""))
             self._audit("agent", m.id, "deploy", pid, out[:300])
             return out
         raise ToolError(f"unknown tool {t}")
+
+    @staticmethod
+    def _vault_purpose(a: dict) -> tuple[str, bool]:
+        if a.get("type") == "deploy":
+            return f"deploy to {a.get('target')}", True
+        method = str(a.get("method") or "GET").upper()
+        return f"{method} {a.get('path', '')}", method != "GET"
+
+    def _vault_wait(self, err, ev: Event, a: dict) -> str:
+        """A tool hit the Vault's approval rule: the task waits on that request (blocked, named), and an already
+        approved action is reported as NOT executed — never as done."""
+        ask_id = getattr(err, "ask_id", "")
+        tid = str(a.get("task") or ev.task or "")
+        if ask_id and tid:
+            self._block_task_on(self.asks.get(ask_id), tid)
+        msg = (f"{err} Waiting for {self.cfg.owner_name} to approve {ask_id or 'the Vault request'}"
+               + (f"; {tid} is blocked until then" if tid else "") + ".")
+        if ev.meta.get("approved"):
+            raise VaultWaiting(msg)
+        return f"⏳ {msg} Stop here and tell them why you need it."
+
+    def _block_task_on(self, ask: Ask, tid: str) -> None:
+        """Block a task on a request (naming its id); deciding the request puts it back (see _release_task_for).
+        One vault request can hold several tasks."""
+        try:
+            t = self.tasks.get(tid)
+        except TaskError:
+            return
+        if not t.is_open or t.status == "blocked":
+            return
+        from .fileio import atomic_write as _aw, path_lock as _pl
+        with _pl(ask.path):
+            cur = self.asks.get(ask.id)
+            payload = cur.doc.meta.setdefault("payload", {})
+            payload.setdefault("held", {})[tid] = t.status
+            _aw(cur.path, cur.doc.render())
+        self.tasks.set_status(tid, "blocked", by=self.owner_id,
+                              blocked_on=f"{self.cfg.owner_name} — approval {ask.id}", note=f"waiting on {ask.id}")
 
     async def _do_browser(self, m: Member, a: dict, ev: Event, full: bool = False) -> str:
         self._browser_precheck(m, a, ev)
@@ -1862,15 +1944,20 @@ class Runtime:
                               blocked_on=f"{self.cfg.owner_name} — approval {ask.id}", note=f"waiting on {ask.id}")
 
     def _release_task_for(self, ask: Ask) -> None:
+        payload = ask.doc.meta.get("payload") or {}
+        held = payload.get("held") if isinstance(payload.get("held"), dict) else {}
+        for tid, prev in held.items():
+            self._release_one(ask, str(tid), str(prev or "todo"))
         tid = str(ask.doc.meta.get("task") or "")
-        if not tid:
-            return
+        if tid and tid not in held:
+            self._release_one(ask, tid, str(payload.get("prev_status") or "todo"))
+
+    def _release_one(self, ask: Ask, tid: str, prev: str) -> None:
         try:
             t = self.tasks.get(tid)
         except TaskError:
             return
-        if t.status == "blocked" and ask.id in t.blocked_on:
-            prev = (ask.doc.meta.get("payload") or {}).get("prev_status") or "todo"
+        if t.status == "blocked" and re.search(rf"\b{re.escape(ask.id)}\b", t.blocked_on):
             prev = prev if prev in ("todo", "doing", "review") else "todo"
             try:                                          # back under the owner's own rules (WIP ≤ 2, Done means)
                 self.tasks.set_status(tid, prev, by=t.owner, note=f"{ask.id} {ask.status}")
@@ -2168,6 +2255,9 @@ class Runtime:
                                                                   project=p.get("project", ""), room=p.get("room", ""),
                                                                   meta={"approved": ask.id}))
                     result += f" — done{': ' + done if done else ''}"
+                except VaultWaiting as e:
+                    ask = self.asks.finish_execution(ask.id, "not_executed", "VaultWaiting")
+                    result += f" — not executed: {e}"
                 except BaseException as e:
                     ask = self.asks.finish_execution(ask.id, "uncertain", type(e).__name__)
                     await self._hold_task_for(ask)
@@ -2193,7 +2283,10 @@ class Runtime:
 
     async def _notify_requester(self, ask: Ask, decision: str, note: str) -> None:
         execution_note = (" The approved action was already executed by the runtime. Do not repeat it."
-                          if ask.execution.get("status") == "succeeded" else "")
+                          if ask.execution.get("status") == "succeeded" else
+                          " The approved action did NOT run: its Vault credential still needs the owner's approval "
+                          "(see the task's blocker). Wait for that, then ask again."
+                          if ask.execution.get("status") == "not_executed" else "")
         reply = await self.dispatch(ask.requester, Event(
             "system", f"{ask.id} ('{ask.summary}') was {decision} by {self.cfg.owner_name}"
                       + (f" with note: {note}" if note else "") + execution_note + ". Continue accordingly and tell the owner "
@@ -2558,12 +2651,17 @@ class Runtime:
         lines = []
         gate = asyncio.Semaphore(max(1, int(getattr(self.cfg, "max_parallel", 3) or 3)))
 
+        cap = self.cfg.daily_tokens_per_agent
+
+        def over_budget(m: Member) -> bool:
+            return bool(cap and self._usage_today(m.id) >= cap)
+
         async def one(m: Member) -> None:
             async with gate:                       # at most `monitor.max_parallel` people at once
                 await one_(m)
 
         async def one_(m: Member) -> None:
-            if m.monitor or self.paused(m.id) or (skip and m.id in skip):
+            if m.monitor or self.paused(m.id) or over_budget(m) or (skip and m.id in skip):
                 return
             nxt = self.next_work(m)
             if not nxt:
@@ -2581,18 +2679,20 @@ class Runtime:
                         + "write the actual output with write_file (or run_code), update the task "
                           "(status/log/output). If you can't proceed, set it to blocked and name who you need and "
                           "what exactly. Reply in one line: what you did and what's next.")
-            reply = await self.dispatch(m.id, Event("system", text, sender="system", task=top.id, project=top.project))
+            reply = await self.dispatch(m.id, Event("system", text, sender="system", task=top.id, project=top.project,
+                                                    meta={"work_session": True}))
             lines.append(f"• {m.name} ({top.id}{', unblocking' if kind == 'unblock' else ''}"
                          f"{', rework' if kind == 'rework' else ''}): {reply.splitlines()[0][:200] if reply else '-'}")
         await asyncio.gather(*(one(m) for m in self.cfg.team))
         mgr = self.cfg.monitor
-        if manager_round and not self.paused(mgr.id) and any(t.is_open and self.cfg.agent_can_access(t.owner)
+        if manager_round and not self.paused(mgr.id) and not over_budget(mgr) and any(t.is_open and self.cfg.agent_can_access(t.owner)
                                          and self.project_schedulable(t.project) for t in self.tasks.all()):
             reply = await self.dispatch(mgr.id, Event(
                 "system", "Manager's round after the work session. Look at the board and what people just did. "
                           "Chase what's stuck: message_agent the person (not the founder) with a specific ask; "
                           "fix obviously wrong priorities or dates on tasks you manage. Only notify_owner for "
-                          "decisions only the founder can make. Reply in one line.", sender="system"))
+                          "decisions only the founder can make. Reply in one line.", sender="system",
+                meta={"work_session": True}))
             lines.append(f"• {mgr.name} (round): {reply.splitlines()[0][:200] if reply else '-'}")
         return "\n".join(sorted(lines))
 

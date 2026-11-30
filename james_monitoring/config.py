@@ -95,6 +95,8 @@ class Project:
     instructions: str = ""         # read by everyone working on this project
     agents: dict[str, ProjectAgent] = field(default_factory=dict)   # per person on this project
     auto_tasks: bool = False       # the planner's drafts become tasks without a per-task review (approved starts)
+    draft_members: list[str] = field(default_factory=list)   # proposed only: who would join (nobody is on it yet)
+    draft_lead: str = ""           # proposed only: the lead-to-be (an existing member)
 
 
 @dataclass
@@ -525,7 +527,9 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
                                      llm=llm_or_none(p.get("llm")),
                                      permissions=_levels(p.get("permissions"), f"projects.{pid}.permissions"),
                                      instructions=str(p.get("instructions") or ""), agents=agents,
-                                     auto_tasks=p.get("auto_tasks") is True)
+                                     auto_tasks=p.get("auto_tasks") is True,
+                                     draft_members=[str(x) for x in (p.get("draft_members") or [])],
+                                     draft_lead=str(p.get("draft_lead") or ""))
 
     sl = raw.get("slack") or {}
     slack = SlackConfig(bot_token_env=str(sl.get("bot_token_env") or "SLACK_BOT_TOKEN"),

@@ -435,12 +435,21 @@ class App:
             out["members"] = [m for m in out["members"] if not m["assistant"]]
         return out
 
+    def _team_of(self, p) -> list:
+        """Who is on a project — for one waiting to start, who would be (its draft; nobody is on it yet)."""
+        cfg = self.rt.cfg
+        if p.status == "proposed":
+            return [m for m in (cfg.member(x) for x in p.draft_members) if m and not m.assistant]
+        return cfg.project_members(p.id)
+
     def _project_json(self, p, all_tasks: list | None = None) -> dict:
         all_tasks = all_tasks if all_tasks is not None else self.rt.tasks.all()
         tasks = [t for t in all_tasks if t.project == p.id and t.status != "cut"]   # cut ≠ progress
         tz = self.rt.cfg.timezone
-        return {"id": p.id, "name": p.name or p.id, "description": p.description, "lead": p.lead,
-                "status": p.status, "repo": p.repo, "members": [m.id for m in self.rt.cfg.project_members(p.id)],
+        return {"id": p.id, "name": p.name or p.id, "description": p.description,
+                "lead": p.lead or (p.draft_lead if p.status == "proposed" else ""),
+                "status": p.status, "repo": p.repo, "members": [m.id for m in self._team_of(p)],
+                "draft": p.status == "proposed",
                 "telegram_chat_id": p.telegram_chat_id, "slack": bool(self.rt.cfg.slack.channels.get(PROJECT_ROOM + p.id)),
                 "channel": p.channel, "home": self.hub.home(PROJECT_ROOM + p.id) if self.hub else "",
                 "room": PROJECT_ROOM + p.id,
@@ -460,10 +469,13 @@ class App:
         return {"minutes_left": left, "unestimated": sum(1 for t in open_ if not t.doc.meta.get("estimate_min")),
                 "spent_min": sum(int(t.doc.meta.get("spent_sec") or 0) for t in tasks) // 60}
 
-    def project_live(self, pid: str) -> dict:
+    def project_live(self, pid: str, user: dict | None = None) -> dict:
         """The project's Live view: each agent's state, what they're on, their latest log lines, measured agent
-        time, recent commits in the project's repo and the latest room messages — all from recorded facts."""
+        time, recent commits in the project's repo and the latest room messages — all from recorded facts.
+        Agents' log lines include their 1:1s with the founder, so only the owner and admins see them."""
         import subprocess
+        user = user or self.owner_user()
+        show_log = user.get("role") in ("owner", "admin")
         cfg, rt = self.rt.cfg, self.rt
         p = cfg.projects.get(pid)
         if not p:
@@ -482,7 +494,7 @@ class App:
                            "lead": m.id == p.lead, "live": live, "tokens_today": int(usage.get(m.id, 0)),
                            "tasks": [self._task_json(t) for t in sorted(mine, key=lambda t: (t.status != "doing",
                                                                                              t.priority, t.id))][:6],
-                           "log": rt.ws.tail_log(m.id, 8).splitlines()})
+                           "log": rt.ws.tail_log(m.id, 8).splitlines() if show_log else []})
         commits = []
         if p.repo and (Path(p.repo).expanduser() / ".git").exists():
             try:
@@ -512,14 +524,14 @@ class App:
         if not p:
             raise ValueError(f"no project {pid}")
         people = []
-        for m in cfg.project_members(pid):
+        for m in self._team_of(p):
             mine = [t for t in self.rt.tasks.for_owner(m.id) if t.project == pid]
             st = ("blocked" if any(t.status == "blocked" for t in mine) else
                   "at risk" if any(t.overdue(cfg.timezone) for t in mine) else
                   "on track" if any(t.status == "doing" for t in mine) else
                   "not started" if not mine else "queued")
             people.append({"id": m.id, "name": m.name, "role": m.role, "status": st, "open": len(mine),
-                           "lead": m.id == p.lead, "other_projects": [x for x in m.projects if x != pid]})
+                           "lead": m.id == (p.lead or p.draft_lead), "other_projects": [x for x in m.projects if x != pid]})
         tasks = [self._task_json(t) for t in self.rt.tasks.all() if t.project == pid]
         return {**self._project_json(p), "people": people, "tasks": tasks,
                 "last": (self.chat.since(PROJECT_ROOM + pid, -1) or [])[-3:]}
@@ -678,6 +690,8 @@ class App:
         if p is None:
             raise ValueError(f"no project {pid}")
         name = p.get("name") or pid
+        if p.get("status") == "proposed":
+            raise ValueError(f"{name} hasn't started — it starts only when its start request is approved.")
         p["status"] = "paused" if pause else "active"
         self.save_raw(raw)
         if pause:
@@ -702,6 +716,18 @@ class App:
         raw = self.raw()
         if pid not in (raw.get("projects") or {}):
             raise ValueError(f"no project {pid}")
+        if (raw["projects"][pid] or {}).get("status") == "proposed":
+            raise ValueError("This project hasn't started — change its team by editing the draft.")
+        self._set_members(raw, pid, members)
+        self.save_raw(raw)
+        names = [m.name for m in self.rt.cfg.team if m.id in {str(x) for x in members}]
+        self.rt.ws.commit(f"project {pid}: team is {', '.join(names) or 'empty'}", author=self.rt.cfg.owner_name)
+        self.load()
+        return self._project_json(self.rt.cfg.projects[pid])
+
+    @staticmethod
+    def _set_members(raw: dict, pid: str, members: list[str]) -> None:
+        """Exactly these people on the project (in `raw`, not written); a lead who left is cleared."""
         want = {str(x) for x in members}
         for m in raw.get("team", []):
             cur = [str(x) for x in (m.get("projects") or [])]
@@ -716,11 +742,6 @@ class App:
         lead = raw["projects"][pid].get("lead")
         if lead and lead not in want:
             raw["projects"][pid]["lead"] = ""
-        self.save_raw(raw)
-        names = [m.name for m in self.rt.cfg.team if m.id in want]
-        self.rt.ws.commit(f"project {pid}: team is {', '.join(names) or 'empty'}", author=self.rt.cfg.owner_name)
-        self.load()
-        return self._project_json(self.rt.cfg.projects[pid])
 
     def dashboard(self, user: dict | None = None) -> dict:
         user = user or self.owner_user()
@@ -1338,6 +1359,23 @@ class App:
                 "depends_on": [str(x) for x in (m.get("depends_on") or [])],
                 "estimate_min": int(m.get("estimate_min") or 0), "spent_sec": int(m.get("spent_sec") or 0),
                 "review_stage": str(m.get("review_stage") or ""), "review_rounds": int(m.get("review_rounds") or 0)}
+
+    @staticmethod
+    def _ask_num(a) -> int:
+        try:
+            return int(a.id.split("-", 1)[1])
+        except (IndexError, ValueError):
+            return 0
+
+    def asks_list(self, user: dict, status: str = "") -> list[dict]:
+        """Every pending request (never truncated) plus the latest 50 decided ones, newest first.
+        `status=pending` returns only the pending ones."""
+        if status not in ("", "pending"):
+            raise ValueError("status is pending (or leave it out)")
+        mine = sorted((a for a in self.rt.asks.all() if self.can_see_ask(user, a)), key=self._ask_num, reverse=True)
+        pending = [a for a in mine if a.status == "pending"]
+        decided = [] if status == "pending" else [a for a in mine if a.status != "pending"][:50]
+        return [self._ask_json(a) for a in sorted(pending + decided, key=self._ask_num, reverse=True)]
 
     def _ask_json(self, a) -> dict:
         m = a.doc.meta
@@ -2029,18 +2067,33 @@ class App:
         if pid:
             if pid not in cfg.projects or cfg.projects[pid].status != "proposed":
                 raise ValueError("Only a project that hasn't started can be edited here.")
-            waiting = [a for a in self.rt.asks.pending() if a.kind == "start_project"
-                       and (a.doc.meta.get("payload") or {}).get("project") == pid]
-            for a in waiting:                                   # the new request replaces the old one
-                self.rt.asks.decide(a.id, "rejected", by=cfg.owner_name, note="replaced by an edited request")
-        pid = self.project_save({**({"id": pid} if pid else {}), "name": brief["name"],
-                                 "description": summary_of(brief), "status": "proposed",
-                                 "members": [m for m in members], "lead": lead if lead in members else ""})["id"]
+            asks = self.rt.asks
+            for a in [a for a in asks.all() if a.kind == "start_project"
+                      and (a.doc.meta.get("payload") or {}).get("project") == pid
+                      and (a.status == "pending" or a.execution.get("status") in ("started", "uncertain"))]:
+                with asks.decision_guard(a.id):                 # never race an approval being executed
+                    cur = asks.get(a.id)
+                    if cur.execution.get("status") in ("started", "uncertain"):
+                        raise ValueError(f"{cur.id} started this project part-way — record what happened on the "
+                                         "Approvals page first, then send the edited request.")
+                    if cur.status != "pending":
+                        continue
+                    asks.decide(cur.id, "rejected", by=cfg.owner_name, note="replaced by an edited request")
+            if self.raw()["projects"][pid].get("status") != "proposed":
+                raise ValueError("This project has started meanwhile — change it from its own page.")
+        # A draft puts nobody on the project: who would join is kept as draft_members until the start is approved.
         raw = self.raw()
+        pid, proj, _ = self._project_fields(raw, {**({"id": pid} if pid else {}), "name": brief["name"],
+                                                  "description": summary_of(brief), "status": "proposed"})
+        proj["draft_members"] = list(members)
+        proj["draft_lead"] = lead if lead in members else ""
+        proj["lead"] = ""
         if brief.get("rules"):
-            raw["projects"][pid]["instructions"] = brief["rules"][:4000]
-            self.save_raw(raw)
-            self.load()
+            proj["instructions"] = brief["rules"][:4000]
+        self.save_raw(raw)
+        self.rt.ws.write(f"projects/{pid}.md", self._project_md(pid, proj))
+        self.load()
+        cfg = self.rt.cfg
         self.rt.ws.write(f"projects/{pid}/brief.md", render_brief(brief))
         names = [cfg.member(m).name for m in members] + [f"{h['name']} (new: {h['role']})" for h in hires]
         repo_text = {"create": f"create a private GitHub repo {repo.get('name') or pid}",
@@ -2114,37 +2167,93 @@ class App:
             self.rt.ws.commit(f"{pre.id}: {decision} by {by}", author=by)
             return out
 
+    def _activation(self, pid: str) -> dict:
+        return dict((self.rt.ws.state().get("activation") or {}).get(pid) or {})
+
+    def _note_activation(self, pid: str, **changes) -> None:
+        """Record a finished activation step, so a retry (after an uncertain outcome) never redoes it."""
+        def fn(s):
+            cur = s.setdefault("activation", {}).setdefault(pid, {})
+            for k, v in changes.items():
+                if isinstance(v, dict):
+                    cur.setdefault(k, {}).update(v)
+                else:
+                    cur[k] = v
+        self.rt.ws.update_state(fn)
+
+    def _hire_for_project(self, h: dict, pid: str, by: str) -> str:
+        """Hire one drafted teammate onto the project without reloading the company (activation reloads once)."""
+        from .studio import SKILLS, persona_md
+        skills = [s for s in h.get("skills") or [] if s in SKILLS]
+        r = self.admin.add(name=h["name"], role=h["role"], token="", projects=[pid])
+        mid = r["id"]
+        self._note_activation(pid, hired={h["key"]: mid})
+        with path_lock(self.cfg_path):
+            raw = self.raw()
+            for m in raw.get("team", []):
+                if str(m.get("id")) == mid and "code" not in skills:
+                    m.setdefault("permissions", {}).setdefault("run_code", "red")
+            self.save_raw(raw)
+        persona = persona_md({"name": h["name"], "role": h["role"], "mission": h.get("mission", ""),
+                              "responsibilities": h.get("responsibilities") or [], "skills": skills,
+                              "projects": [pid]})
+        self.rt.ws.write(f"team/{mid}/persona.md", persona.rstrip() + "\n")
+        self.rt._audit("console", by, "hire", mid, {"role": h["role"], "project": pid})
+        return mid
+
     def _activate_project(self, p: dict, by: str) -> str:
+        """The approved start: repo → hires → team, lead, active — each step recorded (state `activation`), so a
+        retry after an uncertain outcome resumes instead of hiring twice. Config is reloaded once, at the end.
+        The repo step runs git/gh with their own timeouts (prepare_repo)."""
         from .project_setup import default_branch, prepare_repo
-        from .studio import SKILLS
         pid = str(p.get("project") or "")
         proj = self.rt.cfg.projects.get(pid)
         if not proj or proj.status != "proposed":
             raise ValueError("this project is no longer waiting to start")
+        done = self._activation(pid)
         steps = []
-        path = prepare_repo(self.base, pid, p.get("repo") or {}, owner=self.rt.cfg.github.owner)
+        if done.get("repo_done"):
+            path = str(done.get("repo") or "")
+        else:
+            path = prepare_repo(self.base, pid, p.get("repo") or {}, owner=self.rt.cfg.github.owner)
+            self._note_activation(pid, repo_done=True, repo=path)
         if path:
             branch = default_branch(path)                # an existing repo may use master/develop, not main
-            self.project_save({"id": pid, "repo": path, "main_branch": branch})
             steps.append(f"repo ready at {path} (main branch `{branch}`)")
         hired: dict[str, str] = {}
+        team_ids = {str(m.get("id")): m for m in self.raw().get("team", [])}
         for h in p.get("hires") or []:
-            skills = [s for s in h.get("skills") or [] if s in SKILLS]
-            r = self.studio_hire({"name": h["name"], "role": h["role"], "mission": h.get("mission", ""),
-                                  "responsibilities": h.get("responsibilities") or [], "skills": skills,
-                                  "projects": [pid]})
-            hired[h["key"]] = r["id"]
-            self.rt._audit("console", by, "hire", r["id"], {"role": h["role"], "project": pid})
+            prev = str((done.get("hired") or {}).get(h["key"]) or "")
+            if prev and prev in team_ids and str(team_ids[prev].get("name")) == h["name"]:
+                hired[h["key"]] = prev                     # hired by an earlier attempt — never twice
+                continue
+            hired[h["key"]] = self._hire_for_project(h, pid, by)
         if hired:
-            steps.append(f"hired {', '.join(self.rt.cfg.member(i).name for i in hired.values())}")
+            names = [h["name"] for h in p.get("hires") or [] if h["key"] in hired]
+            steps.append(f"hired {', '.join(names)}")
         members = list(dict.fromkeys(list(p.get("members") or []) + list(hired.values())))
-        self.project_members(pid, members)
         lead = hired.get(p.get("lead", ""), p.get("lead", ""))
-        self.project_save({"id": pid, "lead": lead if lead in members else "", "status": "active"})
-        raw = self.raw()                       # the owner approved the start: planner drafts become tasks directly
-        raw["projects"][pid]["auto_tasks"] = True
-        self.save_raw(raw)
+        with path_lock(self.cfg_path):                      # team, lead, repo, status: one write
+            raw = self.raw()
+            pr = raw["projects"][pid]
+            if pr.get("status") != "proposed":
+                raise ValueError("this project is no longer waiting to start")
+            self._set_members(raw, pid, members)
+            if path:
+                pr["repo"] = path
+                pr["main_branch"] = default_branch(path)
+            pr["lead"] = lead if lead in members else ""
+            pr["status"] = "active"
+            pr["auto_tasks"] = True            # the owner approved the start: planner drafts become tasks directly
+            pr.pop("draft_members", None)
+            pr.pop("draft_lead", None)
+            self.save_raw(raw)
+        self._note_activation(pid, members_done=True)
+        self.rt.ws.write(f"projects/{pid}.md", self._project_md(pid, pr))
+        self.rt.ws.commit(f"project {pid} started" + (f"; hired {', '.join(hired.values())}" if hired else ""),
+                          author=self.rt.cfg.owner_name)
         self.load()
+        self.rt.ws.update_state(lambda s: (s.get("activation") or {}).pop(pid, None))
         steps.append(f"{len(members)} people on the project")
         if self.rt.sync_project_repo(pid):
             steps.append("brief committed to the repo's foundry/state branch")
@@ -2152,7 +2261,7 @@ class App:
         if mgr and self.hub:
             self.submit(self.hub.post(PROJECT_ROOM + pid, mgr.id,
                                          f"🚀 Project started by {by}. Team: "
-                                         f"{', '.join(self.rt.cfg.member(m).name for m in members)}. "
+                                         f"{', '.join(self.rt.cfg.member(m).name for m in members if self.rt.cfg.member(m))}. "
                                          "The planner is drafting the first tasks for review.", kind="notice"),
                         timeout=30)
         self._kick_planner(pid)
@@ -2192,17 +2301,46 @@ class App:
     # -- projects, members, decisions, settings --------------------------------------------
     @config_txn
     def project_save(self, b: dict) -> dict:
+        raw = self.raw()
+        pid, p, was_paused = self._project_fields(raw, b)
+        self.save_raw(raw)
+        self.rt.ws.write(f"projects/{pid}.md", self._project_md(pid, p))
+        self.rt.ws.commit(f"project {pid} saved", author=self.rt.cfg.owner_name)
+        self.load()
+        if was_paused and p.get("status") != "paused":
+            self.submit(self.rt.drain_queue(), timeout=30)       # resumed: what waited is answered now
+        return {"id": pid}
+
+    @staticmethod
+    def _project_md(pid: str, p: dict) -> str:
+        return (f"# {p.get('name') or pid}\n\nStatus: {p.get('status', 'active')}\n"
+                f"Lead: {p.get('lead') or p.get('draft_lead') or '-'}\n\n{p.get('description', '')}\n")
+
+    def _project_fields(self, raw: dict, b: dict) -> tuple[str, dict, bool]:
+        """Apply a project edit to `raw` (validated, not written). A project waiting to start (`proposed`) keeps
+        that status and gets nobody on it here: only an approved start request activates it (_activate_project)."""
         pid = slug(str(b.get("id") or b.get("name") or ""))
         if not pid:
             raise ValueError("Project name is required.")
-        raw = self.raw()
         if not b.get("id") and pid in (raw.get("projects") or {}):
             raise ValueError(f"There's already a project “{raw['projects'][pid].get('name') or pid}” — open it to "
                              f"edit it, or pick another name.")
         p = raw.setdefault("projects", {}).setdefault(pid, {"repo": "", "main_branch": "main"})
         was_paused = p.get("status") == "paused"
+        proposed = p.get("status") == "proposed"
         if "status" in b and str(b["status"]) not in ("proposed", "active", "paused", "done"):
             raise ValueError("Status is active, paused or done.")
+        if proposed and "status" in b and str(b["status"]).strip() != "proposed":
+            raise ValueError("This project hasn't started — it starts only when its start request is approved.")
+        if proposed:
+            b = dict(b)
+            draft = [str(x) for x in p.get("draft_members") or []]
+            if str(b.get("lead") or "") in ("", str(p.get("draft_lead") or "")):
+                b.pop("lead", None)                          # the settings form sends the draft lead back: no-op
+            if b.get("members") is not None and sorted(str(x) for x in b["members"] or []) in ([], sorted(draft)):
+                b.pop("members", None)
+            if b.get("members") or b.get("lead"):
+                raise ValueError("This project hasn't started — change its team by editing the draft.")
         for k in ("name", "description", "lead", "repo", "status"):
             if k in b:
                 p[k] = str(b[k]).strip()
@@ -2236,18 +2374,11 @@ class App:
         if p.get("repo") and not (Path(p["repo"]).expanduser() / ".git").exists():
             raise ValueError(f"{p['repo']} is not a git repo (leave it blank if there is no code yet).")
         lead = p.get("lead")
-        if lead:
+        if lead and p.get("status") != "proposed":
             for m in raw.get("team", []):
                 if str(m.get("id")) == lead and pid not in (m.get("projects") or []):
                     m.setdefault("projects", []).append(pid)
-        self.save_raw(raw)
-        self.rt.ws.write(f"projects/{pid}.md", f"# {p.get('name') or pid}\n\nStatus: {p.get('status', 'active')}\n"
-                                               f"Lead: {lead or '-'}\n\n{p.get('description', '')}\n")
-        self.rt.ws.commit(f"project {pid} saved", author=self.rt.cfg.owner_name)
-        self.load()
-        if was_paused and p.get("status") != "paused":
-            self.submit(self.rt.drain_queue(), timeout=30)       # resumed: what waited is answered now
-        return {"id": pid}
+        return pid, p, was_paused
 
     @config_txn
     def member_update(self, b: dict) -> dict:
@@ -2686,7 +2817,7 @@ def make_handler(app: App, key: str):
                     "/api/dashboard": lambda: app.dashboard(user),
                     "/api/tasks": lambda: [app._task_json(t) for t in app.rt.tasks.all() if app.can_see_task(user, t)],
                     "/api/task": lambda: app.task_detail(q.get("id", "")),
-                    "/api/asks": lambda: [app._ask_json(a) for a in reversed(app.rt.asks.all()) if app.can_see_ask(user, a)][:50],
+                    "/api/asks": lambda: app.asks_list(user, q.get("status", "")),
                     "/api/chat": lambda: app.chat_since(room, int(q.get("after", -1))),
                     "/api/thread": lambda: app.chat_thread(room, int(q.get("root", -1))),
                     "/api/rooms": lambda: [r for r in app.rooms() if app.can_see_room(user, r["room"])],
@@ -2703,7 +2834,7 @@ def make_handler(app: App, key: str):
                     "/api/project": lambda: app.project_detail(q.get("id", "")),
                     "/api/team": lambda: app.team_state(user),
                     "/api/live": lambda: app.live(user),
-                    "/api/project/live": lambda: app.project_live(q.get("id", "")),
+                    "/api/project/live": lambda: app.project_live(q.get("id", ""), user),
                     "/api/decisions": lambda: {"text": app.rt.ws.read("decisions/OPEN.md")},
                     "/api/reports": lambda: sorted((p.name for p in (app.rt.ws.root / "reports").glob("*.md")),
                                                    reverse=True),
