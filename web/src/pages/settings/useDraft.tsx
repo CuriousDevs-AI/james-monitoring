@@ -8,7 +8,7 @@ import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
 import { Button, Dialog } from '@/components/ui'
 import { errText } from './text'
-import { same, toBody, toDraft, type Draft, type SetDraft, type SettingsData } from './draft'
+import { draftError, same, toBody, toDraft, type Draft, type SetDraft, type SettingsData } from './draft'
 
 /** One editable copy of /api/settings. `keepPrefix`: leaving to a path that starts with it doesn't ask to save. */
 export function useSettingsDraft(keepPrefix: string) {
@@ -33,7 +33,11 @@ export function useSettingsDraft(keepPrefix: string) {
   const set: SetDraft = useCallback(patch => setDraftState(d => d && ({ ...d, ...(typeof patch === 'function' ? patch(d) : patch) })), [])
 
   const save = useMutation({
-    mutationFn: (d: Draft) => api.post('/api/settings', toBody(d)),
+    mutationFn: (d: Draft) => {
+      const problem = draftError(d)
+      if (problem) throw new Error(problem)
+      return api.post('/api/settings', toBody(d))
+    },
     onSuccess: (_, d) => {
       baseRef.current = d
       setBase(d)

@@ -453,6 +453,7 @@ class App:
                 "telegram_chat_id": p.telegram_chat_id, "slack": bool(self.rt.cfg.slack.channels.get(PROJECT_ROOM + p.id)),
                 "channel": p.channel, "home": self.hub.home(PROJECT_ROOM + p.id) if self.hub else "",
                 "room": PROJECT_ROOM + p.id,
+                "auto_tasks": p.auto_tasks,
                 "counts": {"total": len(tasks), "done": sum(1 for t in tasks if t.status == "done"),
                            "open": sum(1 for t in tasks if t.is_open),
                            "blocked": sum(1 for t in tasks if t.status == "blocked"),
@@ -1387,7 +1388,7 @@ class App:
                 "recommendation": m.get("recommendation", ""), "details": a.doc.sections.get("Details", ""),
                 "created": m.get("created", ""),
                 # a project start request carries its team/repo plan so a draft can be edited exactly
-                **({"payload": m.get("payload") or {}} if a.kind in ("start_project", "vault_use") else {})}
+                **({"payload": m.get("payload") or {}} if a.kind in ("start_project", "vault_use", "project_delivery") else {})}
 
     def task_detail(self, tid: str) -> dict:
         t = self.rt.tasks.get(tid)
@@ -2344,6 +2345,8 @@ class App:
         for k in ("name", "description", "lead", "repo", "status"):
             if k in b:
                 p[k] = str(b[k]).strip()
+        if "auto_tasks" in b:
+            p["auto_tasks"] = b["auto_tasks"] is True
         if "main_branch" in b:
             branch = str(b.get("main_branch") or "").strip() or "main"
             if not re.fullmatch(r"[\w][\w./-]{0,199}", branch) or ".." in branch or branch.endswith((".", "/", ".lock")):
@@ -2469,7 +2472,10 @@ class App:
         if "flow_minutes" in b:
             mon["flow_minutes"] = int(b["flow_minutes"] or 0)
         if "working_hours" in b:
-            mon["working_hours"] = " ".join(str(b["working_hours"] or "").split())
+            from .engine import parse_working_hours
+            wh = " ".join(str(b["working_hours"] or "").split())
+            parse_working_hours(wh)                              # ValueError → 400 with the expected format
+            mon["working_hours"] = wh
         if b.get("budget"):
             raw.setdefault("budget", {})["daily_tokens_per_agent"] = int(b["budget"])
         llm = raw.setdefault("llm", {})

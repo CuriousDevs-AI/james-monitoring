@@ -7,7 +7,7 @@ import { dueText, STATUS_LABEL, STATUS_TONE } from '@/lib/format'
 import { useUI } from '@/layout/ui-state'
 import { Avatar, Badge, Button, cx, Dialog, Drawer, ErrorNote, Field, Input, Select, Spinner, Textarea } from '@/components/ui'
 import { Markdown } from '@/pages/tasks/shared'
-import { humanize, priTone, type TaskDetail } from '@/pages/tasks/lib'
+import { humanize, priTone, REVIEW_STAGE_LABEL, REVIEW_STAGES, reviewRounds, reviewStage, type ReviewStage, type TaskDetail } from '@/pages/tasks/lib'
 
 export interface TaskDrawerPreset { status?: string }
 
@@ -162,7 +162,14 @@ function TaskDrawerBody({ id, onClose, preset }: { id: string; onClose: () => vo
               {t.status === 'review' && (
                 <div className="flex flex-wrap items-center gap-3 rounded-xl border border-warn/30 bg-warn-soft px-4 py-3">
                   <CircleDot className="size-4 shrink-0 text-warn" />
-                  <p className="min-w-0 flex-1 text-[13.5px] font-medium">{approve ? 'Ready for your review' : 'Waiting for review'}</p>
+                  <div className="min-w-0 flex-1 basis-48 space-y-2">
+                    <p className="text-[13.5px] font-medium">
+                      {reviewStage(t) === 'owner' ? (approve ? 'Ready for your review' : 'Waiting for the founder')
+                        : reviewStage(t) === 'manager' ? 'The manager is reviewing it' : 'QA is checking it against Done means'}
+                      {reviewRounds(t) > 0 && <span className="ml-1.5 text-[12px] font-normal text-muted" title={`Sent back ${reviewRounds(t)}× by review`}>· round {reviewRounds(t) + 1}</span>}
+                    </p>
+                    <ReviewStepper stage={reviewStage(t) ?? 'qa'} />
+                  </div>
                   {approve && <div className="flex gap-2">
                     <Button size="sm" onClick={() => { setErr(''); setNote(''); setDialog('changes') }}>Request changes</Button>
                     <Button size="sm" variant="ok" icon={<Check className="size-3.5" />} onClick={() => { setErr(''); setDialog('accept') }}>Accept</Button>
@@ -315,5 +322,26 @@ function LinkRow({ label, items, onOpen }: { label: string; items: { id: string;
         </button>
       ))}
     </div>
+  )
+}
+
+const STEP_SHORT: Record<ReviewStage, string> = { qa: 'QA', manager: 'Manager', owner: 'You' }
+
+/** QA → Manager → You, with the current step highlighted (steps before it are passed). */
+function ReviewStepper({ stage }: { stage: ReviewStage }) {
+  const at = REVIEW_STAGES.indexOf(stage)
+  return (
+    <ol className="flex flex-wrap items-center gap-1 text-[12px]" aria-label={`Review stage: ${REVIEW_STAGE_LABEL[stage]}`}>
+      {REVIEW_STAGES.map((s, i) => (
+        <li key={s} className="flex items-center gap-1" aria-current={i === at ? 'step' : undefined}>
+          {i > 0 && <span aria-hidden className="text-faint">→</span>}
+          <span className={cx('inline-flex items-center gap-1 border px-1.5 py-px',
+            i < at ? 'border-ok/40 bg-ok-soft text-ok' : i === at ? 'border-warn bg-surface font-medium text-ink' : 'border-line text-faint')}>
+            {i < at && <Check className="size-3" aria-hidden />}
+            {STEP_SHORT[s]}
+          </span>
+        </li>
+      ))}
+    </ol>
   )
 }

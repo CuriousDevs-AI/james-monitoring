@@ -23,6 +23,7 @@ export function DecideDialog({ value, onClose }: { value: Decision | null; onClo
   })
   const a = value?.ask
   const approve = value?.decision === 'approved'
+  const delivery = a?.kind === 'project_delivery'
   const submit = () => {
     if (!a) return
     if (!approve && !note.trim()) { setTried(true); return }
@@ -30,10 +31,11 @@ export function DecideDialog({ value, onClose }: { value: Decision | null; onClo
   }
   return (
     <Dialog open={!!value} onClose={close} wide={!!a?.details}
-      title={a ? `${approve ? 'Approve' : 'Reject'} ${a.kind && ASK_CHIP[a.kind] ? ASK_CHIP[a.kind].label.toLowerCase() + ' ' : ''}${a.id}?` : ''}
+      title={a ? (delivery ? `${approve ? 'Accept' : 'Send back'} project delivery ${a.id}?`
+        : `${approve ? 'Approve' : 'Reject'} ${a.kind && ASK_CHIP[a.kind] ? ASK_CHIP[a.kind].label.toLowerCase() + ' ' : ''}${a.id}?`) : ''}
       footer={<>
         <Button variant="ghost" onClick={close}>Cancel</Button>
-        <Button variant={approve ? 'ok' : 'danger'} loading={m.isPending} onClick={submit}>{approve ? (a?.kind === 'start_project' ? 'Approve and start' : a?.kind === 'vault_use' ? 'Allow' : a?.kind === 'proposal' || a?.kind === 'client_reply' ? 'Approve' : 'Approve and run') : 'Reject'}</Button>
+        <Button variant={approve ? 'ok' : 'danger'} loading={m.isPending} onClick={submit}>{approve ? (a?.kind === 'start_project' ? 'Approve and start' : a?.kind === 'vault_use' ? 'Allow' : a?.kind === 'proposal' || a?.kind === 'client_reply' ? 'Approve' : delivery ? 'Accept delivery' : 'Approve and run') : delivery ? 'Send back' : 'Reject'}</Button>
       </>}>
       {a && (
         <div className="space-y-3 text-[13.5px]">
@@ -46,9 +48,16 @@ export function DecideDialog({ value, onClose }: { value: Decision | null; onClo
                 : <p className="text-[12.5px] text-faint">No extra details were attached to this request.</p>}
             </>
           ) : (
+            delivery ? (
+              <Field label="What's still missing?" hint="This goes to the planner, who adds the next tasks for it."
+                error={tried && !note.trim() ? 'Say what is still missing.' : undefined}>
+                <Textarea autoFocus rows={4} value={note} onChange={e => setNote(e.target.value)} placeholder="e.g. The pricing page and the onboarding emails aren't done yet" />
+              </Field>
+            ) : (
             <Field label="Why are you rejecting this?" hint="They'll be told." error={tried && !note.trim() ? 'Give a short reason.' : undefined}>
               <Textarea autoFocus rows={3} value={note} onChange={e => setNote(e.target.value)} placeholder="e.g. Not needed — use the existing doc" />
             </Field>
+            )
           )}
         </div>
       )}

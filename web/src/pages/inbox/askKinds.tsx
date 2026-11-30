@@ -1,6 +1,6 @@
 // Extra rendering for the special approval kinds: a project start (team + repo plan) and a Vault credential use
 // (who wants which platform, where, why, read/act and the entry's rule).
-import { FolderPlus, KeyRound, MessageSquareReply, Send } from 'lucide-react'
+import { FolderPlus, KeyRound, MessageSquareReply, PackageCheck, Send } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useSession } from '@/lib/session'
@@ -21,6 +21,7 @@ export const ASK_CHIP: Record<string, { label: string; tone: Tone; icon: ReactNo
   vault_use: { label: 'Credential use', tone: 'warn', icon: <KeyRound /> },
   proposal: { label: 'Proposal', tone: 'accent', icon: <Send /> },
   client_reply: { label: 'Client reply', tone: 'info', icon: <MessageSquareReply /> },
+  project_delivery: { label: 'Project delivery', tone: 'ok', icon: <PackageCheck /> },
 }
 
 /** "Purpose: …\nAccess: act\nRule: first use" → { Purpose, Access, Rule } */
@@ -47,6 +48,7 @@ const RULE_TXT: Record<string, string> = {
 /** What approving a vault_use / start_project does, in one sentence (for the Approve dialog). */
 export function approveEffect(a: Ask): string | null {
   if (a.kind === 'start_project') return 'Approving starts the project exactly as planned below.'
+  if (a.kind === 'project_delivery') return 'Accepting marks the project done — the team stops planning new work for it.'
   if (a.kind === 'proposal') {
     const edited = ' If you edited it in Opportunities, the edited text is what’s used.'
     return summaryPlatform(a.summary) === 'Freelancer.com'
@@ -66,6 +68,7 @@ export function approveEffect(a: Ask): string | null {
 /** The extra lines under an approval row. */
 export function AskExtra({ ask }: { ask: InboxAsk }) {
   if (ask.kind === 'proposal' || ask.kind === 'client_reply') return <OppAskExtra ask={ask} />
+  if (ask.kind === 'project_delivery') return <DeliveryExtra ask={ask} />
   return <BaseAskExtra ask={ask} />
 }
 
@@ -161,6 +164,45 @@ function OppAskExtra({ ask }: { ask: InboxAsk }) {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+/** "<summary>\n\nDone tasks:\n- T-1 Title\n…\n\nApprove to …" → summary + done task lines. */
+export function parseDelivery(details = ''): { summary: string; done: string[] } {
+  const i = details.indexOf('Done tasks:')
+  const summary = (i >= 0 ? details.slice(0, i) : details).trim()
+  const rest = i >= 0 ? details.slice(i + 'Done tasks:'.length) : ''
+  const done = rest.split('\n').map(l => /^\s*-\s+(.*)$/.exec(l)?.[1]?.trim() ?? '').filter(Boolean)
+  return { summary: i >= 0 ? summary : summary.replace(/\n*Approve to mark[\s\S]*$/, '').trim(), done }
+}
+
+/** Project delivery: the planner's summary and the done tasks it is based on. */
+function DeliveryExtra({ ask }: { ask: InboxAsk }) {
+  const [all, setAll] = useState(false)
+  const { summary, done } = parseDelivery(ask.details)
+  const shown = all ? done : done.slice(0, 5)
+  if (!summary && !done.length) return null
+  return (
+    <div className="mt-1.5 space-y-1.5 text-[12px]">
+      {summary && <p className="whitespace-pre-wrap text-muted">{summary}</p>}
+      {done.length > 0 && (
+        <div className="border border-line bg-sunken px-2.5 py-1.5">
+          <p className="mb-0.5 text-[11px] text-faint">Done tasks ({done.length})</p>
+          <ul className="space-y-0.5 text-[12.5px] text-ink">
+            {shown.map((d, n) => {
+              const m = /^(\S+-\d+)\s+(.*)$/.exec(d)
+              return <li key={n} className="break-words">{m ? <><span className="font-mono text-[11.5px] text-faint">{m[1]}</span> {m[2]}</> : d}</li>
+            })}
+          </ul>
+          {done.length > 5 && (
+            <button type="button" className="mt-1 text-accent hover:underline" onClick={() => setAll(v => !v)}>
+              {all ? 'Show less' : `Show all ${done.length}`}
+            </button>
+          )}
+        </div>
+      )}
+      <p className="text-faint">Accept marks the project done. Send back with what's still missing and the planner adds the next tasks.</p>
     </div>
   )
 }

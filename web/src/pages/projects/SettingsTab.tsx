@@ -39,6 +39,7 @@ interface ModelForm { provider: string; model: string; allow_free: boolean }
 interface PersonForm { role: string; llm: ModelForm; instructions: string; permissions: Perms }
 interface Form {
   name: string; status: string; description: string; lead: string; channel: string; repo: string; tg: string
+  auto_tasks: boolean
   llm: ModelForm; instructions: string; permissions: Perms; agents: Record<string, PersonForm>
 }
 const toModelForm = (l?: Llm | null): ModelForm => ({ provider: l?.provider ?? '', model: l?.model ?? '', allow_free: !!l?.allow_free })
@@ -49,6 +50,7 @@ function initialForm(p: ProjectDetail, d: SettingsResp): Form {
   return {
     name: p.name ?? '', status: p.status || 'active', description: p.description ?? '', lead: p.lead ?? '',
     channel: p.channel ?? '', repo: p.repo ?? '', tg: p.telegram_chat_id ? String(p.telegram_chat_id) : '',
+    auto_tasks: p.auto_tasks === true,
     llm: toModelForm(d.llm), instructions: d.instructions ?? '', permissions: { ...(d.permissions ?? {}) },
     agents: Object.fromEntries(d.people.map(x => {
       const a = d.agents?.[x.id] ?? {}
@@ -93,7 +95,7 @@ function SettingsForm({ p, d, catalog }: { p: ProjectDetail; d: SettingsResp; ca
       if (!f.name.trim()) throw new Error('The project needs a name.')
       await api.post('/api/projects', {
         id: p.id, name: f.name, description: f.description, lead: f.lead, status: f.status, repo: f.repo,
-        channel: f.channel, telegram_chat_id: f.tg,
+        channel: f.channel, telegram_chat_id: f.tg, auto_tasks: f.auto_tasks,
       })
       await api.post('/api/project/settings', {
         id: p.id, llm: fromModelForm(f.llm), instructions: f.instructions, permissions: cleanPerms(f.permissions),
@@ -151,6 +153,20 @@ function SettingsForm({ p, d, catalog }: { p: ProjectDetail; d: SettingsResp; ca
             <Field label="Telegram group (optional)" hint="Its own Telegram group id (-100…)">
               <Input className="font-mono" value={f.tg} onChange={e => set('tg', e.target.value)} placeholder="optional" />
             </Field>
+          </div>
+          <div className="border-t border-line pt-4">
+            <div className="mb-1.5 text-[13px] font-medium">Planner tasks</div>
+            <label className="flex cursor-pointer items-start gap-2.5 text-[13px]">
+              <input type="checkbox" checked={f.auto_tasks} onChange={e => set('auto_tasks', e.target.checked)}
+                className="mt-0.5 size-4 shrink-0 accent-[var(--color-accent)]" />
+              <span className="min-w-0">
+                Create the planner's tasks automatically
+                <span className="block text-[12px] text-muted">
+                  {f.auto_tasks ? 'When the board runs empty, the planner\'s next tasks go straight onto it.'
+                    : 'The planner only drafts the next tasks — you add them from the Plan tab.'}
+                </span>
+              </span>
+            </label>
           </div>
           <p className="text-[12px] text-muted">People are added on the Team tab.</p>
         </Card>
