@@ -1558,6 +1558,14 @@ class Runtime:
                                why: str = "", after_vault: str = "") -> Ask:
         """File (and show) one red approval request for exactly this action. `after_vault` names the vault_use
         request it waits behind: the action can't be approved before that one is (see _decide_ask)."""
+        if a.get("type") == "write_file" and not str(a.get("content") or "").strip():
+            raise ValueError("write_file needs the file's content — nothing was asked or written")
+        same = json.dumps(a, sort_keys=True, ensure_ascii=False)
+        for x in self.asks.pending():                     # never file the same request twice: reuse the open one
+            xp = x.doc.meta.get("payload") or {}
+            if x.kind == "action" and x.requester == m.id and isinstance(xp.get("action"), dict) and \
+                    json.dumps(xp["action"], sort_keys=True, ensure_ascii=False) == same:
+                return x
         payload = {"action": a, "project": project, "room": room, "event_task": event_task}
         if why:
             payload["why"] = why

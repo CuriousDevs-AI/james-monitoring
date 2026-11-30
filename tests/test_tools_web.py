@@ -497,3 +497,19 @@ def test_taint_carries_forward_through_tasks_and_files(app):
         t.doc.meta["tainted_until"] = 1
         rt.tasks._write(t)
     assert rt.tasks.taint_of(t1.id) == ""
+
+
+def test_identical_red_actions_reuse_one_request_and_empty_writes_are_refused(app):
+    from james_monitoring.runtime import Event
+    app.settings_save({"permissions": {"write_file": "red"}})
+    riya, rt = app.rt.cfg.member("riya"), app.rt
+    ev = Event("dm", "write it", sender="maria", project="shop")
+    a = {"type": "write_file", "path": "docs/shop/a.md", "content": "hello"}
+    first = app.submit(rt._apply(riya, a, ev), timeout=30)
+    again = app.submit(rt._apply(riya, dict(a), ev), timeout=30)
+    pend = [x for x in rt.asks.pending() if x.kind == "action"]
+    assert len(pend) == 1 and pend[0].id in first and pend[0].id in again      # one request, reused
+    with pytest.raises(ValueError, match="content"):
+        app.submit(rt._apply(riya, {"type": "write_file", "path": "docs/shop/b.md", "content": "  "}, ev),
+                   timeout=30)
+    assert len([x for x in rt.asks.pending() if x.kind == "action"]) == 1
