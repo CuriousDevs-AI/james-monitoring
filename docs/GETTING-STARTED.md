@@ -1,0 +1,54 @@
+# Getting started with Foundry
+
+Foundry is a self-hosted AI company: you sign in, hire AI teammates, find paid work, and the team delivers it —
+every outward step waits for your approval. This guide takes you from install to a delivered client project.
+
+## 1. Run it
+
+```bash
+pip install -e ".[all]"
+jm run            # prints http://localhost:8765/?k=<your key> — open it
+```
+
+First run shows the setup wizard: company, your work rhythm, an AI model (Claude/Codex CLI, OpenCode, Ollama, a
+private OpenAI-compatible endpoint or an API key), workspace and the manager (James).
+
+## 2. Models (Setup → Models)
+
+Give each role a model: **Default** (chat), **Planner** (plans, team proposals, scoring leads), **Worker** (tasks),
+**Reviewer** (QA — ideally a different model than the worker), **Researcher**. Press **Test** on each: a green badge
+only means "configured". Local models must pass a test before they can do tool-using work.
+
+## 3. Turn on the engine (Settings → Company → Autonomy)
+
+Pick an interval (e.g. 15 min) and working hours (or 24×7). Each tick: QA → manager → you reviews; empty boards are
+refilled from the planner; idle teammates pick their next task. It respects each teammate's daily token budget.
+
+## 4. Find work (Opportunities)
+
+1. **Setup**: your headline, skills, keywords, rate, and *portfolio proof points* (the only things the hunter may
+   cite). Pick a hunter (hire a "Business developer" in Studio) and sources:
+   - **Feeds** (RemoteOK, Remotive, Himalayas, HN Who is hiring) — read-only, with attribution.
+   - **Freelancer.com** — official API with your token in the Vault; bids go out only after your approval.
+   - **Upwork, Contra, Fiverr, PeoplePerHour** — paste leads; Foundry drafts, you copy and send.
+   - **Handshake AI, Outlier, Mercor, DataAnnotation, Alignerr** — tracking only: these forbid outside AI on the work.
+2. **Hunt now** (or let it run every few hours): leads are scored 0–100 with red flags.
+3. **Draft proposal** on a qualified lead → it lands in your **Inbox**. Edit, approve, then send (or the API sends
+   it for Freelancer.com). A daily cap stops spam.
+4. Client replied? Paste it → **Draft reply** → approve → send.
+5. **Mark won** → Foundry writes a brief, proposes a team and files a **project start** request in your Inbox.
+
+## 5. Deliver
+
+Approve the start: teammates are hired, the repo is created/cloned, the planner drafts tasks (created automatically
+for approved starts), and the team works. Finished tasks go **QA → manager → you**. When every deliverable looks
+done, a **project delivery** request asks you to accept — or send it back with what's missing.
+
+Watch it live on **Mission control** and each project's **Live** tab; everything is in **Activity**.
+
+## Safety you can rely on
+
+- Nothing is sent, bid, published, deployed or spent without your approval in the console.
+- Credentials live in the **Vault** (Keychain/.env), scoped to projects and agents; values are never shown again.
+- Web/API content is untrusted: a turn that read it can't send or remember things without your review.
+- See `docs/PLATFORMS.md`, `docs/TOOLS.md`, `docs/MEMORY.md`, `docs/BROWSER.md` and `docs/AUDIT-2026-12-01.md`.
