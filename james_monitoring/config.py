@@ -11,6 +11,8 @@ from typing import Any
 import yaml
 
 from .secret_store import SecretStore, SecretStoreError
+from .tools.browser import BROWSER_ACTIONS, DEFAULT_LEVELS as BROWSER_LEVELS, BrowserSettings
+from .tools.browser import parse_settings as parse_browser
 
 log = logging.getLogger(__name__)
 
@@ -140,10 +142,12 @@ def model_chain(c: LLMConfig):
 # (the action waits as an Approve/Reject card and runs only after the owner approves).
 CHANNELS = ("telegram", "slack", "console")
 RESERVED_IDS = ("all", "everyone", "team", "here", "channel", "backchannel", "system", "owner")   # room/mention names
-ACTION_TYPES = ["create_task", "update_task", "write_file", "message_agent", "post_group", "post_room", "run_code"]
+ACTION_TYPES = ["create_task", "update_task", "write_file", "message_agent", "post_group", "post_room", "run_code",
+                *BROWSER_ACTIONS]
 LEVELS = ("green", "yellow", "red")
 DEFAULT_PERMISSIONS = {**{a: "green" for a in ACTION_TYPES},
-                       "run_code": "red"}      # a coding agent runs commands on this machine: ask first by default
+                       "run_code": "red",      # a coding agent runs commands on this machine: ask first by default
+                       **BROWSER_LEVELS}       # read/open green · click/type yellow · submit red
 
 
 @dataclass
@@ -232,6 +236,7 @@ class Config:
     daily_brief: str = "08:30"     # the personal assistant's morning brief (if there is an assistant)
     model_routes: dict[str, LLMConfig] = field(default_factory=dict)
     secret_store: SecretStore | None = field(default=None, repr=False, compare=False)
+    browser: BrowserSettings = field(default_factory=BrowserSettings)
 
     @property
     def assistants(self) -> list[Member]:
@@ -347,6 +352,13 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     if cfg.secret_store.backend == "env":
         load_dotenv(path.parent / ".env")
     return cfg
+
+
+def _browser(raw: Any) -> BrowserSettings:
+    try:
+        return parse_browser(raw)
+    except (ValueError, TypeError) as e:
+        raise ConfigError(f"config: {e}") from None
 
 
 def _levels(d: Any, where: str) -> dict[str, str]:
@@ -579,6 +591,7 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         users=users,
         daily_brief=brief,
         secret_store=secret_store,
+        browser=_browser(raw.get("browser")),
     )
     cfg.slack.secret_store = secret_store
     models = [cfg.llm, *cfg.model_routes.values()]

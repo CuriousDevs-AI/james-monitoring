@@ -235,6 +235,39 @@ def cmd_connection(args) -> None:
     sys.exit(1 if bad else 0)
 
 
+def cmd_browser(args) -> None:
+    """The isolated browser: list integrations, or open a headed window on one so the owner logs in by hand."""
+    from .audit import AuditLog
+    from .tools.browser import BrowserError, BrowserManager
+    cfg = _cfg(args)
+    root = Path(cfg.workspace_path)
+    audit = AuditLog(root, cfg.timezone)
+    mgr = BrowserManager(cfg.browser, root / ".jm" / "browser",
+                         audit=lambda kind, who, action, target="", detail="": audit.record(
+                             kind, who, action, target, detail, via="cli"))
+    if args.action == "list":
+        if not cfg.browser.integrations:
+            print("No browser integrations. Add them under `browser.integrations` in config.yaml (docs/BROWSER.md).")
+            return
+        for i in mgr.status():
+            print(f"  {i['name']}: {', '.join(i['domains'])}"
+                  + ("" if i["profile"] else "   (not logged in yet)") + (f"   start: {i['start_url']}" if i["start_url"] else ""))
+        return
+    if not args.integration:
+        sys.exit("usage: jm browser login <integration> [url]")
+    print(f"Opening an isolated browser window for `{args.integration}` (its own profile under "
+          f"{root / '.jm' / 'browser' / args.integration.lower()} — not your Chrome).\n"
+          "Log in by hand, then close the window. The profile keeps the session for the team's agents.")
+    try:
+        msg = asyncio.run(mgr.login(args.integration, args.url or "", wait=True, who=cfg.owner_name))
+    except BrowserError as e:
+        sys.exit(f"error: {e}")
+    except KeyboardInterrupt:
+        asyncio.run(mgr.close_all())
+        sys.exit("\nClosed.")
+    print(f"✅ {msg}")
+
+
 def cmd_doctor(args) -> None:
     cfg = _cfg(args)
     ok = True
@@ -393,6 +426,12 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("target", nargs="?", help="for login: claude | codex | opencode")
     s.add_argument("extra", nargs="?", help="for `login opencode`: the provider to sign in to (e.g. zai, anthropic)")
     s.set_defaults(fn=cmd_connection)
+
+    s = sub.add_parser("browser", help="isolated browser: `list`, or `login <integration> [url]` to log in by hand")
+    s.add_argument("action", choices=["list", "login"])
+    s.add_argument("integration", nargs="?", default="")
+    s.add_argument("url", nargs="?", default="")
+    s.set_defaults(fn=cmd_browser)
 
     s = sub.add_parser("doctor", help="check the setup")
     s.add_argument("--ping", action="store_true", help="also call the model and Telegram")

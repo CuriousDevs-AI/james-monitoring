@@ -57,6 +57,7 @@ implies automatic paid-to-free fallback, a complete credential sandbox or exactl
 | `search.py` | Full-text search over every room, task, document and memory entry — only what the viewer may see |
 | `assistant.py` | Personal assistant mode: reminders (`remind` action), the morning brief |
 | `studio.py` | Agent Studio: role templates, skills, the persona form (and back) |
+| `tools/browser.py` | Isolated browser: one Playwright profile/process per integration under `.jm/browser/`, domain allowlist, owner-only login, audited and screenshotted steps ([BROWSER.md](BROWSER.md)) |
 
 ## The action protocol
 
@@ -64,6 +65,8 @@ Every model reply is one JSON object: `{"reply": "...", "actions": [...]}`. The 
 each action:
 
 `create_task` · `update_task` · `write_file` (docs/ only) · `read_file` (docs, tasks, reports, team, asks, decisions; up to 2 read rounds) · `ask_permission` · `remember` · `message_agent` · `notify_owner` · `post_group` · `post_room` · `run_code` · `remind` (the personal assistant only)
+· `browser_open` · `browser_read` · `browser_click` · `browser_type` · `browser_submit` (isolated browser, only when
+integrations are configured; see [BROWSER.md](BROWSER.md))
 
 Each action is normalised (wrong types fixed where possible) and applied on its own: one bad action is reported
 (⚠️) and the rest still run. If any failed, the agent can receive **one repair round** with the exact results,
