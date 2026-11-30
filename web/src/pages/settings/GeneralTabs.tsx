@@ -1,9 +1,8 @@
 // Company and Permissions tabs — both edit the shared draft, saved by the page's Save bar.
-import { Bot, Building2, Clock, FolderGit2, Plus, ShieldCheck, X } from 'lucide-react'
+import { Bot, Building2, Clock, FolderGit2, Plus, X } from 'lucide-react'
 import { useState } from 'react'
 import { useSession } from '@/lib/session'
-import { Button, Card, CardHeader, cx, Field, Input, Select } from '@/components/ui'
-import { ACTION_DESC, ACTION_TXT, LEVEL_TXT } from './text'
+import { Button, Card, CardHeader, Field, Input, Select } from '@/components/ui'
 import type { Draft, SetDraft } from './draft'
 
 export function CompanyTab({ draft, set, customCommand }: { draft: Draft; set: SetDraft; customCommand: string[] }) {
@@ -97,50 +96,4 @@ export function CompanyTab({ draft, set, customCommand }: { draft: Draft; set: S
   )
 }
 
-const LEVELS = [
-  { v: 'green', on: 'bg-ok-soft text-ok border-ok/40' },
-  { v: 'yellow', on: 'bg-warn-soft text-warn border-warn/40' },
-  { v: 'red', on: 'bg-bad-soft text-bad border-bad/40' },
-] as const
-
-export function PermissionsTab({ draft, set }: { draft: Draft; set: SetDraft }) {
-  const { state } = useSession()
-  const actions = (state.action_types as string[] | undefined) ?? []
-  return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader icon={<ShieldCheck />} title="What people may do on their own"
-          sub="“Ask me first” turns the action into an Approve / Reject card — it runs only after you approve." />
-        <ul className="divide-y divide-line border-t border-line">
-          {actions.map(a => (
-            <li key={a} className="flex flex-col gap-2.5 px-5 py-3.5 lg:flex-row lg:items-center lg:gap-6">
-              <div className="min-w-0 flex-1">
-                <div className="text-[13.5px] font-medium">{ACTION_TXT[a] ?? a}</div>
-                {ACTION_DESC[a] && <div className="text-xs text-muted">{ACTION_DESC[a]}</div>}
-              </div>
-              <div role="radiogroup" aria-label={ACTION_TXT[a] ?? a} className="grid shrink-0 grid-cols-3 gap-1 bg-sunken p-1">
-                {LEVELS.map(l => {
-                  const on = (draft.permissions[a] ?? 'green') === l.v
-                  return (
-                    <button key={l.v} type="button" role="radio" aria-checked={on}
-                      onClick={() => set(d => ({ permissions: { ...d.permissions, [a]: l.v } }))}
-                      className={cx('flex h-8 items-center justify-center gap-1.5 border px-2.5 text-[12.5px] whitespace-nowrap transition',
-                        on ? cx(l.on, 'font-medium shadow-card') : 'border-transparent text-muted hover:text-ink')}>
-                      <span aria-hidden className={cx('size-2 rounded-full', l.v === 'green' ? 'bg-ok' : l.v === 'yellow' ? 'bg-warn' : 'bg-bad')} />
-                      {LEVEL_TXT[l.v]}
-                    </button>
-                  )
-                })}
-              </div>
-            </li>
-          ))}
-        </ul>
-        {!actions.length && <p className="px-5 pb-5 text-[13px] text-muted">No action types reported by the server.</p>}
-      </Card>
-      <div className="rounded-[var(--radius-card)] border border-line bg-sunken px-5 py-3.5 text-[13px] text-muted">
-        <b className="text-ink">Which rule applies:</b> the person on a project → the project → the person (their profile) → these
-        company defaults. The most specific wins. Money, anything public, production, deleting and legal always ask.
-      </div>
-    </div>
-  )
-}
+export { PermissionsTab } from './ApprovalsPolicy'

@@ -9,6 +9,7 @@ import { openLink, type Link } from '@/features/palette/links'
 import { Badge, Button, Card, cx, Empty, ErrorNote, PageHeader, Spinner, type Tone } from '@/components/ui'
 import { waitedFor, type Ask, type Dashboard } from '@/pages/home/live'
 import { AcceptDialog, DecideDialog, RequestChangesDialog, type Decision } from './dialogs'
+import { ASK_CHIP, AskExtra, type InboxAsk } from './askKinds'
 
 interface Notif { id: string; kind: string; title: string; detail?: string; ts?: number; read: boolean; link?: Link }
 interface NotifData { unread: number; items: Notif[] }
@@ -25,7 +26,7 @@ const KIND = Object.fromEntries(KINDS.map(k => [k.id, k])) as Record<Kind, (type
 
 interface Item {
   key: string; kind: Kind; title: string; who?: string; ref?: string; since?: number | string; red?: boolean
-  ask?: Ask; task?: Task; notif?: Notif; detail?: string
+  ask?: InboxAsk; task?: Task; notif?: Notif; detail?: string
 }
 
 /** Everything waiting on a human, in one list. */
@@ -54,7 +55,7 @@ export default function InboxPage() {
     // When did a task enter review / get blocked? The notification feed carries that timestamp.
     const tsOf = (prefix: string, id: string) => n.find(x => x.id.startsWith(`${prefix}:${id}:`))?.ts
     const out: Item[] = []
-    for (const a of (asks.data ?? []).filter(a => a.status === 'pending')) {
+    for (const a of (asks.data ?? []).filter(a => a.status === 'pending') as InboxAsk[]) {
       out.push({ key: `ask:${a.id}`, kind: 'approval', title: a.summary, who: a.from, ref: a.id, since: a.created, red: a.level === 'red', ask: a })
     }
     for (const t of d?.review ?? []) {
@@ -141,14 +142,16 @@ export default function InboxPage() {
               <ul className="divide-y divide-line">
                 {shown.map(i => {
                   const k = KIND[i.kind]
+                  const special = i.ask?.kind ? ASK_CHIP[i.ask.kind] : undefined
                   const age = waitedFor(i.since)
                   const openable = i.task ? () => ui.openTask(i.task!.id) : undefined
                   return (
                     <li key={i.key} className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:gap-3">
                       <div className="flex min-w-0 flex-1 items-start gap-3">
-                        <span className={cx('mt-0.5 shrink-0 [&>svg]:size-4', i.red || k.tone === 'bad' ? 'text-bad' : k.tone === 'warn' ? 'text-warn' : k.tone === 'info' ? 'text-info' : 'text-accent')}>{k.icon}</span>
+                        <span className={cx('mt-0.5 shrink-0 [&>svg]:size-4', i.red || k.tone === 'bad' ? 'text-bad' : k.tone === 'warn' ? 'text-warn' : k.tone === 'info' ? 'text-info' : 'text-accent')}>{special?.icon ?? k.icon}</span>
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {special && <Badge tone={special.tone}>{special.label}</Badge>}
                             <Badge tone={i.kind === 'approval' ? (i.red ? 'bad' : 'warn') : k.tone}>{i.kind === 'approval' ? (i.red ? 'Ask me first' : 'Approval') : k.label}</Badge>
                             {openable
                               ? <button onClick={openable} className="min-w-0 truncate text-left text-[13.5px] font-medium hover:underline">{i.title}</button>
@@ -160,6 +163,7 @@ export default function InboxPage() {
                             {i.detail && <>{(i.ref || i.who) && ' — '}{i.detail}</>}
                             {age && <> · <span className="text-faint">waiting {age}</span></>}
                           </p>
+                          {i.ask && <AskExtra ask={i.ask} />}
                         </div>
                       </div>
                       <div className="flex shrink-0 flex-wrap gap-1.5 pl-7 sm:pl-0">{action(i)}</div>

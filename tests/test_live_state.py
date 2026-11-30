@@ -59,3 +59,22 @@ def test_review_and_research_model_roles(app):
     assert app.rt.cfg.llm_for(m, "", "review").provider == "ollama"
     app.models_assign({"who": "review", "reset": True})
     assert "review" not in app.models_routes()
+
+
+def test_project_live_view(app):
+    app.project_save({"name": "Site", "lead": "riya", "members": ["riya"]})
+    rt = app.rt
+    t = rt.tasks.create(title="Hero", owner="riya", created_by="maria", project="site", estimate_min=30,
+                        done_means=["hero copy in docs/", "reviewed"])
+    rt.tasks.set_status(t.id, "doing", by="riya")
+    rt.ws.log("riya", f"started {t.id}")
+    rt.turns["riya"] = {"room": "p-site", "since": 1.0, "source": "work", "task": t.id}
+    live = app.project_live("site")
+    rt.turns.pop("riya")
+    a = live["agents"][0]
+    assert a["id"] == "riya" and a["lead"] and a["live"]["state"] == "working" and a["live"]["task"] == t.id
+    assert a["tasks"][0]["id"] == t.id and any(t.id in line for line in a["log"])
+    assert live["agent_time"]["minutes_left"] == 30 and live["doing"][0]["id"] == t.id
+    assert live["counts"] == {"working": 1} and live["commits"] == []
+    with pytest.raises(ValueError):
+        app.project_live("nope")

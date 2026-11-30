@@ -5,6 +5,7 @@ import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
 import { Button, Dialog, Field, Textarea } from '@/components/ui'
 import type { Ask } from '@/pages/home/live'
+import { approveEffect, ASK_CHIP } from './askKinds'
 
 export type Decision = { ask: Ask; decision: 'approved' | 'rejected' }
 
@@ -29,17 +30,17 @@ export function DecideDialog({ value, onClose }: { value: Decision | null; onClo
   }
   return (
     <Dialog open={!!value} onClose={close} wide={!!a?.details}
-      title={a ? `${approve ? 'Approve' : 'Reject'} ${a.id}?` : ''}
+      title={a ? `${approve ? 'Approve' : 'Reject'} ${a.kind && ASK_CHIP[a.kind] ? ASK_CHIP[a.kind].label.toLowerCase() + ' ' : ''}${a.id}?` : ''}
       footer={<>
         <Button variant="ghost" onClick={close}>Cancel</Button>
-        <Button variant={approve ? 'ok' : 'danger'} loading={m.isPending} onClick={submit}>{approve ? 'Approve and run' : 'Reject'}</Button>
+        <Button variant={approve ? 'ok' : 'danger'} loading={m.isPending} onClick={submit}>{approve ? (a?.kind === 'start_project' ? 'Approve and start' : a?.kind === 'vault_use' ? 'Allow' : 'Approve and run') : 'Reject'}</Button>
       </>}>
       {a && (
         <div className="space-y-3 text-[13.5px]">
           <p className="font-medium">{a.summary}</p>
           {approve ? (
             <>
-              <p className="text-muted">{a.kind === 'merge' ? 'This merges the work into main.' : 'This runs once, right away.'} Read exactly what will happen:</p>
+              <p className="text-muted">{approveEffect(a) ?? (a.kind === 'merge' ? 'This merges the work into main.' : 'This runs once, right away.')} Read exactly what will happen:</p>
               {a.details
                 ? <pre className="max-h-72 overflow-auto border border-line bg-sunken px-3 py-2 font-mono text-[12px] leading-snug break-words whitespace-pre-wrap">{a.details}</pre>
                 : <p className="text-[12.5px] text-faint">No extra details were attached to this request.</p>}

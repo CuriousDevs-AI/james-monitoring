@@ -1,9 +1,9 @@
-import { ArrowRight, Hash, Inbox, KanbanSquare, FolderKanban, Pencil, Plus, Users } from 'lucide-react'
+import { ArrowRight, Hash, Hourglass, Inbox, KanbanSquare, FolderKanban, Pencil, Plus, Users } from 'lucide-react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useSession } from '@/lib/session'
 import { Badge, Button, Card, cx, Empty, PageHeader } from '@/components/ui'
 import {
-  EMPTY_COUNTS, Facepile, P_STATUS_LABEL, P_STATUS_TONE, pctOf, Progress, ProjectMark, type ProjectRow,
+  agentLeftText, EMPTY_COUNTS, Facepile, P_STATUS_LABEL, P_STATUS_TONE, pctOf, Progress, ProjectMark, type ProjectRow,
 } from './shared'
 import { NewProjectWizard } from './NewProjectWizard'
 
@@ -71,6 +71,7 @@ function ProjectCard({ p, onOpen, onRoom, onInbox, onEdit }: {
   const members = p.members ?? []
   const status = p.status || 'active'
   const proposed = status === 'proposed'
+  const left = agentLeftText(p.agent_time)
   return (
     <Card className="flex flex-col transition hover:border-line-strong">
       <button onClick={() => onOpen()} className="flex-1 rounded-t-[var(--radius-card)] px-5 pt-4 pb-4 text-left">
@@ -104,6 +105,11 @@ function ProjectCard({ p, onOpen, onRoom, onInbox, onEdit }: {
           {c.blocked > 0 && <Badge tone="bad">{c.blocked} blocked</Badge>}
           {c.overdue > 0 && <Badge tone="bad">{c.overdue} overdue</Badge>}
         </div>
+        {left && (
+          <p className="mt-2 flex items-center gap-1.5 text-[12px] text-muted">
+            <Hourglass className="size-3 shrink-0" aria-hidden /><span className="truncate">{left}</span>
+          </p>
+        )}
         </>}
       </button>
       <div className="flex flex-wrap items-center gap-1 border-t border-line px-3 py-2">

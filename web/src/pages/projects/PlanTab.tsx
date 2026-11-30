@@ -6,11 +6,11 @@ import { api } from '@/lib/api'
 import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
 import { Avatar, Badge, Button, Card, Empty, ErrorNote, Field, Spinner, Textarea } from '@/components/ui'
-import { Banner, errMsg, modelLabel } from './shared'
+import { Banner, errMsg, fmtMin, modelLabel } from './shared'
 
 interface Draft {
   draft_id: string; title: string; priority: string; owner: string; description: string
-  done_means: string[]; depends_on: string[]; created_task?: string
+  done_means: string[]; depends_on: string[]; created_task?: string; estimate_min?: number
 }
 interface PlanResp {
   planner: string; model: string; signature: string
@@ -94,6 +94,7 @@ export function PlanTab({ id }: { id: string }) {
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge>{t.draft_id}</Badge>
                   <h3 className="min-w-0 flex-1 text-[14px] font-semibold">{t.title}</h3>
+                  {Number(t.estimate_min) > 0 && <span className="font-mono text-[12px] tabular-nums text-muted" title="Estimated agent run time">≈ {fmtMin(Number(t.estimate_min))}</span>}
                   <Badge tone={t.priority === 'P0' ? 'bad' : t.priority === 'P1' ? 'warn' : 'neutral'}>{t.priority}</Badge>
                   {t.owner && <span className="inline-flex items-center gap-1.5 text-[12.5px] text-muted"><Avatar name={name(t.owner)} size={20} />{name(t.owner)}</span>}
                 </div>

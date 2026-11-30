@@ -14,17 +14,18 @@ import {
 import { ChatPanel } from '@/pages/chat/ChatPanel'
 import { Board } from '@/pages/tasks/Board'
 import {
-  Banner, Facepile, P_STATUS_LABEL, P_STATUS_TONE, PERSON_TONE, pctOf, Progress, ProjectMark, errMsg, type ProjectDetail,
+  agentLeftText, Banner, Facepile, fmtMin, P_STATUS_LABEL, P_STATUS_TONE, PERSON_TONE, pctOf, Progress, ProjectMark, errMsg, TaskTime, type ProjectDetail,
 } from './shared'
 import { ResourcesTab } from './ResourcesTab'
 import { PlanTab } from './PlanTab'
 import { TeamTab } from './TeamTab'
+import { LiveTab } from './LiveTab'
 import { SettingsTab } from './SettingsTab'
 import { BRIEF_FIELDS, parseBriefDoc } from './newProject'
 
-type Tab = 'overview' | 'chat' | 'board' | 'resources' | 'plan' | 'team' | 'settings'
+type Tab = 'overview' | 'live' | 'chat' | 'board' | 'resources' | 'plan' | 'team' | 'settings'
 const ADMIN_TABS: Tab[] = ['plan', 'settings']
-const ALL_TABS: Tab[] = ['overview', 'chat', 'board', 'resources', 'plan', 'team', 'settings']
+const ALL_TABS: Tab[] = ['overview', 'live', 'chat', 'board', 'resources', 'plan', 'team', 'settings']
 
 export default function ProjectPage() {
   const { id = '', tab: rawTab } = useParams()
@@ -43,7 +44,7 @@ export default function ProjectPage() {
   const proposed = (q.data?.status || 'active') === 'proposed'
   let tab: Tab = ALL_TABS.includes(rawTab as Tab) ? (rawTab as Tab) : 'overview'
   if (ADMIN_TABS.includes(tab) && !can('admin')) tab = 'overview'
-  if (proposed && (tab === 'board' || tab === 'plan')) tab = 'overview'
+  if (proposed && (tab === 'board' || tab === 'plan' || tab === 'live')) tab = 'overview'
   const setTab = (t: Tab) => nav(`/projects/${id}${t === 'overview' ? '' : '/' + t}`)
 
   const pause = useMutation({
@@ -61,6 +62,7 @@ export default function ProjectPage() {
 
   const tabs: { value: Tab; label: ReactNode; count?: number }[] = [
     { value: 'overview', label: 'Overview' },
+    ...(proposed ? [] : [{ value: 'live' as Tab, label: 'Live' }]),
     { value: 'chat', label: 'Room' },
     ...(proposed ? [] : [{ value: 'board' as Tab, label: 'Board', count: p.counts.open }]),
     { value: 'resources', label: 'Resources' },
@@ -146,6 +148,7 @@ export default function ProjectPage() {
 
       <div className="mt-6">
         {tab === 'overview' && (proposed ? <BriefCard id={p.id} /> : <OverviewTab p={p} goTab={setTab} />)}
+        {tab === 'live' && <LiveTab id={p.id} goRoom={() => setTab('chat')} />}
         {tab === 'chat' && (
           <Card className="overflow-hidden">
             <ChatPanel room={p.room || `p-${p.id}`} className="h-[min(640px,calc(100dvh-260px))] min-h-[420px]" />
@@ -218,6 +221,7 @@ function OverviewTab({ p, goTab }: { p: ProjectDetail; goTab: (t: Tab) => void }
   const open = p.tasks.filter(t => !['done', 'cut'].includes(t.status)).sort((a, b) => (a.priority + a.id).localeCompare(b.priority + b.id))
   const projName = (pid: string) => state.projects?.find(x => x.id === pid)?.name ?? pid
   const c = p.counts
+  const left = agentLeftText(p.agent_time)
 
   const line = (t: Task) => (
     <li key={t.id} className="flex items-center gap-3 px-5 py-2.5">
@@ -231,10 +235,12 @@ function OverviewTab({ p, goTab }: { p: ProjectDetail; goTab: (t: Tab) => void }
             <span className="font-mono">{t.id}</span> · {name(t.owner)}
             {t.blocked_on && <> · blocked on {t.blocked_on}</>}
             {t.due && <> · <span className={t.overdue ? 'text-bad' : ''}>{dueText(t.due, t.overdue)}</span></>}
+            {Number(t.estimate_min) > 0 && <span className="sm:hidden"> · <TaskTime t={t} /></span>}
           </div>
         </div>
       </button>
       <div className="flex shrink-0 items-center gap-1.5">
+        <TaskTime t={t} className="hidden sm:inline" />
         <span className="hidden sm:inline-flex"><Badge tone={STATUS_TONE[t.status] ?? 'neutral'}>{STATUS_LABEL[t.status] ?? t.status}</Badge></span>
         {t.overdue && <Badge tone="bad">Overdue</Badge>}
         {t.status === 'review' && can('approve') && (
@@ -246,6 +252,16 @@ function OverviewTab({ p, goTab }: { p: ProjectDetail; goTab: (t: Tab) => void }
 
   return (
     <>
+      {(left || (p.agent_time?.spent_min ?? 0) > 0) && (
+        <button onClick={() => goTab('live')}
+          className="mb-4 flex w-full flex-wrap items-center gap-x-4 gap-y-1 border border-line bg-surface px-3.5 py-2.5 text-left text-[13px] transition hover:border-line-strong">
+          <Hourglass className="size-3.5 text-muted" aria-hidden />
+          {left && <span className="font-medium">{left}</span>}
+          {(p.agent_time?.spent_min ?? 0) > 0 && <span className="text-muted">{fmtMin(p.agent_time!.spent_min)} of agent time spent</span>}
+          <span className="flex-1" />
+          <span className="inline-flex items-center gap-1 text-[12px] text-muted">Live <ArrowRight className="size-3.5" /></span>
+        </button>
+      )}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
         <Stat label="Open" value={c.open} onClick={() => goTab('board')} />
         <Stat label="In review" value={c.review} tone={c.review ? 'warn' : undefined} onClick={() => goTab('board')} />

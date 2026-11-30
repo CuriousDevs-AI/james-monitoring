@@ -4,7 +4,8 @@ import { useSession } from '@/lib/session'
 import { Avatar, cx, type Tone } from '@/components/ui'
 
 export interface Counts { total: number; done: number; open: number; blocked: number; review: number; overdue: number }
-export type ProjectRow = Project & { counts?: Counts; room?: string; home?: string; repo?: string; channel?: string; telegram_chat_id?: string | number }
+export interface AgentTime { minutes_left: number; unestimated: number; spent_min: number }
+export type ProjectRow = Project & { counts?: Counts; agent_time?: AgentTime; room?: string; home?: string; repo?: string; channel?: string; telegram_chat_id?: string | number }
 export interface ProjectPerson { id: string; name: string; role: string; lead: boolean; status: string; other_projects: string[]; open: number }
 export interface ProjectDetail extends ProjectRow {
   members: string[]; counts: Counts; people: ProjectPerson[]; tasks: Task[]
@@ -80,3 +81,36 @@ export function Banner({ tone, icon, children, action }: { tone: 'bad' | 'warn' 
 }
 
 export const errMsg = (e: unknown) => String((e as Error)?.message ?? e)
+
+/* ---------- agent-speed time (PRODUCT §4.3, §11.6) ---------- */
+export const fmtMin = (n: number) => {
+  const m = Math.max(0, Math.round(n))
+  if (m < 120) return `${m} min`
+  const h = Math.floor(m / 60), r = m % 60
+  return r ? `${h} h ${r} min` : `${h} h`
+}
+
+/** "≈ 40 min agent work left · + 2 tasks without an estimate", or null when there's nothing to say. */
+export function agentLeftText(at?: AgentTime): string | null {
+  if (!at || (!at.minutes_left && !at.unestimated)) return null
+  const parts: string[] = []
+  if (at.minutes_left > 0) parts.push(`≈ ${fmtMin(at.minutes_left)} agent work left`)
+  if (at.unestimated > 0) parts.push(`${parts.length ? '+ ' : ''}${at.unestimated} ${at.unestimated === 1 ? 'task' : 'tasks'} without an estimate`)
+  return parts.join(' · ')
+}
+
+export const estimateOf = (t: Task) => Number(t.estimate_min) || 0
+export const spentMinOf = (t: Task) => Math.round((Number(t.spent_sec) || 0) / 60)
+
+/** "12/30 min" for a task with an agent-time estimate; nothing otherwise. Over-estimate shows in warn. */
+export function TaskTime({ t, className }: { t: Task; className?: string }) {
+  const est = estimateOf(t)
+  if (est <= 0) return null
+  const spent = spentMinOf(t)
+  return (
+    <span className={cx('font-mono text-[11.5px] tabular-nums', spent > est ? 'text-warn' : 'text-muted', className)}
+      title={`${spent} min of agent time spent of a ${est} min estimate`}>
+      {spent}/{est} min
+    </span>
+  )
+}

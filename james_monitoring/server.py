@@ -450,6 +450,51 @@ class App:
         return {"minutes_left": left, "unestimated": sum(1 for t in open_ if not t.doc.meta.get("estimate_min")),
                 "spent_min": sum(int(t.doc.meta.get("spent_sec") or 0) for t in tasks) // 60}
 
+    def project_live(self, pid: str) -> dict:
+        """The project's Live view: each agent's state, what they're on, their latest log lines, measured agent
+        time, recent commits in the project's repo and the latest room messages — all from recorded facts."""
+        import subprocess
+        cfg, rt = self.rt.cfg, self.rt
+        p = cfg.projects.get(pid)
+        if not p:
+            raise ValueError(f"no project {pid}")
+        tasks = [t for t in rt.tasks.all() if t.project == pid and t.status != "cut"]
+        usage = rt.ws.state().get("usage", {}).get(today(cfg.timezone).isoformat(), {})
+        agents = []
+        for m in cfg.project_members(pid):
+            mine = [t for t in tasks if t.owner == m.id and t.is_open]
+            live = rt.member_state(m)
+            if live.get("state") == "working" and not live.get("task"):
+                live["task"] = (rt.turns.get(m.id) or {}).get("task", "")
+            agents.append({"id": m.id, "name": m.name, "role": (p.agents[m.id].role if m.id in p.agents and
+                                                                 p.agents[m.id].role else m.role),
+                           "lead": m.id == p.lead, "live": live, "tokens_today": int(usage.get(m.id, 0)),
+                           "tasks": [self._task_json(t) for t in sorted(mine, key=lambda t: (t.status != "doing",
+                                                                                             t.priority, t.id))][:6],
+                           "log": rt.ws.tail_log(m.id, 8).splitlines()})
+        commits = []
+        if p.repo and (Path(p.repo).expanduser() / ".git").exists():
+            try:
+                out = subprocess.run(["git", "log", "-12", "--date=iso-strict", "--format=%h%x1f%ad%x1f%an%x1f%s"],
+                                     cwd=Path(p.repo).expanduser(), capture_output=True, text=True, timeout=10).stdout
+                for line in out.splitlines():
+                    h, at, who, subject = (line.split("\x1f") + ["", "", "", ""])[:4]
+                    commits.append({"hash": h, "at": at, "author": who, "subject": subject})
+            except (OSError, subprocess.SubprocessError):
+                pass
+        room = PROJECT_ROOM + pid
+        msgs = self.chat_since(room, -1).get("messages", [])[-8:] if self.chat else []
+        counts: dict[str, int] = {}
+        for a in agents:
+            counts[a["live"]["state"]] = counts.get(a["live"]["state"], 0) + 1
+        return {"id": pid, "status": p.status, "repo": p.repo, "agent_time": self._agent_time(tasks),
+                "counts": counts, "agents": agents, "commits": commits,
+                "room": [{"i": m.get("i"), "who": m.get("who"), "text": str(m.get("text", ""))[:300],
+                          "ts": m.get("ts"), "kind": m.get("kind")} for m in msgs],
+                "doing": [self._task_json(t) for t in tasks if t.status == "doing"],
+                "blocked": [{**self._task_json(t), "since": t.doc.meta.get("status_since", "")}
+                            for t in tasks if t.status == "blocked"]}
+
     def project_detail(self, pid: str) -> dict:
         cfg = self.rt.cfg
         p = cfg.projects.get(pid)
@@ -983,6 +1028,55 @@ class App:
                 names.update((cfg.slack.bot_token_env, cfg.slack.app_token_env))
         return names - {""}
 
+    # -- vault ----------------------------------------------------------------------------
+    def vault_state(self) -> dict:
+        from .vault import APPROVALS, KIND_TEXT, MODES
+        store = store_for(self.base)
+        rows = []
+        for e in self.rt.vault.entries():
+            rows.append({**{k: v for k, v in e.items() if k not in ("approved", "once")},
+                         "approved": list(e.get("approved", [])),
+                         "secret": "not needed" if e["kind"] == "browser_session"
+                         else store.status(self.rt.vault.secret_name(e["id"]))})
+        return {"entries": rows, "kinds": KIND_TEXT, "modes": list(MODES), "approvals": list(APPROVALS),
+                "backend": store.backend}
+
+    def vault_post(self, b: dict) -> dict:
+        from .vault import VaultError
+        v, cfg = self.rt.vault, self.rt.cfg
+        action = str(b.get("action") or "save")
+        try:
+            if action == "save":
+                e = v.save(b, set(cfg.projects), {m.id for m in cfg.team if not m.assistant})
+                if b.get("secret"):
+                    save_secrets(self.base, {v.secret_name(e["id"]): str(b["secret"])})
+                return {"id": e["id"]}
+            if action == "secret":
+                e = v.get(str(b.get("id") or ""))
+                if e["kind"] == "browser_session":
+                    raise VaultError("A browser session has no secret — log in through its isolated browser.")
+                if not str(b.get("secret") or "").strip():
+                    raise VaultError("Paste the new value.")
+                save_secrets(self.base, {v.secret_name(e["id"]): str(b["secret"])})
+                return {"id": e["id"], "restart_required": False}
+            if action == "revoke":                                      # clear approvals, keep the entry
+                e = v.get(str(b.get("id") or ""))
+                v.save({**e, "projects": e["projects"], "agents": e["agents"]}, set(cfg.projects),
+                       {m.id for m in cfg.team})
+                with path_lock(v.path):
+                    data = v._read()
+                    data["entries"][e["id"]]["approved"] = []
+                    data["entries"][e["id"]]["once"] = []
+                    v._write(data)
+                return {"id": e["id"]}
+            if action == "remove":
+                e = v.remove(str(b.get("id") or ""))
+                return {"removed": e["id"], "note": "The stored value stays in the secret store until you replace "
+                                                    "or delete it there; no agent can use it any more."}
+        except VaultError as err:
+            raise ValueError(str(err)) from None
+        raise ValueError("Unknown vault action.")
+
     def secrets_status(self) -> dict:
         store = store_for(self.base)
         entries = []
@@ -1016,7 +1110,7 @@ class App:
                 "recommendation": m.get("recommendation", ""), "details": a.doc.sections.get("Details", ""),
                 "created": m.get("created", ""),
                 # a project start request carries its team/repo plan so a draft can be edited exactly
-                **({"payload": m.get("payload") or {}} if a.kind == "start_project" else {})}
+                **({"payload": m.get("payload") or {}} if a.kind in ("start_project", "vault_use") else {})}
 
     def task_detail(self, tid: str) -> dict:
         t = self.rt.tasks.get(tid)
@@ -2097,8 +2191,8 @@ GET_PERMS = {
     "/api/project/plan": "admin",
     "/api/schedule/runs": "owner",
     "/api/executions": "owner",
-    "/api/secrets": "owner",
-    "/api/state": "any", "/api/dashboard": "read", "/api/live": "read", "/api/tasks": "read", "/api/task": "read", "/api/asks": "read",
+    "/api/secrets": "owner", "/api/vault": "owner",
+    "/api/state": "any", "/api/dashboard": "read", "/api/live": "read", "/api/project/live": "read", "/api/tasks": "read", "/api/task": "read", "/api/asks": "read",
     "/api/chat": "read", "/api/rooms": "read", "/api/pulse": "read", "/api/thread": "read", "/api/member": "read",
     "/api/project": "read", "/api/team": "read", "/api/decisions": "read", "/api/reports": "read",
     "/api/report": "read", "/api/budget": "read", "/api/search": "read", "/api/memory": "read",
@@ -2115,7 +2209,7 @@ POST_PERMS = {
     "/api/project/plan/accept": "admin",
     "/api/schedule/acknowledge": "owner",
     "/api/ask/reconcile": "owner",
-    "/api/secrets": "owner",
+    "/api/secrets": "owner", "/api/vault": "owner",
     "/api/chat": "chat", "/api/tasks": "task", "/api/task": "task", "/api/ask": "approve", "/api/project/settings": "admin",
     "/api/project/pause": "admin",
     "/api/notifications/read": "read", "/api/projects": "admin", "/api/project/members": "admin",
@@ -2141,7 +2235,7 @@ NO_AUDIT = {"/api/chat", "/api/ask", "/api/ask/reconcile", "/api/token", "/api/l
             "/api/telegram/code", "/api/notifications/read", "/api/studio/try", "/api/upload", "/api/upload_folder",
             "/api/telegram/detect", "/api/slack/detect"}
 AUDIT_LABEL = {"/api/tasks": "create task", "/api/task": "task", "/api/projects": "save project",
-               "/api/secrets": "save credential",
+               "/api/secrets": "save credential", "/api/vault": "vault",
                "/api/project/members": "project team", "/api/project/settings": "project settings",
                "/api/project/pause": "pause/resume project", "/api/member": "edit profile", "/api/decisions": "edit decisions",
                "/api/settings": "change settings", "/api/add": "add person", "/api/remove": "remove person",
@@ -2269,6 +2363,7 @@ def make_handler(app: App, key: str):
                     "/api/schedule/runs": lambda: app.schedule_runs(),
                     "/api/executions": lambda: [app._ask_json(a) for a in app.rt.asks.unresolved_executions()],
                     "/api/secrets": lambda: app.secrets_status(),
+                    "/api/vault": lambda: app.vault_state(),
                     "/api/dashboard": lambda: app.dashboard(user),
                     "/api/tasks": lambda: [app._task_json(t) for t in app.rt.tasks.all() if app.can_see_task(user, t)],
                     "/api/task": lambda: app.task_detail(q.get("id", "")),
@@ -2288,6 +2383,7 @@ def make_handler(app: App, key: str):
                     "/api/project": lambda: app.project_detail(q.get("id", "")),
                     "/api/team": lambda: app.team_state(user),
                     "/api/live": lambda: app.live(user),
+                    "/api/project/live": lambda: app.project_live(q.get("id", "")),
                     "/api/decisions": lambda: {"text": app.rt.ws.read("decisions/OPEN.md")},
                     "/api/reports": lambda: sorted((p.name for p in (app.rt.ws.root / "reports").glob("*.md")),
                                                    reverse=True),
@@ -2345,7 +2441,8 @@ def make_handler(app: App, key: str):
                     label = AUDIT_LABEL.get(path, path)
                     if path == "/api/task":
                         label = f"task {b.get('action', '')}".strip()
-                    detail = {"name": b.get("name", "")} if path == "/api/secrets" else (
+                    detail = {"name": b.get("name", "")} if path == "/api/secrets" else \
+                        {k: v for k, v in b.items() if k != "secret"} if path == "/api/vault" else (
                         {k: b.get(k) for k in ("id", "resource_id", "plan_id", "draft_id")}
                         if path.startswith(("/api/project/resources", "/api/project/plan/")) else b)
                     app.rt._audit("console", user["name"], label, target, detail, via="console")
@@ -2366,6 +2463,8 @@ def make_handler(app: App, key: str):
         def _post(self, path: str, b: dict, user: dict):
             if path == "/api/secrets":
                 return app.secret_save(str(b.get("name", "")), str(b.get("secret", "")))
+            if path == "/api/vault":
+                return app.vault_post(b)
             if path == "/api/setup":
                 return app.setup(b)
             if path == "/api/test_model":

@@ -3,7 +3,7 @@
 export interface SettingsData {
   company?: string; timezone?: string
   owner?: { name?: string; telegram_user_id?: number | string; git_name?: string; git_email?: string }
-  monitor?: { daily_report?: string; work_sessions?: string[] }
+  monitor?: { daily_report?: string; work_sessions?: string[]; ask_default_hours?: number }
   budget?: { daily_tokens_per_agent?: number }
   executor?: { command?: string[] }
   telegram?: { group_chat_id?: number | string }

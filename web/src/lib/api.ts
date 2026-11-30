@@ -85,5 +85,5 @@ export interface State {
 export interface Task {
   id: string; title: string; owner: string; priority: string; status: string; due: string; project: string
   blocked_on: string; overdue: boolean; updated: string; done_on: string; reviewer: string; personal: boolean
-  depends_on: string[]; [k: string]: unknown
+  depends_on: string[]; estimate_min?: number; spent_sec?: number; [k: string]: unknown
 }
