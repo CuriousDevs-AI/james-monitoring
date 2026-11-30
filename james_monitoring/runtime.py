@@ -1910,8 +1910,8 @@ class Runtime:
             raise AskError(f"{pre.id} already has an execution record; inspect it and reconcile if needed. No retry.")
         if pre.status != "pending":
             raise AskError(f"{pre.id} is already {pre.status}")
-        if pre.kind == "start_project":
-            raise AskError(f"{pre.id} starts a project — review and decide it on the console's Inbox.")
+        if pre.kind in ("start_project", "project_delivery"):
+            raise AskError(f"{pre.id} needs the console — review and decide it in the Inbox.")
         merged = ""
         github_result = ""
         if pre.kind == "action" and decision == "approved":
@@ -2348,14 +2348,27 @@ class Runtime:
             return "work", sorted(mine, key=lambda t: (t.priority, t.status != "doing", t.id))[0]
         return None
 
-    async def run_work_session(self) -> str:
+    async def run_flow(self) -> str:
+        """The autonomy engine tick (engine.py). Never raises: a failed tick must not block the next ones."""
+        from .engine import run_flow
+        try:
+            digest = await run_flow(self)
+        except Exception:  # noqa: BLE001
+            log.exception("flow tick failed")
+            self._audit("system", "foundry", "flow tick failed", "", "")
+            return ""
+        if digest:
+            self._audit("system", "foundry", "flow", "", digest[:1500])
+        return digest
+
+    async def run_work_session(self, skip: set | None = None, manager_round: bool = True) -> str:
         """Each member with open work gets a work session — the team moves without being asked; then the manager
         does a round of the board. Returns a one-line-per-person digest (for the owner, sent silently).
         Coding runs started here keep going in the background: the session doesn't wait for them."""
         lines = []
 
         async def one(m: Member) -> None:
-            if m.monitor or self.paused(m.id):
+            if m.monitor or self.paused(m.id) or (skip and m.id in skip):
                 return
             nxt = self.next_work(m)
             if not nxt:
@@ -2378,7 +2391,7 @@ class Runtime:
                          f"{', rework' if kind == 'rework' else ''}): {reply.splitlines()[0][:200] if reply else '-'}")
         await asyncio.gather(*(one(m) for m in self.cfg.team))
         mgr = self.cfg.monitor
-        if not self.paused(mgr.id) and any(t.is_open and self.cfg.agent_can_access(t.owner)
+        if manager_round and not self.paused(mgr.id) and any(t.is_open and self.cfg.agent_can_access(t.owner)
                                          and self.project_schedulable(t.project) for t in self.tasks.all()):
             reply = await self.dispatch(mgr.id, Event(
                 "system", "Manager's round after the work session. Look at the board and what people just did. "

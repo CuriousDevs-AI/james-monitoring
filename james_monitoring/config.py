@@ -94,6 +94,7 @@ class Project:
     permissions: dict[str, str] = field(default_factory=dict)   # the project's rules (override person and company)
     instructions: str = ""         # read by everyone working on this project
     agents: dict[str, ProjectAgent] = field(default_factory=dict)   # per person on this project
+    auto_tasks: bool = False       # the planner's drafts become tasks without a per-task review (approved starts)
 
 
 @dataclass
@@ -241,6 +242,8 @@ class Config:
     secret_store: SecretStore | None = field(default=None, repr=False, compare=False)
     browser: BrowserSettings = field(default_factory=BrowserSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
+    flow_minutes: int = 0          # the autonomy engine's tick (0 = off): reviews, replenish, keep people working
+    working_hours: str = ""        # "" / "24x7" = always, or "Mon-Sat 09:00-21:00"
 
     @property
     def assistants(self) -> list[Member]:
@@ -363,6 +366,23 @@ def _browser(raw: Any) -> BrowserSettings:
         return parse_browser(raw)
     except (ValueError, TypeError) as e:
         raise ConfigError(f"config: {e}") from None
+
+
+def _flow_minutes(v: Any) -> int:
+    try:
+        n = int(v or 0)
+    except (TypeError, ValueError):
+        raise ConfigError("monitor.flow_minutes must be a number of minutes") from None
+    return 0 if n <= 0 else max(5, min(n, 24 * 60))
+
+
+def _working_hours(v: Any) -> str:
+    from .engine import parse_working_hours
+    try:
+        parse_working_hours(str(v or ""))
+    except ValueError as e:
+        raise ConfigError(f"monitor.working_hours: {e}") from None
+    return " ".join(str(v or "").split())
 
 
 def _tools(raw: Any) -> ToolSettings:
@@ -493,7 +513,8 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
                                      channel=str(p.get("channel") or "").lower(),
                                      llm=llm_or_none(p.get("llm")),
                                      permissions=_levels(p.get("permissions"), f"projects.{pid}.permissions"),
-                                     instructions=str(p.get("instructions") or ""), agents=agents)
+                                     instructions=str(p.get("instructions") or ""), agents=agents,
+                                     auto_tasks=p.get("auto_tasks") is True)
 
     sl = raw.get("slack") or {}
     slack = SlackConfig(bot_token_env=str(sl.get("bot_token_env") or "SLACK_BOT_TOKEN"),
@@ -579,6 +600,8 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         check_every_minutes=max(5, int(_get(raw, "monitor.check_every_minutes", 60))),
         work_sessions=work_sessions,
         stale_days=int(_get(raw, "monitor.stale_days", 7)),
+        flow_minutes=_flow_minutes(_get(raw, "monitor.flow_minutes", 0)),
+        working_hours=_working_hours(_get(raw, "monitor.working_hours", "")),
         blocked_escalate_days=int(_get(raw, "monitor.blocked_escalate_days", 2)),
         ask_default_hours=int(_get(raw, "monitor.ask_default_hours", 24)),
         daily_tokens_per_agent=int(_get(raw, "budget.daily_tokens_per_agent", 300000)),

@@ -741,7 +741,7 @@ class App:
                        for n, st, line in rows],
             "asks": [self._ask_json(a) for a in rt.asks.pending() if self.can_see_ask(user, a)],
             "decisions": open_decisions(rt.ws),
-            "review": [self._task_json(t) for t in tasks if t.status == "review"],
+            "review": [self._task_json(t) for t in tasks if t.status == "review" and self._owner_review(t)],
             "blocked_on_you": [self._task_json(t) for t in self._blocked_on_owner()] if user["role"] == "owner" else [],
             "queued": len(rt.queued()),
             "attention": [self._task_json(t) for t in open_ if t.status == "blocked" or t.overdue(tz)],
@@ -788,7 +788,8 @@ class App:
                 m = self.chat.since(r, i - 1)[-1:]
                 last_who[r] = m[0]["who"] if m else ""
         pend = [a for a in rt.asks.pending() if self.can_see_ask(user, a)]
-        review = [t for t in rt.tasks.all() if t.status == "review" and self.can_see_task(user, t)]
+        review = [t for t in rt.tasks.all() if t.status == "review" and self._owner_review(t)
+                  and self.can_see_task(user, t)]
         approver = can(user, "approve")
         return {"version": h.hexdigest()[:16], "rooms": rooms, "last_who": last_who,
                 "thinking": {k: v for k, v in self.pending.items() if k in rooms},
@@ -1135,6 +1136,10 @@ class App:
         save_secrets(self.base, {name: value})
         return {"saved": name, "restart_required": self.ready}
 
+    def _owner_review(self, t) -> bool:
+        """With the engine on, a task reaches the founder only after QA and the manager passed it."""
+        return not self.rt.cfg.flow_minutes or str(t.doc.meta.get("review_stage") or "") == "owner"
+
     def _task_json(self, t) -> dict:
         m = t.doc.meta
         return {"id": t.id, "title": t.title, "owner": t.owner, "priority": t.priority, "status": t.status,
@@ -1142,7 +1147,8 @@ class App:
                 "overdue": t.overdue(self.rt.cfg.timezone), "updated": m.get("updated", ""),
                 "done_on": m.get("done_on", ""), "reviewer": str(m.get("reviewer") or ""), "personal": self.is_personal(t),
                 "depends_on": [str(x) for x in (m.get("depends_on") or [])],
-                "estimate_min": int(m.get("estimate_min") or 0), "spent_sec": int(m.get("spent_sec") or 0)}
+                "estimate_min": int(m.get("estimate_min") or 0), "spent_sec": int(m.get("spent_sec") or 0),
+                "review_stage": str(m.get("review_stage") or ""), "review_rounds": int(m.get("review_rounds") or 0)}
 
     def _ask_json(self, a) -> dict:
         m = a.doc.meta
@@ -1780,6 +1786,8 @@ class App:
             pre = None
         if pre is not None and pre.kind == "start_project":
             return {"result": self._decide_start(pre.id, decision, by, note)}
+        if pre is not None and pre.kind == "project_delivery":
+            return {"result": self._decide_delivery(pre.id, decision, by, note)}
         return {"result": self.submit(self.rt.decide_ask(ask_id, decision, by=by, note=note, via="console"))}
 
     def reconcile_ask(self, b: dict, user: dict) -> dict:
@@ -1886,6 +1894,33 @@ class App:
             self.rt.ws.commit(f"{pre.id}: approved by {by}", author=by)
             return f"{pre.id} approved — {done}"
 
+    def _decide_delivery(self, ask_id: str, decision: str, by: str, note: str) -> str:
+        asks = self.rt.asks
+        with asks.decision_guard(ask_id):
+            pre = asks.get(ask_id)
+            if pre.status != "pending":
+                raise AskError(f"{pre.id} is already {pre.status}")
+            pid = str((pre.doc.meta.get("payload") or {}).get("project") or "")
+            asks.decide(pre.id, decision, by=by, note=note)
+            self.rt._audit("decision", by, decision, pre.id, {"project": pid, "note": note})
+            mgr = self.rt.cfg.monitor
+            if decision == "approved":
+                if pid in self.rt.cfg.projects:
+                    self.project_save({"id": pid, "status": "done"})
+                msg = f"✅ {by} accepted the delivery — the project is done."
+                out = f"{pre.id} approved — {pid} marked delivered"
+            else:
+                def fn(s):
+                    s.setdefault("replenished", {})[pid] = 0              # plan the follow-up work right away
+                    s.setdefault("delivery_feedback", {})[pid] = note
+                self.rt.ws.update_state(fn)
+                msg = f"↩️ {by} sent the delivery back: {note or 'more work needed'}. The planner adds the next tasks."
+                out = f"{pre.id} rejected — the planner will add follow-up work"
+            if mgr and self.hub and pid:
+                self.submit(self.hub.post(PROJECT_ROOM + pid, mgr.id, msg, kind="notice"), timeout=30)
+            self.rt.ws.commit(f"{pre.id}: {decision} by {by}", author=by)
+            return out
+
     def _activate_project(self, p: dict, by: str) -> str:
         from .project_setup import prepare_repo
         from .studio import SKILLS
@@ -1912,6 +1947,10 @@ class App:
         self.project_members(pid, members)
         lead = hired.get(p.get("lead", ""), p.get("lead", ""))
         self.project_save({"id": pid, "lead": lead if lead in members else "", "status": "active"})
+        raw = self.raw()                       # the owner approved the start: planner drafts become tasks directly
+        raw["projects"][pid]["auto_tasks"] = True
+        self.save_raw(raw)
+        self.load()
         steps.append(f"{len(members)} people on the project")
         if self.rt.sync_project_repo(pid):
             steps.append("brief committed to the repo's .foundry/")
@@ -1935,6 +1974,15 @@ class App:
                 plan = ProjectPlan(self.rt, pid)
                 self.submit(plan.generate("Draft the first milestone of tasks from the brief.", plan.signature()),
                             timeout=300)
+                if self.rt.cfg.projects.get(pid) and self.rt.cfg.projects[pid].auto_tasks:
+                    from .engine import accept_all
+                    p = self.rt.cfg.projects[pid]
+                    n = accept_all(self.rt, pid, by=p.lead or (self.rt.cfg.monitor.id if self.rt.cfg.monitor else ""))
+                    mgr = self.rt.cfg.monitor
+                    if mgr and self.hub and n:
+                        self.submit(self.hub.post(PROJECT_ROOM + pid, mgr.id,
+                                                  f"📋 The planner added {n} task(s) to the board.", kind="notice"),
+                                    timeout=30)
             except Exception as e:  # noqa: BLE001
                 mgr = self.rt.cfg.monitor
                 if mgr and self.hub:
@@ -2088,6 +2136,10 @@ class App:
             mon["daily_report"] = str(b["daily_report"])
         if "work_sessions" in b:
             mon["work_sessions"] = [x.strip() for x in b["work_sessions"] if x.strip()]
+        if "flow_minutes" in b:
+            mon["flow_minutes"] = int(b["flow_minutes"] or 0)
+        if "working_hours" in b:
+            mon["working_hours"] = " ".join(str(b["working_hours"] or "").split())
         if b.get("budget"):
             raw.setdefault("budget", {})["daily_tokens_per_agent"] = int(b["budget"])
         llm = raw.setdefault("llm", {})

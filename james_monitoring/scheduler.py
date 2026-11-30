@@ -34,6 +34,9 @@ def due_jobs(cfg, state: dict, at: datetime) -> list[str]:
         from .assistant import due_in
         if due_in(state, at):                                  # only when one is actually due
             jobs.append("reminders")
+    from .engine import flow_due
+    if flow_due(cfg, state, at):
+        jobs.append("flow")
     gh = getattr(cfg, "github", None)
     if gh is not None and gh.enabled:
         last = ran.get("github")
@@ -129,6 +132,8 @@ class Scheduler:
                         await self.rt.sync_github()
                     elif job == "checks":
                         await self.rt.run_checks()
+                    elif job == "flow":
+                        await self.rt.run_flow()
                     else:
                         raise ValueError("Unknown scheduled job")
                     record["status"] = "completed"
