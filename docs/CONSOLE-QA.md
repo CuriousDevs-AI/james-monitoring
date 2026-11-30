@@ -1,5 +1,8 @@
 # Owner controls: verification record
 
+> Historical record for the former single-file console. That console and its Node form checks have since been
+> removed; the console is now the React app in `web/`.
+
 The Secrets and execution-recovery controls reuse the existing console components; no new frontend
 dependency or external design-source upload is involved.
 
@@ -49,5 +52,5 @@ credential endpoint. No real credentials were entered or saved.
   zero approval requests and 1,474 reported billable tokens. No external messages or cloud documents were accessed.
 
 Before release, test the deployment's non-owner accounts and exercise the selected credential backend with
-owner-provisioned test credentials. HTTP regression tests cover the resource/plan role gates, including clients.
+owner-provisioned test credentials. HTTP regression tests cover the resource/plan role gates.
 Configured credentials are not evidence of a successful provider connection.

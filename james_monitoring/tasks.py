@@ -107,6 +107,7 @@ class TaskStore:
         self.owner_id = owner_id
         self._lock = threading.RLock()
         self._cache: dict[Path, tuple] = {}
+        self.on_change = None            # callback(task) after a task file changes (e.g. sync to the project repo)
 
     # -- read ----------------------------------------------------------------
     def all(self) -> list[Task]:
@@ -166,15 +167,39 @@ class TaskStore:
         return f"T-{(max(nums) + 1) if nums else 1:03d}"
 
     # -- write ---------------------------------------------------------------
+    def add_spent(self, task_id: str, seconds: float) -> None:
+        """Measured agent run time on a task (model turns + coding runs). Replaces estimates as work happens."""
+        from .fileio import path_lock
+        if seconds <= 0:
+            return
+        try:
+            t = self.get(task_id)
+        except TaskError:
+            return
+        with path_lock(t.path):
+            t = self.get(task_id)
+            t.doc.meta["spent_sec"] = int(t.doc.meta.get("spent_sec") or 0) + int(round(seconds))
+            atomic_write(t.path, t.doc.render())
+            self._cache.pop(t.path, None)
+        self._changed(t)
+
+    def _changed(self, task: Task) -> None:
+        if self.on_change:
+            try:
+                self.on_change(task)
+            except Exception:  # noqa: BLE001 — a sync hook never breaks task writes
+                pass
+
     def save(self, task: Task) -> None:
         task.doc.meta["updated"] = today(self.tz).isoformat()
         atomic_write(task.path, task.doc.render())
         self._cache.pop(task.path, None)
+        self._changed(task)
 
     def create(self, *, title: str, owner: str, created_by: str, priority: str = "P1",
                due: str | None = None, project: str = "", goal: str = "", done_means: list[str] | None = None,
                description: str = "", depends_on: list[str] | None = None, reviewer: str | None = None,
-               source_key: str = "") -> Task:
+               source_key: str = "", estimate_min: int = 0) -> Task:
         from .fileio import path_lock
         with self._lock, path_lock(self.dir / ".ids"):     # ids stay unique across processes (jm chat + jm run)
             if source_key:
@@ -204,6 +229,8 @@ class TaskStore:
             doc.sections = {s: "" for s in SECTIONS}
             if source_key:
                 doc.meta["source_key"] = source_key
+            if estimate_min and int(estimate_min) > 0:
+                doc.meta["estimate_min"] = min(int(estimate_min), 7 * 24 * 60)   # agent run time, not human time
             doc.sections["Goal"] = clean_text(description) or clean_text(title)
             doc.sections["Done means"] = "\n".join(f"- [ ] {clean_text(x)}" for x in (done_means or []) if clean_text(x))
             doc.add_line("Log", f"- {t0} — created by {created_by}, assigned to {owner}")

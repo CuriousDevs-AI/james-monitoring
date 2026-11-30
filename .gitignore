@@ -10,3 +10,6 @@ config.yaml
 !examples/config.yaml
 deploy/data/
 .superdesign/
+web/node_modules/
+web/*.tsbuildinfo
+web/node_modules/.tmp/

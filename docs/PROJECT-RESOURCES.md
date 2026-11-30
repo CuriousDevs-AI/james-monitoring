@@ -44,7 +44,7 @@ but this is not a comprehensive secret scanner: do not attach private signed lin
   git. Saves are atomic, revision-checked and committed. Archive/restore and detaching/replacing a file are
   recoverable from git history; they do not erase old content. Keep workspace repositories private as needed.
 - Owner/admin may manage resources and generate/accept drafts. Console members/viewers can read/download
-  resources; clients cannot. Project assignment chooses automatic AI context, not tenant/OS-level isolation.
+  resources. Project assignment chooses automatic AI context, not tenant/OS-level isolation.
 - Latest uncreated plan lives at `.jm/project-plans/<id>.json`, excluded from git but included by private runtime
   snapshots. A new generation replaces uncreated drafts. Back up both workspace git and runtime state off-machine.
   GitHub Projects mirrors created tasks only; it is not a resource/attachment or runtime backup.

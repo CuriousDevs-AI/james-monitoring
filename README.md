@@ -150,10 +150,10 @@ It runs as **one Python process** with no database. Everything lives in files an
 - **Permissions** per action at company, person, project and person-on-project level (most specific wins)
 - **Project settings**: a project's own model, rules and instructions, for everyone on it or per person
 - **Pause** the whole team, one person, or one project; waiting messages are answered on resume
-- **Departments** with heads, and **Clients** with a client-safe report and an optional read-only portal
+- **Departments** with heads
 - **Personal assistant**: a teammate who works only for you (private chat, personal tasks, reminders, morning brief)
 - **Agent Studio**: hire from 10 role templates, fill in a persona form, try the agent in a throwaway chat, then hire
-- **Sign-in links and roles** (admin, member, viewer, client), plus an **audit log** with CSV export
+- **Sign-in links and roles** (admin, member, viewer), plus an **audit log** with CSV export
 
 </td></tr>
 <tr><td valign="top">
@@ -190,8 +190,8 @@ It runs as **one Python process** with no database. Everything lives in files an
 | <img src="docs/screenshots/project-settings.png" alt="Project settings"> | <img src="docs/screenshots/studio.png" alt="Agent Studio"> |
 | **Approvals** | **Activity & health** |
 | <img src="docs/screenshots/approvals.png" alt="Approvals"> | <img src="docs/screenshots/health.png" alt="Audit log and system health"> |
-| **Settings** | **Client portal** (read only) |
-| <img src="docs/screenshots/settings.png" alt="Settings"> | <img src="docs/screenshots/portal.png" alt="Client portal"> |
+| **Settings** | |
+| <img src="docs/screenshots/settings.png" alt="Settings"> | |
 
 <details><summary>Dark theme</summary>
 
@@ -316,13 +316,11 @@ monitor:
 permissions: { post_group: yellow, run_code: red }     # green | yellow | red
 
 departments: { engineering: { name: Engineering, head: riya } }
-clients:     { globex: { name: Globex } }
 
 projects:
   api:
     name: Public API
     lead: riya
-    client: globex
     status: active                                      # active | paused | done
     instructions: "British spelling; nothing leaves without Maria."
     permissions: { write_file: red }                    # this project's rules
@@ -465,8 +463,8 @@ sequenceDiagram
 | Layer | Technology |
 |---|---|
 | Language | Python ≥ 3.10 (`asyncio` loop in a background thread) |
-| Web server | Standard library `ThreadingHTTPServer`: no framework, no build step |
-| Frontend | One file, [`templates/console.html`](james_monitoring/templates/console.html): vanilla JS, CSS design tokens, light and dark themes, Lucide icons inlined (works offline) |
+| Web server | Standard library `ThreadingHTTPServer`: no framework |
+| Frontend | React + TypeScript + Vite app in [`web/`](web/), built into `james_monitoring/web/` (shipped prebuilt, so users never need Node): light and dark themes, works offline |
 | Storage | git (workspace) + YAML (`config.yaml`) + JSONL (chat, audit) + JSON (runtime state). **No database** |
 | Telegram | `python-telegram-bot` ≥ 21 |
 | Slack | `slack_sdk` ≥ 3.27 (Socket Mode: no public URL needed) |
@@ -521,18 +519,17 @@ The link's key is sent as the `X-JM-Key` header, and the console removes it from
 compared in constant time. **Every API route declares the permission it needs** (`GET_PERMS` / `POST_PERMS` in
 [`server.py`](james_monitoring/server.py)); anything not listed is refused.
 
-| Permission | owner | admin | member | viewer | client |
-|---|:-:|:-:|:-:|:-:|:-:|
-| Read the workspace (board, rooms, reports…) | ✅ | ✅ | ✅ | ✅ | — |
-| Chat in All hands and project rooms | ✅ | ✅ | ✅ | — | — |
-| Read and write the founder's 1:1 rooms | ✅ | ✅ | — | — | — |
-| Create and move tasks | ✅ | ✅ | ✅ | — | — |
-| Accept, cut, send back, give feedback; approve and reject | ✅ | ✅ | — | — | — |
-| Settings, people, projects, models, Studio, memory, audit, health | ✅ | ✅ | — | — | — |
-| Sign-in links, reminders | ✅ | — | — | — | — |
-| Secret-store management and execution/scheduler recovery | ✅ | — | — | — | — |
-| The personal assistant (room, tasks, memory, requests) | ✅ | — | — | — | — |
-| Client portal (their projects only, read only) | — | — | — | — | ✅ |
+| Permission | owner | admin | member | viewer |
+|---|:-:|:-:|:-:|:-:|
+| Read the workspace (board, rooms, reports…) | ✅ | ✅ | ✅ | ✅ |
+| Chat in All hands and project rooms | ✅ | ✅ | ✅ | — |
+| Read and write the founder's 1:1 rooms | ✅ | ✅ | — | — |
+| Create and move tasks | ✅ | ✅ | ✅ | — |
+| Accept, cut, send back, give feedback; approve and reject | ✅ | ✅ | — | — |
+| Settings, people, projects, models, Studio, memory, audit, health | ✅ | ✅ | — | — |
+| Sign-in links, reminders | ✅ | — | — | — |
+| Secret-store management and execution/scheduler recovery | ✅ | — | — | — |
+| The personal assistant (room, tasks, memory, requests) | ✅ | — | — | — |
 
 Some rules are enforced beyond the role table:
 
@@ -540,7 +537,6 @@ Some rules are enforced beyond the role table:
 - Only the founder runs `/commands` or decides approvals from chat.
 - Signed-in teammates' messages are recorded under their names, and agents are told they're colleagues, not the
   founder.
-- The client report leaves out internal names, chat and costs.
 
 ### Agent permissions (what AI teammates may do on their own)
 
@@ -705,7 +701,7 @@ isn't versioned yet; use it at your own risk.
 
 | Route | Returns |
 |---|---|
-| `/api/state` [any] | company, you (`me`), people, projects, departments, clients, channels (a client gets only their portal info) |
+| `/api/state` [any] | company, you (`me`), people, projects, departments, channels |
 | `/api/dashboard` · `/api/pulse` [read] | the Overview · a cheap poll for unread, versions and "needs you" |
 | `/api/tasks` · `/api/task?id=` [read] | tasks you may see · one task with sections, dependencies and git history |
 | `/api/chat?room=&after=` · `/api/thread?room=&root=` · `/api/rooms` [read] | messages · a thread · rooms with their last message |
@@ -716,7 +712,6 @@ isn't versioned yet; use it at your own risk.
 | `/api/project/resources?id=&resource_id=` [read] | project resource metadata; optional single record includes its downloadable file |
 | `/api/project/plan?id=` [admin] | saved drafts, planner, selected model and context signature |
 | `/api/reports` · `/api/report?name=` · `/api/decisions` · `/api/budget` [read] | reports and decisions · token use |
-| `/api/clients` · `/api/client_report?id=` [read] | clients · the client-safe report |
 | `/api/models/health` [read] | the setup check shown when the console opens |
 | `/api/memory?id=` [admin] | memory entries |
 | `/api/settings` · `/api/project/settings?id=` [admin] | company settings · project settings with the effective value per person |
@@ -727,7 +722,6 @@ isn't versioned yet; use it at your own risk.
 | `/api/users` · `/api/reminders` [owner] | sign-in links · reminders |
 | `/api/secrets` [owner] | credential-store metadata/status, never values |
 | `/api/executions` · `/api/schedule/runs` [owner] | unresolved approval attempts · scheduled-run history |
-| `/api/portal` [client] | the client's projects and report |
 
 </details>
 
@@ -748,7 +742,7 @@ isn't versioned yet; use it at your own risk.
 | `/api/project/plan/generate` · `/api/project/plan/accept` [admin] | explicit model consent + context signature → drafts; human-reviewed draft → task |
 | `/api/member` · `/api/add` · `/api/remove` · `/api/memory` [admin] | profiles · people (removal hands open tasks to the manager) · memory edits |
 | `/api/studio/try` · `/api/studio/hire` [admin] | a trial chat (nothing saved) · hire |
-| `/api/departments` · `/api/clients` [admin] | save or delete |
+| `/api/departments` [admin] | save or delete |
 | `/api/settings` · `/api/decisions` · `/api/pause` · `/api/work` · `/api/report/run` · `/api/restart` [admin] | company operations |
 | `/api/models/assign` · `/api/models/default` · `/api/models/sessions/reset` · `/api/test_model` · `/api/model_check` [admin] | models |
 | `/api/model_login` · `/api/model_login/input` · `/api/model_login/cancel` · `/api/model_key` · `/api/connections/*` [admin] | log in to a CLI from the console · save an API key |
@@ -768,9 +762,8 @@ james-monitoring/
 ├── james_monitoring/
 │   ├── cli.py            # `jm` command-line entry point
 │   ├── server.py         # console HTTP server, JSON API, roles & per-route permissions
-│   ├── templates/
-│   │   ├── console.html  # the whole web console (single file, no build)
-│   │   └── charter.md · persona.md · manager.md   # starter files for a new team
+│   ├── templates/        # charter.md · persona.md · manager.md — starter files for a new team
+│   ├── web/              # the built web console (generated from web/ by `npm run build`)
 │   ├── runtime.py        # dispatch, prompts, actions, permissions, sessions, queue, work sessions
 │   ├── hub.py            # rooms: record → mirror → route; threads; the runtime's bus
 │   ├── router.py         # who answers: @name · @all · @department · lead · manager
@@ -790,7 +783,8 @@ james-monitoring/
 │   ├── executor.py       # coding agent on a branch / worktree; merge after approval
 │   ├── setup.py · ui.py · skills.py · commands.py · util.py
 │   └── llm/              # claude_code · codex_cli · opencode · anthropic · openai · fake
-├── tests/                # pytest + Node form checks; fake transports, model CLIs and gh
+├── web/                  # console source (React + TypeScript + Vite)
+├── tests/                # pytest; fake transports, model CLIs and gh
 ├── docs/                 # ARCHITECTURE · SETUP · SLACK · GITHUB · screenshots/
 ├── deploy/               # Dockerfile · docker-compose.yml · systemd unit
 ├── examples/config.yaml  # fully commented configuration
@@ -828,7 +822,6 @@ pip install -e ".[dev]"
 pytest -q                     # simulated providers; local HTTP fixtures need loopback access
 ```
 
-Install Node.js to run the form checks included by the pytest wrapper; they are skipped if Node is unavailable.
 The suite does not require live provider credentials or prove production connectivity.
 
 The tests cover:
@@ -901,7 +894,7 @@ Contributions are welcome.
    - comments that explain *why*;
    - user-facing text in plain, first-person language;
    - no new runtime dependency without discussion;
-   - the console stays a single file with no build step.
+   - console changes go in `web/`; rebuild with `cd web && npm run build` and commit `james_monitoring/web/`.
 5. **Open a pull request** describing the change and how you verified it.
 
 For the design, start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Note that `config.yaml`, `.env` and

@@ -186,9 +186,6 @@ async def test_task_dm_gets_project_resource_context(rt):
 def test_project_http_permissions_consent_and_audit(app, http):
     viewer = http('/api/users', {'action': 'add', 'name': 'Reader', 'role': 'viewer'})[1]['key']
     admin = http('/api/users', {'action': 'add', 'name': 'Planner', 'role': 'admin'})[1]['key']
-    app.clients_save({'name': 'Example', 'projects': ['site']})
-    client = http('/api/users', {'action': 'add', 'name': 'Client', 'role': 'client', 'client': 'example'})[1]['key']
-    assert http('/api/project/resources?id=site', key=client)[0] == 403
     secret = 'sensitive-context-not-for-audit'
     body = dict(id='site', title='Scope', notes=secret, filename='scope.txt', data=base64.b64encode(b'attachment').decode())
     assert http('/api/project/resources', body, key=viewer)[0] == 403

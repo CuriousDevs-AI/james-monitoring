@@ -52,11 +52,12 @@ implies automatic paid-to-free fallback, a complete credential sandbox or exactl
 | `commands.py` | Owner commands, shared by Telegram and `jm chat` |
 | `llm/` | `claude-code`, `codex-cli`, `opencode`, `anthropic`, `openai` (OpenAI-compatible endpoints) and `fake`; model selection per company/person/project, not automatic failover |
 | `setup.py` | `jm init` wizard, `jm add-member`, persona import |
-| `users.py` | Sign-in links and roles (owner, admin, member, viewer, client); only SHA-256 hashes of the keys are stored |
+| `users.py` | Sign-in links and roles (owner, admin, member, viewer); only SHA-256 hashes of the keys are stored |
 | `audit.py` | The audit log in the team repo (`audit/YYYY-MM.jsonl`): console actions per person, decisions from every channel, agent actions, model failures, stuck turns. Secrets never written |
 | `search.py` | Full-text search over every room, task, document and memory entry — only what the viewer may see |
 | `assistant.py` | Personal assistant mode: reminders (`remind` action), the morning brief |
 | `studio.py` | Agent Studio: role templates, skills, the persona form (and back) |
+| `tools/browser.py` | Isolated browser: one Playwright profile/process per integration under `.jm/browser/`, domain allowlist, owner-only login, audited and screenshotted steps ([BROWSER.md](BROWSER.md)) |
 
 ## The action protocol
 
@@ -64,6 +65,8 @@ Every model reply is one JSON object: `{"reply": "...", "actions": [...]}`. The 
 each action:
 
 `create_task` · `update_task` · `write_file` (docs/ only) · `read_file` (docs, tasks, reports, team, asks, decisions; up to 2 read rounds) · `ask_permission` · `remember` · `message_agent` · `notify_owner` · `post_group` · `post_room` · `run_code` · `remind` (the personal assistant only)
+· `browser_open` · `browser_read` · `browser_click` · `browser_type` · `browser_submit` (isolated browser, only when
+integrations are configured; see [BROWSER.md](BROWSER.md))
 
 Each action is normalised (wrong types fixed where possible) and applied on its own: one bad action is reported
 (⚠️) and the rest still run. If any failed, the agent can receive **one repair round** with the exact results,
@@ -176,7 +179,6 @@ Settings → Sign-in links; each has a role:
 | admin | everything except making sign-in links (settings, people, models, approvals) |
 | member | read; talk in All hands and project rooms; create and move tasks (not accept or cut) |
 | viewer | read only |
-| client | only the client portal: their projects' progress and a client-safe report |
 
 Every API route declares the permission it needs (`GET_PERMS` / `POST_PERMS` in `server.py`); anything else is
 refused. Messages from signed-in people are recorded as them, and agents are told they're a colleague, not the
@@ -187,9 +189,7 @@ Private by design: the founder's 1:1 rooms (admins can see them), and everything
 teammates' `message_agent`.
 
 **Departments** (`departments:`, `team[].department`) group people with a head; `@engineering` reaches a whole
-department in All hands; the report has a section per department. **Clients** (`clients:`, `projects.<id>.client`)
-get a report built from the files (only their projects, no internal names, no chat) and, if you want, a portal
-login.
+department in All hands; the report has a section per department.
 
 ## Project settings
 
@@ -201,7 +201,7 @@ projects:
   website:
     llm: {provider: opencode, model: zai/glm-4.6}      # everyone on this project
     permissions: {write_file: red}                      # the project's rules
-    instructions: "Client is Globex. British spelling."
+    instructions: "British spelling."
     agents:
       riya: {role: Tech reviewer, instructions: "Review every PR within a day.",
              llm: {provider: claude-code}, permissions: {write_file: green}}
