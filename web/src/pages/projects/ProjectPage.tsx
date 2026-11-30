@@ -14,7 +14,7 @@ import {
 import { ChatPanel } from '@/pages/chat/ChatPanel'
 import { Board } from '@/pages/tasks/Board'
 import {
-  Banner, Facepile, P_STATUS_LABEL, P_STATUS_TONE, PERSON_TONE, pctOf, Progress, ProjectMark, errMsg, type Client, type ProjectDetail,
+  Banner, Facepile, P_STATUS_LABEL, P_STATUS_TONE, PERSON_TONE, pctOf, Progress, ProjectMark, errMsg, type ProjectDetail,
 } from './shared'
 import { ResourcesTab } from './ResourcesTab'
 import { PlanTab } from './PlanTab'
@@ -27,7 +27,7 @@ const ALL_TABS: Tab[] = ['overview', 'chat', 'board', 'resources', 'plan', 'team
 
 export default function ProjectPage() {
   const { id = '', tab: rawTab } = useParams()
-  const { state, can, name } = useSession()
+  const { can, name } = useSession()
   const ui = useUI()
   const nav = useNavigate()
   const qc = useQueryClient()
@@ -54,7 +54,6 @@ export default function ProjectPage() {
   const status = p.status || 'active'
   const paused = status === 'paused'
   const pct = pctOf(p.counts)
-  const clientName = p.client ? (((state.clients ?? []) as Client[]).find(c => c.id === p.client)?.name ?? p.client) : ''
   const home = p.home ? p.home[0].toUpperCase() + p.home.slice(1) : 'console only'
 
   const tabs: { value: Tab; label: ReactNode; count?: number }[] = [
@@ -79,11 +78,6 @@ export default function ProjectPage() {
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-[22px] font-semibold tracking-tight">{p.name}</h1>
             <Badge tone={P_STATUS_TONE[status]} dot>{P_STATUS_LABEL[status] ?? status}</Badge>
-            {clientName && (
-              <button onClick={() => nav('/clients')} className="rounded-full focus-visible:outline-2 focus-visible:outline-accent">
-                <Badge tone="info">for {clientName}</Badge>
-              </button>
-            )}
             <Badge>room on {home}</Badge>
           </div>
           <p className={cx('mt-1 max-w-3xl text-[13.5px]', p.description ? 'text-muted' : 'text-faint')}>

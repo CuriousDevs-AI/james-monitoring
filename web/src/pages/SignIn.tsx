@@ -80,7 +80,7 @@ export default function SignIn({ onSignedIn }: { onSignedIn: (key: string) => vo
           </form>
           <div className="mt-8 border border-dashed border-line p-4 text-[12.5px] text-muted">
             <p className="font-medium text-ink">Lost your link?</p>
-            <p className="mt-1">The owner's link is printed each time <code className="font-mono text-[12px]">jm run</code> starts. Teammates and clients get theirs from the owner in <span className="text-ink">Settings → Access</span>.</p>
+            <p className="mt-1">The owner's link is printed each time <code className="font-mono text-[12px]">jm run</code> starts. Teammates get theirs from the owner in <span className="text-ink">Settings → Access</span>.</p>
           </div>
         </div>
         <p className="text-center text-[11.5px] text-muted">Your key is kept only in this browser.</p>

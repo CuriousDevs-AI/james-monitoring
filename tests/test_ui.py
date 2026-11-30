@@ -87,7 +87,6 @@ def test_console_http_requires_key_and_serves_page(tmp_path):
     hdr = {"X-JM-Key": "secret", "Content-Type": "application/json"}
     try:
         assert '<div id="root">' in urllib.request.urlopen(base + "/").read().decode()       # new console
-        assert "Set up your company" in urllib.request.urlopen(base + "/classic").read().decode()
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(base + "/api/state")
         assert e.value.code == 403

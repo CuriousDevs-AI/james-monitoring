@@ -12,13 +12,11 @@ import ProjectsPage from '@/pages/projects/ProjectsPage'
 import ProjectPage from '@/pages/projects/ProjectPage'
 import PeoplePage from '@/pages/people/PeoplePage'
 import StudioPage from '@/pages/studio/StudioPage'
-import ClientsPage from '@/pages/clients/ClientsPage'
 import ApprovalsPage from '@/pages/approvals/ApprovalsPage'
 import ReportsPage from '@/pages/reports/ReportsPage'
 import ActivityPage from '@/pages/activity/ActivityPage'
 import SettingsPage from '@/pages/settings/SettingsPage'
 import SetupPage from '@/pages/setup/SetupPage'
-import PortalPage from '@/pages/portal/PortalPage'
 
 export default function App() {
   const { key, setKey } = useBootKey()
@@ -26,7 +24,6 @@ export default function App() {
   return (
     <SessionProvider key={key} onSignedOut={() => setKey('')} fallback={<Loading />}>
       {s => s.state.setup_needed ? <SetupPage />
-        : s.state.me?.role === 'client' ? <PortalPage />
         : <UIProvider><Routes /></UIProvider>}
     </SessionProvider>
   )
@@ -43,7 +40,6 @@ function Routes() {
       { path: 'projects/:id/:tab?', element: <ProjectPage /> },
       { path: 'people', element: <PeoplePage /> },
       { path: 'studio', element: <StudioPage /> },
-      { path: 'clients', element: <ClientsPage /> },
       { path: 'approvals', element: <ApprovalsPage /> },
       { path: 'reports', element: <ReportsPage /> },
       { path: 'activity', element: <ActivityPage /> },

@@ -1,5 +1,5 @@
 """The workforce platform features: search, memory editor, audit log, roles and sign-in links, threads, task
-reassign/dependencies, the personal assistant, departments, clients, notifications, health, Agent Studio, retries."""
+reassign/dependencies, the personal assistant, departments, notifications, health, Agent Studio, retries."""
 import asyncio
 import json
 import threading
@@ -74,7 +74,7 @@ def test_search_everything_and_only_what_you_may_see(app):
     assert r["tasks"][0]["id"] == t["id"]
     assert r["docs"][0]["path"] == "docs/site/pelican.md"
     assert r["memory"][0]["member"] == "sam"
-    viewer = {"id": "v", "name": "Vic", "role": "viewer", "client": ""}
+    viewer = {"id": "v", "name": "Vic", "role": "viewer"}
     r2 = app.search("pelican", viewer)                     # the founder's 1:1s and memory aren't for viewers
     assert not any(m["room"] == "riya" for m in r2["messages"]) and not r2["memory"] and r2["tasks"]
     assert app.search("p")["tasks"] == []                  # too short: nothing
@@ -166,21 +166,22 @@ def test_private_assistant_room_is_the_founders_alone(app, http):
     assert http("/api/chat?room=sam")[0] == 200                      # the founder
 
 
-def test_client_portal_sees_only_its_projects(app, http):
-    app.clients_save({"name": "Globex", "contact": "hank@globex.test", "projects": ["site"]})
-    app.project_save({"name": "Internal tools"})
-    app.task_create({"title": "Launch page", "owner": "riya", "project": "site", "notify": False})
-    t2 = app.task_create({"title": "Payroll script", "owner": "riya", "project": "internal_tools", "notify": False})
-    app.rt.tasks.set_status(t2["id"], "blocked", by="riya", blocked_on="Maria — payroll export")
-    key = http("/api/users", {"action": "add", "name": "Hank", "role": "client", "client": "globex"})[1]["key"]
-    st, s = http("/api/state", key=key)
-    assert s["me"]["role"] == "client" and s["client"]["name"] == "Globex" and "members" not in s
-    st, p = http("/api/portal", key=key)
-    assert [x["id"] for x in p["projects"]] == ["site"] and "Launch page" in p["report"]
-    assert "Payroll" not in json.dumps(p) and "Riya" not in p["report"]
-    for path in ("/api/dashboard", "/api/tasks", "/api/chat?room=team", "/api/project?id=internal_tools"):
-        assert http(path, key=key)[0] == 403, path
-    assert http("/api/client_report?id=globex", key=key)[0] == 403        # the portal carries it
+def test_removed_clients_feature_in_old_config_is_ignored(app, http, caplog):
+    raw = app.raw()
+    raw["clients"] = {"globex": {"name": "Globex"}}
+    raw["projects"]["site"]["client"] = "globex"
+    raw.setdefault("users", []).append({"id": "hank", "name": "Hank", "role": "client", "client": "globex",
+                                        "key_sha256": "0" * 64})
+    app.save_raw(raw)
+    with caplog.at_level("WARNING"):
+        app.load()
+    assert app.ready and "hank" not in [u.id for u in app.rt.cfg.users]
+    assert "removed `client` role" in caplog.text
+    st, s = http("/api/state")
+    assert st == 200 and "clients" not in s and "client" not in s["projects"][0]
+    for path in ("/api/clients", "/api/portal", "/api/client_report?id=globex"):
+        assert http(path)[0] == 404, path
+    assert http("/api/users", {"action": "add", "name": "Hank", "role": "client"})[0] == 400
 
 
 # -- threads --------------------------------------------------------------------------------------------
@@ -260,7 +261,7 @@ def test_personal_assistant_reminders_brief_and_privacy(app):
     # personal tasks: private, not in the company report or @all
     t = app.task_create({"title": "Renew passport", "owner": "ada", "notify": False})
     assert t["personal"]
-    viewer = {"id": "v", "name": "V", "role": "viewer", "client": ""}
+    viewer = {"id": "v", "name": "V", "role": "viewer"}
     assert not app.can_see_task(viewer, rt.tasks.get(t["id"]))
     from james_monitoring.router import mentions
     assert "ada" not in mentions("@all status", rt.cfg)[1]
@@ -273,7 +274,7 @@ def test_personal_assistant_reminders_brief_and_privacy(app):
                             for m in app.chat.since("ada", -1)))
 
 
-# -- departments and clients ------------------------------------------------------------------------------
+# -- departments ------------------------------------------------------------------------------
 def test_departments_route_mentions_and_show_in_report(app):
     app.departments_save({"name": "Engineering", "head": "riya", "members": ["riya"]})
     rt = app.rt
@@ -286,18 +287,6 @@ def test_departments_route_mentions_and_show_in_report(app):
     assert "## Departments" in rep and "Engineering (Riya)" in rep
     app.departments_save({"id": "engineering", "action": "delete"})
     assert app.rt.cfg.member("riya").department == ""
-
-
-def test_client_report_is_client_safe(app):
-    app.clients_save({"name": "Globex", "projects": ["site"]})
-    t = app.task_create({"title": "Launch page", "owner": "riya", "project": "site", "notify": False})
-    app.rt.tasks.set_status(t["id"], "blocked", by="riya", blocked_on="Maria — copy for the hero")
-    rep = app.client_report("globex")["text"]
-    assert "Launch page" in rep and "Waiting on something" in rep and "Maria" not in rep and "Riya" not in rep
-    assert app.clients()[0]["projects"][0]["id"] == "site"
-    with pytest.raises(ValueError, match="sign-in links"):
-        app.users_save({"action": "add", "name": "Hank", "role": "client", "client": "globex"})
-        app.clients_save({"id": "globex", "action": "delete"})
 
 
 # -- notifications, health, studio, retries ------------------------------------------------------------------

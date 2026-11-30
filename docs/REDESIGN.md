@@ -90,8 +90,7 @@ Order (updated 2026-11-30 at the owner's request): **M7 new console first** — 
 sign-in to every screen — with M4 (isolated browser) in parallel; then M1, M2, M3, M5, M6.
 
 M7 approach: React + TypeScript + Vite app in `web/`, built into `james_monitoring/web/` (committed, shipped in
-the package, so users never need Node). Served at `/`; the old console stays at `/classic` until every screen
-is replaced, then it is removed. Same API and key auth — no backend behaviour changes in M7 except a real
+the package, so users never need Node). Served at `/`; the old single-file console has been removed. Same API and key auth — no backend behaviour changes in M7 except a real
 sign-in page (key/link entry, remembered per browser) instead of only `?k=` in the URL.
 
 ## 6. Boundaries (stated plainly)

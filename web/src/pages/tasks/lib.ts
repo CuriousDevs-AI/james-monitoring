@@ -8,7 +8,6 @@ export interface BoardFilters {
   q?: string
   /** "P0" | "P1" | "P2" | "late" */
   priority?: string
-  client?: string
   department?: string
   showCut?: boolean
   showPersonal?: boolean
@@ -42,11 +41,10 @@ export function humanize(text: string, state: State): string {
 }
 
 /** Applies the board filters exactly like the old console. */
-export function filterTasks(tasks: Task[], f: BoardFilters, ctx: { projectClient: (id: string) => string; dept: (id: string) => string; name: (id: string) => string }) {
+export function filterTasks(tasks: Task[], f: BoardFilters, ctx: { dept: (id: string) => string; name: (id: string) => string }) {
   const needle = (f.q ?? '').toLowerCase().trim()
   return tasks.filter(t =>
     (f.showPersonal || !t.personal)
-    && (!f.client || ctx.projectClient(t.project) === f.client)
     && (!f.department || ctx.dept(t.owner) === f.department)
     && (!f.project || (f.project === '-' ? !t.project : t.project === f.project))
     && (!f.owner || t.owner === f.owner)

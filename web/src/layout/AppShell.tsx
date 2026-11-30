@@ -1,5 +1,5 @@
 import {
-  Activity, BarChart3, Bell, Briefcase, CheckSquare, FolderKanban, LayoutDashboard, LogOut, Menu, MessagesSquare,
+  Activity, BarChart3, Bell, CheckSquare, FolderKanban, LayoutDashboard, LogOut, Menu, MessagesSquare,
   Pause, Play, Plus, Search, Settings, ShieldCheck, Sparkles, Users, WifiOff,
 } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
@@ -23,7 +23,6 @@ const NAV: { group: string; items: NavItem[] }[] = [
   { group: 'Company', items: [
     { to: '/people', label: 'People', icon: <Users /> },
     { to: '/studio', label: 'Agent Studio', icon: <Sparkles />, perm: 'admin' },
-    { to: '/clients', label: 'Clients', icon: <Briefcase /> },
     { to: '/approvals', label: 'Approvals', icon: <ShieldCheck />, count: 'asks' },
     { to: '/reports', label: 'Reports', icon: <BarChart3 /> },
   ] },
@@ -160,7 +159,7 @@ export default function AppShell() {
 
 const TITLES: Record<string, string> = {
   overview: 'Overview', chat: 'Chat', tasks: 'Tasks', projects: 'Projects', people: 'People', studio: 'Agent Studio',
-  clients: 'Clients', approvals: 'Approvals', reports: 'Reports', activity: 'Activity & health', settings: 'Settings',
+  approvals: 'Approvals', reports: 'Reports', activity: 'Activity & health', settings: 'Settings',
 }
 function Crumb({ path }: { path: string }) {
   const { state } = useSession()

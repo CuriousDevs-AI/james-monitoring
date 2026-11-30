@@ -30,7 +30,6 @@ export function Board(props: { project?: string; owner?: string; q?: string } & 
 
   const projects = state.projects ?? []
   const shown = filterTasks(q.data ?? [], props, {
-    projectClient: id => String(projects.find(p => p.id === id)?.client ?? ''),
     dept: id => String(state.members?.find(m => m.id === id)?.department ?? ''),
     name,
   })

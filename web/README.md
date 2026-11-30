@@ -19,5 +19,3 @@ Open the dev server with `?k=<console key>` once; the key is kept in this browse
 - `src/lib/` — API client, session (state, pulse polling, permissions), formatting.
 - `src/layout/` — app shell and global overlays (toasts, ⌘K, notifications, new task, task drawer).
 - `src/pages/` — one folder per screen.
-
-The previous single-file console is still served at `/classic` until the new one has been verified screen by screen.

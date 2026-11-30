@@ -8,7 +8,6 @@ const ROLE_PERMS: Record<Me['role'], Perm[]> = {
   admin: ['read', 'chat', 'task', 'approve', 'admin'],
   member: ['read', 'chat', 'task'],
   viewer: ['read'],
-  client: [],
 }
 
 export interface Pulse {
@@ -57,7 +56,7 @@ export function SessionProvider({ children, onSignedOut, fallback }:
 
   // One cheap poll drives every live surface: counts, "needs you", and invalidation when the server changes.
   useEffect(() => {
-    if (!stateQ.data || stateQ.data.setup_needed || stateQ.data.me?.role === 'client') return
+    if (!stateQ.data || stateQ.data.setup_needed) return
     let alive = true
     const tick = async () => {
       if (document.hidden && lastVersion.current !== undefined) return

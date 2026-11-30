@@ -7,7 +7,7 @@ import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
 import { Avatar, Badge, Button, Card, cx, Drawer, Empty, Field, Input, PageHeader, Select, Textarea } from '@/components/ui'
 import {
-  EMPTY_COUNTS, Facepile, P_STATUS_LABEL, P_STATUS_TONE, pctOf, Progress, ProjectMark, errMsg, type Client, type ProjectRow,
+  EMPTY_COUNTS, Facepile, P_STATUS_LABEL, P_STATUS_TONE, pctOf, Progress, ProjectMark, errMsg, type ProjectRow,
 } from './shared'
 
 const GROUPS = ['active', 'paused', 'done'] as const
@@ -114,12 +114,10 @@ function NewProjectDrawer({ open, onClose, onCreated }: { open: boolean; onClose
   const [brief, setBrief] = useState('')
   const [picked, setPicked] = useState<string[]>([])
   const [lead, setLead] = useState('')
-  const [client, setClient] = useState('')
   const [error, setError] = useState('')
   const people = (state.members ?? []).filter(m => !m.assistant)
-  const clients = (state.clients ?? []) as Client[]
 
-  const reset = () => { setName(''); setBrief(''); setPicked([]); setLead(''); setClient(''); setError('') }
+  const reset = () => { setName(''); setBrief(''); setPicked([]); setLead(''); setError('') }
   const close = () => { reset(); onClose() }
   const toggle = (id: string) => {
     const next = picked.includes(id) ? picked.filter(x => x !== id) : [...picked, id]
@@ -128,7 +126,7 @@ function NewProjectDrawer({ open, onClose, onCreated }: { open: boolean; onClose
   }
 
   const create = useMutation({
-    mutationFn: () => api.post<{ id: string }>('/api/projects', { name: name.trim(), description: brief, lead, client, members: picked }),
+    mutationFn: () => api.post<{ id: string }>('/api/projects', { name: name.trim(), description: brief, lead, members: picked }),
     onSuccess: r => { ui.toast('Project created'); qc.invalidateQueries(); reset(); onCreated(r.id) },
     onError: e => setError(errMsg(e)),
   })
@@ -166,20 +164,12 @@ function NewProjectDrawer({ open, onClose, onCreated }: { open: boolean; onClose
             </div>
           )}
         </div>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Lead" hint={picked.length ? undefined : 'Pick people first'}>
-            <Select value={lead} onChange={e => setLead(e.target.value)}>
-              <option value="">No lead (the manager answers)</option>
-              {people.filter(m => picked.includes(m.id)).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
-            </Select>
-          </Field>
-          <Field label="Client">
-            <Select value={client} onChange={e => setClient(e.target.value)}>
-              <option value="">Internal (no client)</option>
-              {clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </Select>
-          </Field>
-        </div>
+        <Field label="Lead" hint={picked.length ? undefined : 'Pick people first'}>
+          <Select value={lead} onChange={e => setLead(e.target.value)}>
+            <option value="">No lead (the manager answers)</option>
+            {people.filter(m => picked.includes(m.id)).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
+          </Select>
+        </Field>
         {error && name.trim() && <p className="text-[13px] text-bad" role="alert">{error}</p>}
         <p className="text-[12px] text-muted">It gets its own room, board and team.</p>
       </form>

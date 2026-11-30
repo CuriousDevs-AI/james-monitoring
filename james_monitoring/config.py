@@ -1,6 +1,7 @@
 """Configuration: config.yaml (references) + environment/.env or opt-in native Keychain credentials."""
 from __future__ import annotations
 
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -10,6 +11,8 @@ from typing import Any
 import yaml
 
 from .secret_store import SecretStore, SecretStoreError
+
+log = logging.getLogger(__name__)
 
 
 class ConfigError(Exception):
@@ -50,15 +53,7 @@ class Department:
     head: str = ""                 # member id
 
 
-@dataclass
-class Client:
-    id: str
-    name: str
-    contact: str = ""              # who to talk to there (free text: name, email)
-    notes: str = ""
-
-
-USER_ROLES = ("admin", "member", "viewer", "client")
+USER_ROLES = ("admin", "member", "viewer")
 
 
 @dataclass
@@ -66,9 +61,8 @@ class User:
     """A human who signs in to the console with their own link (the founder uses the console key)."""
     id: str
     name: str
-    role: str                      # admin | member | viewer | client
+    role: str                      # admin | member | viewer
     key_sha256: str = ""           # only the hash is stored; the link is shown once
-    client: str = ""               # for role client: the client whose projects they see
 
 
 @dataclass
@@ -92,7 +86,6 @@ class Project:
     status: str = "active"         # active | paused | done
     telegram_chat_id: int = 0      # optional Telegram group for this project's room
     channel: str = ""              # telegram | slack | console — where this project's room lives ("" = company default)
-    client: str = ""               # client id this project is for (optional)
     llm: "LLMConfig | None" = None   # the project's model for everyone on it (overrides their own and the company's)
     permissions: dict[str, str] = field(default_factory=dict)   # the project's rules (override person and company)
     instructions: str = ""         # read by everyone working on this project
@@ -232,7 +225,6 @@ class Config:
     mirror_owner: bool = True      # show the owner's messages in every channel (console ↔ Telegram ↔ Slack)
     default_channel_raw: str = ""  # telegram | slack | console — where All hands and the 1:1s live
     departments: dict[str, Department] = field(default_factory=dict)
-    clients: dict[str, Client] = field(default_factory=dict)
     users: list[User] = field(default_factory=list)
     daily_brief: str = "08:30"     # the personal assistant's morning brief (if there is an assistant)
     model_routes: dict[str, LLMConfig] = field(default_factory=dict)
@@ -473,7 +465,7 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
                                      status=str(p.get("status") or "active"),
                                      telegram_chat_id=int(p.get("telegram_chat_id") or 0),
                                      channel=str(p.get("channel") or "").lower(),
-                                     client=str(p.get("client") or ""), llm=llm_or_none(p.get("llm")),
+                                     llm=llm_or_none(p.get("llm")),
                                      permissions=_levels(p.get("permissions"), f"projects.{pid}.permissions"),
                                      instructions=str(p.get("instructions") or ""), agents=agents)
 
@@ -527,28 +519,22 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
                               f"{', '.join(departments) or 'none'})")
         if m.assistant and m.monitor:
             raise ConfigError(f"config: {m.id} can't be both the manager and the personal assistant")
-    clients = {}
-    for cid, c in (raw.get("clients") or {}).items():
-        c = c or {}
-        clients[str(cid)] = Client(id=str(cid), name=str(c.get("name") or cid), contact=str(c.get("contact") or ""),
-                                   notes=str(c.get("notes") or ""))
-    for p in projects.values():
-        if p.client and p.client not in clients:
-            raise ConfigError(f"config: project {p.id}'s client `{p.client}` doesn't exist")
+    # `clients:`, a project's `client:` and client sign-in links were a removed feature: older files may still
+    # have them, so they are ignored (client users are dropped — their links stop working).
     users, uids = [], set()
     for u in raw.get("users") or []:
         uid = str(u.get("id") or "").strip().lower()
         role = str(u.get("role") or "viewer").lower()
         if not uid or uid in uids or uid in seen or uid in RESERVED_IDS or uid == owner_key:
             raise ConfigError(f"config: users: `{uid}` is missing, a duplicate, a team member's id or reserved")
+        if role == "client":
+            log.warning("config: users.%s has the removed `client` role — ignoring that sign-in link", uid)
+            continue
         if role not in USER_ROLES:
             raise ConfigError(f"config: users.{uid}.role must be one of {', '.join(USER_ROLES)}")
-        client = str(u.get("client") or "")
-        if role == "client" and client not in clients:
-            raise ConfigError(f"config: users.{uid} is a client user but client `{client}` doesn't exist")
         uids.add(uid)
         users.append(User(id=uid, name=str(u.get("name") or uid), role=role,
-                          key_sha256=str(u.get("key_sha256") or ""), client=client))
+                          key_sha256=str(u.get("key_sha256") or "")))
     brief = hhmm(_get(raw, "monitor.daily_brief", "08:30"), "monitor.daily_brief")
     cfg = Config(
         company=str(raw.get("company") or "My Company"),
@@ -587,7 +573,6 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         mirror_owner=bool(_get(raw, "sync.mirror_owner", True)),
         default_channel_raw=str(_get(raw, "sync.channel", "") or "").lower(),
         departments=departments,
-        clients=clients,
         users=users,
         daily_brief=brief,
         secret_store=secret_store,

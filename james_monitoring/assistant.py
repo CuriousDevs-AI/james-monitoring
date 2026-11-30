@@ -1,6 +1,6 @@
 """Personal assistant mode: one teammate (`assistant: true`) who works for the founder personally.
 
-- Private: its 1:1 room and its tasks (personal tasks) are the founder's alone — no teammate, admin or client sees
+- Private: its 1:1 room and its tasks (personal tasks) are the founder's alone — no teammate or admin sees
   them, and they stay out of the company board, report and @all.
 - Reminders: the assistant (or the founder in Settings) sets them; they arrive in the assistant's chat, and on the
   phone through whatever channel that room lives on.

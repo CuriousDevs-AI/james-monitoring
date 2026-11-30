@@ -24,10 +24,9 @@ export default function TasksPage() {
     return () => window.clearTimeout(t)
   }, [search])
 
-  const clients = (state.clients as Named[] | undefined) ?? []
   const departments = (state.departments as Named[] | undefined) ?? []
   const hasPersonal = !!tasks.data?.some(t => t.personal)
-  const active = !!(f.project || f.owner || f.priority || f.client || f.department || search)
+  const active = !!(f.project || f.owner || f.priority || f.department || search)
 
   return (
     <div className="mx-auto max-w-[1400px] px-4 py-7 sm:px-8">
@@ -57,12 +56,6 @@ export default function TasksPage() {
           <option value="P2">P2</option>
           <option value="late">Overdue only</option>
         </Select>
-        {clients.length > 0 && (
-          <Select aria-label="Client" className="w-[calc(50%-4px)] sm:w-36" value={f.client ?? ''} onChange={e => set({ client: e.target.value })}>
-            <option value="">Any client</option>
-            {clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-          </Select>
-        )}
         {departments.length > 0 && (
           <Select aria-label="Department" className="w-[calc(50%-4px)] sm:w-40" value={f.department ?? ''} onChange={e => set({ department: e.target.value })}>
             <option value="">All departments</option>

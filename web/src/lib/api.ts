@@ -71,12 +71,12 @@ export const api = {
 }
 
 /* ---------- Shared types (only the fields the UI reads) ---------- */
-export interface Me { id: string; name: string; role: 'owner' | 'admin' | 'member' | 'viewer' | 'client' }
+export interface Me { id: string; name: string; role: 'owner' | 'admin' | 'member' | 'viewer' }
 export interface Member {
   id: string; name: string; role: string; title?: string; monitor?: boolean; assistant?: boolean
   department?: string; status?: string; paused?: boolean; model?: string; provider?: string; [k: string]: unknown
 }
-export interface Project { id: string; name: string; description?: string; lead?: string; status?: string; members?: string[]; client?: string; [k: string]: unknown }
+export interface Project { id: string; name: string; description?: string; lead?: string; status?: string; members?: string[]; [k: string]: unknown }
 export interface State {
   setup_needed: boolean; company: string; owner?: string; me: Me; timezone?: string; manager?: string
   members?: Member[]; projects?: Project[]; paused_all?: boolean; paused?: string[]

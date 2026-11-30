@@ -71,9 +71,6 @@ slack:                           # optional — see docs/SLACK.md; the console f
 departments:                     # optional — group people; @engineering reaches a whole department
   engineering: { name: Engineering, head: riya }
 
-clients:                         # optional — who a project is for (client-safe report, optional portal login)
-  globex: { name: Globex, contact: "hank@globex.example" }
-
 projects:
   api:
     name: "Public API"
@@ -82,7 +79,6 @@ projects:
     lead: riya
     status: active               # active | paused (nobody works on it) | done
     channel: ""                  # telegram | slack | console — "" = the company default (sync.channel)
-    client: globex
     # Project settings: apply only when people work on this project. The most specific wins:
     # this person on this project → the project → the person → the company.
     instructions: "Client work for Globex: British spelling; nothing leaves without Maria."

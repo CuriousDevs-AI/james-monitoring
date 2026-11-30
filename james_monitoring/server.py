@@ -242,15 +242,14 @@ class App:
     # -- who is asking, and what may they see -------------------------------------------------
     def owner_user(self) -> dict:
         cfg = self.rt.cfg if self.rt else None
-        return {"id": cfg.owner_key if cfg else "owner", "name": cfg.owner_name if cfg else "Owner", "role": "owner",
-                "client": ""}
+        return {"id": cfg.owner_key if cfg else "owner", "name": cfg.owner_name if cfg else "Owner", "role": "owner"}
 
     def user_for_key(self, key: str, console_key: str) -> dict | None:
         from .users import find_user
         if secrets.compare_digest(key or "", console_key):
             return self.owner_user()
         u = find_user(self.rt.cfg if self.rt else None, key)
-        return {"id": u.id, "name": u.name, "role": u.role, "client": u.client} if u else None
+        return {"id": u.id, "name": u.name, "role": u.role} if u else None
 
     def private_rooms(self) -> set[str]:
         """The personal assistant's room: the founder's alone."""
@@ -260,7 +259,7 @@ class App:
         role = user["role"]
         if role == "owner":
             return True
-        if role == "client" or room in self.private_rooms():
+        if room in self.private_rooms():
             return False
         if role == "admin":
             return True
@@ -272,12 +271,6 @@ class App:
             return False
         return user["role"] in ("owner", "admin") or room == TEAM_ROOM or room.startswith(PROJECT_ROOM)
 
-    def can_see_project(self, user: dict, pid: str) -> bool:
-        if user["role"] != "client":
-            return True
-        p = self.rt.cfg.projects.get(pid)
-        return bool(p and user.get("client") and p.client == user["client"])
-
     def can_see_ask(self, user: dict, a) -> bool:
         """Requests from the personal assistant are the founder's alone."""
         return user["role"] == "owner" or a.requester not in self.private_rooms()
@@ -286,22 +279,19 @@ class App:
         return any(m.id == t.owner for m in self.rt.cfg.assistants)
 
     def can_see_task(self, user: dict, t) -> bool:
-        if user["role"] == "owner":
-            return True
-        if self.is_personal(t):
-            return False
-        return self.can_see_project(user, t.project) if user["role"] == "client" else True
+        return user["role"] == "owner" or not self.is_personal(t)
 
     # -- sign-in links (owner only) -----------------------------------------------------------
     def users_list(self) -> list[dict]:
         from .users import ROLE_TEXT
-        return [{"id": u.id, "name": u.name, "role": u.role, "client": u.client, "role_text": ROLE_TEXT.get(u.role, ""),
+        return [{"id": u.id, "name": u.name, "role": u.role, "role_text": ROLE_TEXT.get(u.role, ""),
                  "has_link": bool(u.key_sha256)} for u in self.rt.cfg.users]
 
     @config_txn
     def users_save(self, b: dict) -> dict:
         """Add a person (returns their link once), change their role, give them a new link, or remove them."""
-        from .users import hash_key, new_key               # roles and clients are validated by the config
+        from .config import USER_ROLES
+        from .users import hash_key, new_key
         act = str(b.get("action") or "add")
         raw = self.raw()
         users = raw.setdefault("users", [])
@@ -313,9 +303,11 @@ class App:
                 raise ValueError("Give their name.")
             if any(str(u.get("id")) == uid for u in users):
                 raise ValueError(f"There's already someone called {uid} — pick another name.")
+            role = str(b.get("role") or "viewer")
+            if role not in USER_ROLES:
+                raise ValueError(f"Role must be one of {', '.join(USER_ROLES)}.")
             key = new_key()
-            users.append({"id": uid, "name": name, "role": str(b.get("role") or "viewer"),
-                          **({"client": str(b["client"])} if b.get("client") else {}), "key_sha256": hash_key(key)})
+            users.append({"id": uid, "name": name, "role": role, "key_sha256": hash_key(key)})
         else:
             u = next((x for x in users if str(x.get("id")) == uid), None)
             if not u:
@@ -327,12 +319,9 @@ class App:
                 u["key_sha256"] = hash_key(key)
             elif act == "update":
                 if b.get("role"):
+                    if str(b["role"]) not in USER_ROLES:
+                        raise ValueError(f"Role must be one of {', '.join(USER_ROLES)}.")
                     u["role"] = str(b["role"])
-                if "client" in b:
-                    if b.get("client"):
-                        u["client"] = str(b["client"])
-                    else:
-                        u.pop("client", None)
             else:
                 raise ValueError(f"unknown action {act}")
         if not users:
@@ -385,11 +374,6 @@ class App:
     # -- read views ----------------------------------------------------------------------
     def state(self, user: dict | None = None) -> dict:
         user = user or (self.owner_user() if self.ready else {"role": "owner"})
-        if self.ready and user["role"] == "client":
-            cfg = self.rt.cfg
-            c = cfg.clients.get(user.get("client", ""))
-            return {"setup_needed": False, "company": cfg.company, "me": user, "client": {"id": c.id, "name": c.name}
-                    if c else None, "timezone": cfg.timezone}
         if not self.ready:
             gn, ge = detect_git_identity()
             return {"setup_needed": True, "timezone": detect_timezone(), "folder": str(self.base),
@@ -422,7 +406,6 @@ class App:
                          "own_model": bool(m.llm), "department": m.department, "assistant": m.assistant}
                         for m in cfg.team],
             "departments": [{"id": d.id, "name": d.name, "head": d.head} for d in cfg.departments.values()],
-            "clients": [{"id": c.id, "name": c.name} for c in cfg.clients.values()],
             "users": [{"id": u.id, "name": u.name, "role": u.role} for u in cfg.users],
             "projects": [self._project_json(p) for p in cfg.projects.values()],
             "priorities": PRIORITIES, "workspace": str(cfg.workspace_path),
@@ -441,7 +424,7 @@ class App:
     def _project_json(self, p) -> dict:
         tasks = [t for t in self.rt.tasks.all() if t.project == p.id and t.status != "cut"]   # cut ≠ progress
         tz = self.rt.cfg.timezone
-        return {"id": p.id, "name": p.name or p.id, "description": p.description, "lead": p.lead, "client": p.client,
+        return {"id": p.id, "name": p.name or p.id, "description": p.description, "lead": p.lead,
                 "status": p.status, "repo": p.repo, "members": [m.id for m in self.rt.cfg.project_members(p.id)],
                 "telegram_chat_id": p.telegram_chat_id, "slack": bool(self.rt.cfg.slack.channels.get(PROJECT_ROOM + p.id)),
                 "channel": p.channel, "home": self.hub.home(PROJECT_ROOM + p.id) if self.hub else "",
@@ -452,9 +435,7 @@ class App:
                            "review": sum(1 for t in tasks if t.status == "review"),
                            "overdue": sum(1 for t in tasks if t.is_open and t.overdue(tz))}}
 
-    def project_detail(self, pid: str, user: dict | None = None) -> dict:
-        if user and not self.can_see_project(user, pid):
-            raise PermissionError("That project isn't part of your portal.")
+    def project_detail(self, pid: str) -> dict:
         cfg = self.rt.cfg
         p = cfg.projects.get(pid)
         if not p:
@@ -1426,7 +1407,7 @@ class App:
         self.rt.ws.commit(f"{mid}: hired from the Agent Studio ({role})", author=self.rt.cfg.owner_name)
         return {"id": mid, "name": name}
 
-    # -- departments and clients -----------------------------------------------------------------
+    # -- departments -----------------------------------------------------------------
     @config_txn
     def departments_save(self, b: dict) -> dict:
         raw = self.raw()
@@ -1463,106 +1444,6 @@ class App:
         self.save_raw(raw)
         self.load()
         return {"id": did}
-
-    @config_txn
-    def clients_save(self, b: dict) -> dict:
-        raw = self.raw()
-        cl = raw.setdefault("clients", {})
-        act = str(b.get("action") or "save")
-        cid = slug(str(b.get("id") or b.get("name") or ""))
-        if not cid:
-            raise ValueError("Give the client a name.")
-        if act == "delete":
-            if any(u.get("client") == cid for u in raw.get("users") or []):
-                raise ValueError("Remove this client's sign-in links first (Settings → Sign-in links).")
-            cl.pop(cid, None)
-            for p in (raw.get("projects") or {}).values():
-                if isinstance(p, dict) and p.get("client") == cid:
-                    p.pop("client", None)
-        else:
-            c = cl.setdefault(cid, {})
-            for k in ("name", "contact", "notes"):
-                if k in b:
-                    c[k] = str(b.get(k) or "").strip()
-            if isinstance(b.get("projects"), list):
-                want = {str(x) for x in b["projects"]}
-                for pid, p in (raw.get("projects") or {}).items():
-                    if not isinstance(p, dict):
-                        continue
-                    if pid in want:
-                        p["client"] = cid
-                    elif p.get("client") == cid:
-                        p.pop("client", None)
-        if not cl:
-            raw.pop("clients", None)
-        self.save_raw(raw)
-        self.load()
-        return {"id": cid}
-
-    def clients(self) -> list[dict]:
-        cfg = self.rt.cfg
-        out = []
-        for c in cfg.clients.values():
-            ps = [self._project_json(p) for p in cfg.projects.values() if p.client == c.id]
-            tot = sum(p["counts"]["total"] for p in ps)
-            done = sum(p["counts"]["done"] for p in ps)
-            out.append({"id": c.id, "name": c.name, "contact": c.contact, "notes": c.notes, "projects": ps,
-                        "progress": round(100 * done / tot) if tot else 0,
-                        "open": sum(p["counts"]["open"] for p in ps), "blocked": sum(p["counts"]["blocked"] for p in ps),
-                        "users": [u.name for u in cfg.users if u.client == c.id]})
-        return out
-
-    def client_report(self, cid: str) -> dict:
-        """A status report for a client, from the files (no model call) — only their projects, nothing internal
-        (no owners' names on blockers, no chat, no costs)."""
-        from datetime import timedelta
-        cfg, tz = self.rt.cfg, self.rt.cfg.timezone
-        c = cfg.clients.get(cid)
-        if not c:
-            raise ValueError(f"no client {cid}")
-        d = today(tz)
-        week = (d - timedelta(days=7)).isoformat()
-        L = [f"# {c.name} — status {d.isoformat()}", "", f"Prepared by {cfg.company}.", ""]
-        ps = [p for p in cfg.projects.values() if p.client == cid]
-        if not ps:
-            L.append("No projects yet.")
-        for p in ps:
-            ts = [t for t in self.rt.tasks.all() if t.project == p.id and t.status != "cut"]
-            done = [t for t in ts if t.status == "done"]
-            pct = round(100 * len(done) / len(ts)) if ts else 0
-            L += [f"## {p.name or p.id}", f"Status: {p.status} · {len(done)}/{len(ts)} done ({pct}%)", ""]
-            if p.description:
-                L += [p.description, ""]
-            recent = [t for t in done if str(t.doc.meta.get("done_on", "")) >= week]
-            L += ["**Done this week**"] + ([f"- {t.title}" for t in recent] or ["- nothing yet"]) + [""]
-            doing = [t for t in ts if t.status in ("doing", "review")]
-            L += ["**In progress**"] + ([f"- {t.title}" + (f" (due {t.doc.meta.get('due')})" if t.doc.meta.get("due") else "")
-                                        for t in doing] or ["- nothing right now"]) + [""]
-            nxt = sorted([t for t in ts if t.status == "todo"], key=lambda t: (t.priority, str(t.doc.meta.get("due") or "9")))
-            L += ["**Next up**"] + ([f"- {t.title}" for t in nxt[:5]] or ["- to be planned"]) + [""]
-            blk = [t for t in ts if t.status == "blocked"]
-            if blk:
-                L += ["**Waiting on something**"] + [f"- {t.title}" for t in blk] + [""]
-        return {"id": cid, "name": c.name, "text": "\n".join(L).rstrip() + "\n"}
-
-    def portal(self, user: dict) -> dict:
-        """What a client sees: their projects and progress, read only."""
-        cfg = self.rt.cfg
-        cid = user.get("client", "")
-        c = cfg.clients.get(cid)
-        if not c:
-            raise ValueError("Your sign-in isn't linked to a client — ask your contact for a new link.")
-        projects = []
-        for p in cfg.projects.values():
-            if p.client != cid:
-                continue
-            ts = [t for t in self.rt.tasks.all() if t.project == p.id and t.status != "cut"]
-            projects.append({"id": p.id, "name": p.name or p.id, "description": p.description, "status": p.status,
-                             "counts": self._project_json(p)["counts"],
-                             "tasks": [{"title": t.title, "status": t.status, "due": t.doc.meta.get("due") or "",
-                                        "done_on": t.doc.meta.get("done_on", "")} for t in ts]})
-        return {"client": {"id": c.id, "name": c.name}, "company": cfg.company, "projects": projects,
-                "report": self.client_report(cid)["text"]}
 
     # -- personal assistant --------------------------------------------------------------------
     def reminders(self) -> list[dict]:
@@ -1726,11 +1607,6 @@ class App:
         for k in ("name", "description", "lead", "repo", "status"):
             if k in b:
                 p[k] = str(b[k]).strip()
-        if "client" in b:
-            if b.get("client"):
-                p["client"] = str(b["client"])
-            else:
-                p.pop("client", None)
         if "channel" in b:
             ch = str(b.get("channel") or "").lower()
             if ch and ch not in ("telegram", "slack", "console"):
@@ -2025,8 +1901,8 @@ GET_PERMS = {
     "/api/chat": "read", "/api/rooms": "read", "/api/pulse": "read", "/api/thread": "read", "/api/member": "read",
     "/api/project": "read", "/api/team": "read", "/api/decisions": "read", "/api/reports": "read",
     "/api/report": "read", "/api/budget": "read", "/api/search": "read", "/api/memory": "read",
-    "/api/notifications": "read", "/api/clients": "read", "/api/doc": "read", "/api/project/settings": "admin", "/api/client_report": "read",
-    "/api/portal": "portal", "/api/github/status": "admin", "/api/models/catalog": "admin",
+    "/api/notifications": "read", "/api/doc": "read", "/api/project/settings": "admin",
+    "/api/github/status": "admin", "/api/models/catalog": "admin",
     "/api/models/team": "admin", "/api/models/health": "read", "/api/connections": "admin",
     "/api/opencode/models": "admin", "/api/settings": "admin", "/api/audit": "admin", "/api/audit.csv": "admin",
     "/api/health": "admin", "/api/studio/templates": "admin", "/api/reminders": "owner", "/api/users": "owner",
@@ -2051,7 +1927,7 @@ POST_PERMS = {
     "/api/github/sync": "admin", "/api/slack/code": "admin", "/api/slack/connect": "admin",
     "/api/slack/provision": "admin", "/api/slack/detect": "admin", "/api/slack/email": "admin",
     "/api/restart": "admin", "/api/memory": "admin", "/api/studio/try": "admin", "/api/studio/hire": "admin",
-    "/api/departments": "admin", "/api/clients": "admin", "/api/reminders": "owner", "/api/users": "owner",
+    "/api/departments": "admin", "/api/reminders": "owner", "/api/users": "owner",
     # before and after setup: models and keys (before setup only the founder's key exists)
     "/api/setup": "owner", "/api/test_model": "admin", "/api/model_check": "admin", "/api/model_login": "admin",
     "/api/connections/login": "admin", "/api/model_login/input": "admin", "/api/model_login/cancel": "admin",
@@ -2071,7 +1947,7 @@ AUDIT_LABEL = {"/api/tasks": "create task", "/api/task": "task", "/api/projects"
                "/api/report/run": "write report", "/api/work": "run work session", "/api/pause": "pause/resume",
                "/api/models/assign": "assign model", "/api/models/default": "use default model",
                "/api/models/sessions/reset": "reset sessions", "/api/memory": "edit memory",
-               "/api/studio/hire": "hire (Agent Studio)", "/api/departments": "departments", "/api/clients": "clients",
+               "/api/studio/hire": "hire (Agent Studio)", "/api/departments": "departments",
                "/api/reminders": "reminders", "/api/users": "sign-in links", "/api/model_key": "save API key",
                "/api/model_login": "model login", "/api/connections/login": "model login",
                "/api/github/connect": "connect GitHub", "/api/slack/connect": "connect Slack",
@@ -2097,8 +1973,15 @@ def _static_file(web, path: str) -> tuple[bytes, str] | None:
     return (f.read_bytes(), ctype) if f.is_file() else None
 
 
+_CONSOLE_NOT_BUILT = (
+    b"<!doctype html><meta charset=utf-8><title>Console not built</title>"
+    b"<p>The web console isn't built. Build it with:</p>"
+    b"<pre>cd web &amp;&amp; npm install &amp;&amp; npm run build</pre>"
+    b"<p>then reload this page.</p>"
+)
+
+
 def make_handler(app: App, key: str):
-    classic = resources.files("james_monitoring").joinpath("templates", "console.html").read_text()
     web = resources.files("james_monitoring").joinpath("web")
     web_index = web.joinpath("index.html")
     from .users import can
@@ -2133,17 +2016,15 @@ def make_handler(app: App, key: str):
         def _deny(self, user, perm) -> bool:
             if perm == "any" or can(user, perm):
                 return False
-            self._json(403, {"error": "You don't have access to that — ask the founder." if user["role"] != "client"
-                             else "That isn't part of your portal."})
+            self._json(403, {"error": "You don't have access to that — ask the founder."})
             return True
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path == "/":   # re-read so a rebuilt console is served without restarting
-                html = web_index.read_text() if web_index.is_file() else classic
-                return self._send(200, html.encode(), "text/html; charset=utf-8")
-            if path == "/classic":
-                return self._send(200, classic.encode(), "text/html; charset=utf-8")
+                if not web_index.is_file():
+                    return self._send(503, _CONSOLE_NOT_BUILT, "text/html; charset=utf-8")
+                return self._send(200, web_index.read_text().encode(), "text/html; charset=utf-8")
             if path == "/favicon.ico":
                 return self._send(204, b"", "image/x-icon")
             static = _static_file(web, path)
@@ -2175,8 +2056,6 @@ def make_handler(app: App, key: str):
                     return self._json(403, {"error": "Memory is visible to the founder and admins."})
                 if path in ("/api/member", "/api/memory") and q.get("id") in app.private_rooms() and user["role"] != "owner":
                     return self._json(403, {"error": "That profile is private."})
-                if path == "/api/client_report" and user["role"] == "client" and q.get("id") != user.get("client"):
-                    return self._json(403, {"error": "That isn't part of your portal."})
                 if path == "/api/audit.csv":
                     body = app.rt.audit.csv(kind=q.get("kind", ""), who=q.get("who", ""), q=q.get("q", "")).encode()
                     return self._send(200, body, "text/csv; charset=utf-8",
@@ -2203,7 +2082,7 @@ def make_handler(app: App, key: str):
                     "/api/connections": lambda: app.connections(),
                     "/api/opencode/models": lambda: __import__("james_monitoring.connections", fromlist=["x"]).opencode_models(),
                     "/api/member": lambda: app.member_detail(q.get("id", ""), user),
-                    "/api/project": lambda: app.project_detail(q.get("id", ""), user),
+                    "/api/project": lambda: app.project_detail(q.get("id", "")),
                     "/api/team": lambda: app.team_state(user),
                     "/api/decisions": lambda: {"text": app.rt.ws.read("decisions/OPEN.md")},
                     "/api/reports": lambda: sorted((p.name for p in (app.rt.ws.root / "reports").glob("*.md")),
@@ -2219,9 +2098,6 @@ def make_handler(app: App, key: str):
                     "/api/audit": lambda: app.audit_list(q),
                     "/api/health": lambda: app.health(),
                     "/api/studio/templates": lambda: app.studio_templates(),
-                    "/api/clients": lambda: app.clients(),
-                    "/api/client_report": lambda: app.client_report(q.get("id", "")),
-                    "/api/portal": lambda: app.portal(user),
                     "/api/reminders": lambda: app.reminders(),
                     "/api/users": lambda: app.users_list(),
                 }
@@ -2382,7 +2258,6 @@ def make_handler(app: App, key: str):
                 "/api/studio/hire": lambda: app.studio_hire(b),
                 "/api/departments": lambda: app.departments_save(b),
                 "/api/project/settings": lambda: app.project_settings_save(b),
-                "/api/clients": lambda: app.clients_save(b),
                 "/api/reminders": lambda: app.reminders_save(b),
                 "/api/users": lambda: app.users_save(b),
             }

@@ -8,7 +8,7 @@ import {
   Avatar, Badge, Button, Card, CardHeader, cx, ErrorNote, Field, Input, Select, Spinner, Textarea,
 } from '@/components/ui'
 import {
-  ACTION_TXT, LEVEL_TONE, LEVEL_TXT, SRC_TXT, errMsg, modelLabel, type Client, type ProjectDetail,
+  ACTION_TXT, LEVEL_TONE, LEVEL_TXT, SRC_TXT, errMsg, modelLabel, type ProjectDetail,
 } from './shared'
 
 /* ---------- API shapes ---------- */
@@ -38,7 +38,7 @@ const FALLBACK_PROVIDERS: [string, string][] = [
 interface ModelForm { provider: string; model: string; allow_free: boolean }
 interface PersonForm { role: string; llm: ModelForm; instructions: string; permissions: Perms }
 interface Form {
-  name: string; status: string; description: string; lead: string; client: string; channel: string; repo: string; tg: string
+  name: string; status: string; description: string; lead: string; channel: string; repo: string; tg: string
   llm: ModelForm; instructions: string; permissions: Perms; agents: Record<string, PersonForm>
 }
 const toModelForm = (l?: Llm | null): ModelForm => ({ provider: l?.provider ?? '', model: l?.model ?? '', allow_free: !!l?.allow_free })
@@ -47,7 +47,7 @@ const cleanPerms = (p: Perms) => Object.fromEntries(Object.entries(p).filter(([,
 
 function initialForm(p: ProjectDetail, d: SettingsResp): Form {
   return {
-    name: p.name ?? '', status: p.status || 'active', description: p.description ?? '', lead: p.lead ?? '', client: p.client ?? '',
+    name: p.name ?? '', status: p.status || 'active', description: p.description ?? '', lead: p.lead ?? '',
     channel: p.channel ?? '', repo: p.repo ?? '', tg: p.telegram_chat_id ? String(p.telegram_chat_id) : '',
     llm: toModelForm(d.llm), instructions: d.instructions ?? '', permissions: { ...(d.permissions ?? {}) },
     agents: Object.fromEntries(d.people.map(x => {
@@ -74,7 +74,6 @@ function SettingsForm({ p, d, catalog }: { p: ProjectDetail; d: SettingsResp; ca
   const [error, setError] = useState('')
   const dirty = JSON.stringify(f) !== JSON.stringify(saved)
   const actions = (state.action_types as string[] | undefined) ?? Object.keys(ACTION_TXT)
-  const clients = (state.clients ?? []) as Client[]
   const delivery = state.delivery as { home?: string } | undefined
   const onProject = (state.members ?? []).filter(m => p.members.includes(m.id))
   const companyModel = (d.company.llm.provider ?? '') + (d.company.llm.model ? '/' + d.company.llm.model : '')
@@ -94,7 +93,7 @@ function SettingsForm({ p, d, catalog }: { p: ProjectDetail; d: SettingsResp; ca
       if (!f.name.trim()) throw new Error('The project needs a name.')
       await api.post('/api/projects', {
         id: p.id, name: f.name, description: f.description, lead: f.lead, status: f.status, repo: f.repo,
-        client: f.client, channel: f.channel, telegram_chat_id: f.tg,
+        channel: f.channel, telegram_chat_id: f.tg,
       })
       await api.post('/api/project/settings', {
         id: p.id, llm: fromModelForm(f.llm), instructions: f.instructions, permissions: cleanPerms(f.permissions),
@@ -129,17 +128,11 @@ function SettingsForm({ p, d, catalog }: { p: ProjectDetail; d: SettingsResp; ca
             <Textarea rows={3} value={f.description} onChange={e => set('description', e.target.value)}
               placeholder="What it is and the goal — everyone on the project reads this" />
           </Field>
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Lead">
               <Select value={f.lead} onChange={e => set('lead', e.target.value)}>
                 <option value="">No lead (the manager answers)</option>
                 {onProject.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
-              </Select>
-            </Field>
-            <Field label="Client">
-              <Select value={f.client} onChange={e => set('client', e.target.value)}>
-                <option value="">Internal (no client)</option>
-                {clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </Select>
             </Field>
             <Field label="Room lives on">
@@ -175,7 +168,7 @@ function SettingsForm({ p, d, catalog }: { p: ProjectDetail; d: SettingsResp; ca
                 fallback={`Default (company: ${modelLabel(companyModel)})`} />
               <Field label="Project instructions">
                 <Textarea rows={5} value={f.instructions} onChange={e => set('instructions', e.target.value)}
-                  placeholder="What everyone on this project should know and follow — the client, tone, definitions of done, what never to do…" />
+                  placeholder="What everyone on this project should know and follow — the audience, tone, definitions of done, what never to do…" />
               </Field>
               <PermGrid label="What people may do on their own here" actions={actions} value={f.permissions}
                 onChange={v => set('permissions', v)} inherited={a => d.company.permissions[a]} inheritedFrom="Default" />

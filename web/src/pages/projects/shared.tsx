@@ -8,9 +8,8 @@ export type ProjectRow = Project & { counts?: Counts; room?: string; home?: stri
 export interface ProjectPerson { id: string; name: string; role: string; lead: boolean; status: string; other_projects: string[]; open: number }
 export interface ProjectDetail extends ProjectRow {
   members: string[]; counts: Counts; people: ProjectPerson[]; tasks: Task[]
-  last: { who: string; ts: number; text: string }[]; room: string; home?: string; client?: string
+  last: { who: string; ts: number; text: string }[]; room: string; home?: string
 }
-export interface Client { id: string; name: string }
 
 export const EMPTY_COUNTS: Counts = { total: 0, done: 0, open: 0, blocked: 0, review: 0, overdue: 0 }
 export const pctOf = (c?: Counts) => (c && c.total ? Math.round((100 * c.done) / c.total) : 0)

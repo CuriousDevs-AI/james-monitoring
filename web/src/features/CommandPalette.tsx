@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  Activity, ArrowRight, BarChart3, Bot, Briefcase, CheckSquare, CornerDownLeft, FileText, FolderKanban, FolderPlus, Hash,
+  Activity, ArrowRight, BarChart3, Bot, CheckSquare, CornerDownLeft, FileText, FolderKanban, FolderPlus, Hash,
   LayoutDashboard, MessageSquare, MessagesSquare, Pin, Plus, Search, Settings, ShieldCheck, Sparkles, UserPlus, Users, Zap,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -31,7 +31,6 @@ const PAGES: { to: string; label: string; icon: ReactNode; perm?: Perm }[] = [
   { to: '/projects', label: 'Projects', icon: <FolderKanban /> },
   { to: '/people', label: 'People', icon: <Users /> },
   { to: '/studio', label: 'Agent Studio', icon: <Sparkles />, perm: 'admin' },
-  { to: '/clients', label: 'Clients', icon: <Briefcase /> },
   { to: '/approvals', label: 'Approvals', icon: <ShieldCheck /> },
   { to: '/reports', label: 'Reports', icon: <BarChart3 /> },
   { to: '/activity', label: 'Activity & health', icon: <Activity />, perm: 'admin' },

@@ -150,13 +150,6 @@ def build_report(cfg: Config, ws: Workspace, tasks: TaskStore, asks: AskStore) -
             head = cfg.member(dep.head).name if dep.head and cfg.member(dep.head) else "no head"
             L.append(f"- {dep.name} ({head}): {len(people)} people, {len(dt)} open"
                      + (f", {sum(1 for t in dt if t.status == 'blocked')} blocked" if dt else ""))
-    if cfg.clients:
-        L += ["", "## Clients"]
-        for cid, c in cfg.clients.items():
-            ps = [p for p in cfg.projects.values() if p.client == cid]
-            pt = [t for t in all_tasks if any(t.project == p.id for p in ps)]
-            L.append(f"- {c.name}: {len(ps)} project(s), {sum(1 for t in pt if t.status == 'done')}/{len(pt)} tasks done"
-                     + (f", {sum(1 for t in pt if t.status == 'blocked')} blocked" if pt else ""))
     decided = [a for a in asks.all() if a.status != "pending" and a.requester not in personal
                and str(a.doc.meta.get("decided_at", ""))[:10] >= since.isoformat()]
     if decided:
