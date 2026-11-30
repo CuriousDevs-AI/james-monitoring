@@ -80,7 +80,9 @@ async def _ask_model(rt, member, project: str, purpose: str, system: str, payloa
 QA_SYSTEM = (
     "You are the QA reviewer. Check the work against EVERY 'Done means' item using only the evidence given "
     "(the task log, its output section and the output files' content). If evidence for an item is missing, that "
-    "item FAILS — never assume. Be specific and short. Return ONLY JSON: "
+    "item FAILS — never assume. An item that needs the founder's or client's approval/verification is NOT yours "
+    "to check: mark it ok with evidence 'founder review step' (that review always follows). Be specific and short. "
+    "Return ONLY JSON: "
     '{"verdict":"pass"|"fail","checks":[{"item":"...","ok":true,"evidence":"where you saw it"}],'
     '"feedback":"what exactly to fix (empty if pass)"}'
 )
@@ -261,6 +263,13 @@ async def replenish(rt, pid: str) -> str:
         return ""
     _mark_replenished(rt, pid)
     members = [m for m in rt.cfg.project_members(pid) if not m.assistant]
+    if p.auto_tasks:                                   # drafts already waiting? create them before planning again
+        existing = ProjectPlan(rt, pid).read()
+        if existing and not existing.get("stale") and any(not r.get("created_task") for r in existing["tasks"]):
+            lead = next((m for m in members if m.id == p.lead), rt.cfg.monitor or (members[0] if members else None))
+            n = accept_all(rt, pid, by=lead.id if lead else rt.owner_id)
+            if n:
+                return f"{pid}: created {n} waiting planner task(s)"
     if not members:
         return f"{pid}: nobody on the project"
     planner = next((m for m in members if m.id == p.lead), rt.cfg.monitor or members[0])

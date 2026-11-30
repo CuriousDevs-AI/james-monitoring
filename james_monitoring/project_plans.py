@@ -107,7 +107,10 @@ class ProjectPlan:
                       'estimate_min is AGENT run time in minutes (how long an AI agent working continuously '
                       'needs), not human days — a page of copy is ~10, a small feature ~45. '
                       'Tasks have implicit ids D1,D2,...; depends_on may contain earlier draft ids only. '
-                      'No deadline unless supplied. Keep descriptions short. No Markdown fences.')
+                      'No deadline unless supplied. Keep descriptions short. No Markdown fences. Every done_means item must be '
+                      'checkable from the work itself (a file and what it contains, a passing test, a working link) — '
+                      'never "approved/verified/reviewed by the founder, client or stakeholders": the founder\'s review '
+                      'is a separate step that always happens.')
             from .project_setup import _json_object
             llm = rt.llm_for(m, self.pid, 'planning')
             msgs = [{'role': 'user', 'content': json.dumps(context)}]

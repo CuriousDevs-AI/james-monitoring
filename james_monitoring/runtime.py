@@ -2709,8 +2709,11 @@ class Runtime:
                         f"({top.title}) now" + (f" — the founder's latest feedback:\n{fb}\n" if kind == "rework"
                                                else ": ")
                         + "write the actual output with write_file (or run_code), update the task "
-                          "(status/log/output). If you can't proceed, set it to blocked and name who you need and "
-                          "what exactly. Reply in one line: what you did and what's next.")
+                          "(status/log/output). When every 'Done means' item is met, set the status to review — "
+                          "QA, then the manager, then the founder check it; do NOT block it on the founder just "
+                          "to verify. Only set it to blocked when you truly cannot continue without something "
+                          "specific from someone (name who and what exactly). Reply in one line: what you did and "
+                          "what's next.")
             reply = await self.dispatch(m.id, Event("system", text, sender="system", task=top.id, project=top.project,
                                                     meta={"work_session": True}))
             lines.append(f"• {m.name} ({top.id}{', unblocking' if kind == 'unblock' else ''}"

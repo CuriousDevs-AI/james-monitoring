@@ -13,7 +13,9 @@ Every task serves one of these goals. If it doesn't, it doesn't get done.
 - One task = one file in `tasks/`: owner, priority, due date, "Done means".
 - Priorities: **P0** = critical path (max 1 per person) · **P1** = this week · **P2** = if time allows.
 - Max 2 tasks in `doing` per person. Tasks are ≤ 5 days; bigger work gets split.
-- Status: todo → doing → review → done. Only the reviewer ({owner} by default) marks done.
+- Status: todo → doing → review → done. Finished work goes to `review`: a QA teammate checks every Done-means
+  item against your output, then the manager, then {owner}. Only the reviewer ({owner} by default) marks done.
+  Never block a task on {owner} just to have it checked — that is what review is for.
 - `blocked` always names the person and the exact thing needed.
 - "Almost done" is not a status. Progress = something written, committed or measured.
 
