@@ -1,7 +1,8 @@
 # Getting started with Foundry
 
 Foundry is a self-hosted AI company: you sign in, hire AI teammates, find paid work, and the team delivers it —
-every outward step waits for your approval. This guide takes you from install to a delivered client project.
+every outward step waits for your approval. This guide takes you from install to a delivered — and paid — client
+project.
 
 ## 1. Run it
 
@@ -45,6 +46,24 @@ for approved starts), and the team works. Finished tasks go **QA → manager →
 done, a **project delivery** request asks you to accept — or send it back with what's missing.
 
 Watch it live on **Mission control** and each project's **Live** tab; everything is in **Activity**.
+
+## 6. Get paid (Money — founder only)
+
+When you accept the delivery of a project that came from a won lead, the project room suggests **Create the
+invoice** — Foundry never creates or sends one on its own.
+
+- **Invoices**: *New invoice* → pick the project to prefill line items from your unbilled billable time, the agreed
+  price of the won lead, measured agent run time (only if you tick it, at your rate) and/or one line per delivered
+  task — or start blank. Edit the client (*Bill to*), lines, tax and due date; numbers are `INV-YYYY-NNN`.
+  **Open printable** shows a clean page — print it to PDF and send it yourself; add an https payment link (Stripe,
+  Contra, PayPal) if you like. Then record what happened: **I sent it** → **Mark paid** (adds one payout to
+  Earnings) or **Void** (frees its time for a new invoice).
+- **Time**: log your own hours per project (billable or not, optional rate). Agent time is read from the tasks'
+  measured run time and shown next to yours.
+- **Earnings**: payouts, platform fees and refunds per platform — including tracker-only platforms (Handshake AI,
+  Outlier, Mercor…) where you log payouts by hand. **Overview** shows this month, unpaid and overdue, per currency.
+
+Money data stays in `.jm/money.json` (private, mode 0600, never in git).
 
 ## Safety you can rely on
 

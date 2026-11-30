@@ -1166,6 +1166,130 @@ class App:
         self.load()
         return self.opportunities_state()
 
+    # -- money ----------------------------------------------------------------------------------
+    def _money(self):
+        from .money import MoneyStore
+        return MoneyStore(self.rt.ws.root)
+
+    def money_state(self) -> dict:
+        from .money import agent_time, totals
+        from .opportunities import PLATFORMS
+        store, cfg = self._money(), self.rt.cfg
+        d = store.data()
+        agents = agent_time(self.rt.tasks.all())
+        invoices = sorted(d["invoices"], key=lambda i: (i["issued"], i["id"]), reverse=True)
+        tday = today(cfg.timezone).isoformat()
+        for inv in invoices:
+            inv["totals"] = totals(inv)
+            inv["overdue"] = inv["status"] == "sent" and inv["due"] < tday
+        try:
+            opps = [{"id": o["id"], "title": o.get("title", ""), "platform": o.get("platform", ""),
+                     "status": o.get("status", ""), "project": o.get("project", ""), "amount": o.get("amount")}
+                    for o in self._opps().all() if o.get("status") in ("won", "sent", "conversation", "approved")]
+        except (OSError, ValueError):
+            opps = []
+        return {"summary": store.summary(today(cfg.timezone), agents),
+                "invoices": invoices,
+                "time": sorted(d["time"], key=lambda e: (e["date"], e.get("created", 0)), reverse=True),
+                "ledger": sorted(d["ledger"], key=lambda e: (e["date"], e.get("created", 0)), reverse=True),
+                "agent_time": agents,
+                "projects": [{"id": pid, "name": p.name or pid, "status": p.status}
+                             for pid, p in cfg.projects.items()],
+                "opportunities": opps[:300],
+                "platforms": {"direct": {"label": "Direct client", "mode": "direct"},
+                              **{k: {"label": v[0], "mode": v[1]} for k, v in PLATFORMS.items()}},
+                "company": cfg.company, "today": tday}
+
+    def money_invoice(self, iid: str, fmt: str) -> tuple[bytes, str]:
+        from .money import MoneyError, to_html, to_markdown
+        try:
+            inv = self._money().invoice(str(iid or ""))
+        except MoneyError as e:
+            raise ValueError(str(e)) from None
+        if fmt == "md":
+            return to_markdown(inv, self.rt.cfg.company).encode(), "text/markdown; charset=utf-8"
+        return to_html(inv, self.rt.cfg.company).encode(), "text/html; charset=utf-8"
+
+    def money_post(self, b: dict, user: dict | None = None) -> dict:
+        """Time, invoices and the earnings ledger. Records only — Foundry never contacts a client or moves money."""
+        from .money import MoneyError, prefill_items
+        from .opportunities import PLATFORMS, OppError
+        user = user or self.owner_user()
+        if user.get("role") != "owner":
+            raise PermissionError("Money is the founder's alone.")
+        store, cfg = self._money(), self.rt.cfg
+        action = str(b.get("action") or "")
+        tday = today(cfg.timezone).isoformat()
+
+        def project_ok(pid) -> str:
+            pid = str(pid or "")
+            if pid and pid not in cfg.projects:
+                raise MoneyError(f"No project {pid}.")
+            return pid
+        try:
+            if action == "time_add":
+                return store.time_add(project=project_ok(b.get("project")), minutes=b.get("minutes"),
+                                      day=b.get("date") or tday, note=str(b.get("note") or ""),
+                                      billable=b.get("billable", True) is not False, rate=b.get("rate"))
+            if action == "time_update":
+                return store.time_update(str(b.get("id") or ""),
+                                         **{k: b[k] for k in ("billable", "note", "rate") if k in b})
+            if action == "time_delete":
+                store.time_delete(str(b.get("id") or ""))
+                return {"deleted": b.get("id")}
+            if action == "invoice_create":
+                fields = dict(b.get("invoice") or {})
+                pid = project_ok(fields.get("project") or b.get("project"))
+                fields["project"] = pid
+                time_ids: list[str] = []
+                fill = b.get("prefill") or {}
+                if pid and isinstance(fill, dict) and fill:
+                    fixed = None
+                    opp_id = str(fields.get("opportunity") or "")
+                    if not opp_id:                       # the won lead this project came from, if any
+                        opp_id = next((o["id"] for o in self._opps().all() if o.get("project") == pid), "")
+                        fields["opportunity"] = opp_id
+                    if opp_id and fill.get("opportunity_amount"):
+                        try:
+                            o = self._opps().get(opp_id)
+                            fixed = (f"{o.get('title') or cfg.projects[pid].name} — agreed price", o.get("amount"))
+                        except OppError:
+                            fixed = None
+                    items, time_ids = prefill_items(
+                        store.data(), self.rt.tasks.all(), pid, use_time=fill.get("time", True) is not False,
+                        rate=fill.get("rate"), include_agents=fill.get("agents") is True,
+                        agent_rate=fill.get("agent_rate"), done_tasks=fill.get("done_tasks") is True, fixed=fixed)
+                    fields["items"] = list(fields.get("items") or []) + items
+                if not fields.get("issued"):
+                    fields["issued"] = tday
+                return store.invoice_create(fields, time_ids)
+            iid = str(b.get("id") or "")
+            if action == "invoice_update":
+                fields = dict(b.get("invoice") or {})
+                if "project" in fields:
+                    fields["project"] = project_ok(fields["project"])
+                return store.invoice_update(iid, fields)
+            if action == "invoice_status":
+                platform = str(b.get("platform") or "direct")
+                if platform != "direct" and platform not in PLATFORMS:
+                    raise MoneyError("Unknown platform.")
+                return store.invoice_status(iid, str(b.get("status") or ""), str(b.get("paid_on") or tday),
+                                            platform)
+            if action in ("ledger_add", "ledger_update"):
+                fields = dict(b.get("entry") or {})
+                if "project" in fields:
+                    fields["project"] = project_ok(fields["project"])
+                if action == "ledger_add":
+                    fields.setdefault("date", tday)
+                    return store.ledger_add(fields, PLATFORMS)
+                return store.ledger_update(iid, fields, PLATFORMS)
+            if action == "ledger_delete":
+                store.ledger_delete(iid)
+                return {"deleted": iid}
+        except MoneyError as e:
+            raise ValueError(str(e)) from None
+        raise ValueError("Unknown money action.")
+
     def _retire_opp_ask(self, ask_id: str, by: str, note: str) -> None:
         """Reject a lead's still-pending proposal/reply approval because the lead moved on. Refuses when a send
         attempt is unresolved — that must be reconciled first, never hidden."""
@@ -2533,6 +2657,12 @@ class App:
             if decision == "approved":
                 msg = f"✅ {by} accepted the delivery — the project is done."
                 out = f"{pre.id} approved — {pid} marked delivered"
+                won = self._won_opportunity(pid)
+                if won:                                   # a suggestion only: nothing is created or sent
+                    hint = (f"This project came from {won['id']} ({won.get('title') or 'a won lead'}). "
+                            "Next step: Create the invoice on the Money page — Foundry doesn't send it to the client.")
+                    msg += "\n" + hint
+                    out += f". {hint}"
             else:
                 def fn(s):
                     s.setdefault("replenished", {})[pid] = 0              # plan the follow-up work right away
@@ -2544,6 +2674,15 @@ class App:
                 self.submit(self.hub.post(PROJECT_ROOM + pid, mgr.id, msg, kind="notice"), timeout=30)
             self.rt.ws.commit(f"{pre.id}: {decision} by {by}", author=by)
             return out
+
+    def _won_opportunity(self, pid: str) -> dict | None:
+        if not pid:
+            return None
+        try:
+            return next((o for o in self._opps().all() if o.get("project") == pid and o.get("status") == "won"),
+                        None)
+        except (OSError, ValueError):
+            return None
 
     def _activation(self, pid: str) -> dict:
         return dict((self.rt.ws.state().get("activation") or {}).get(pid) or {})
@@ -3037,6 +3176,7 @@ GET_PERMS = {
     "/api/schedule/runs": "owner",
     "/api/executions": "owner",
     "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin", "/api/opportunities": "admin",
+    "/api/money": "owner", "/api/money/invoice": "owner",
     "/api/state": "any", "/api/dashboard": "read", "/api/live": "read", "/api/project/live": "read", "/api/tasks": "read", "/api/task": "read", "/api/asks": "read",
     "/api/chat": "read", "/api/rooms": "read", "/api/pulse": "read", "/api/thread": "read", "/api/member": "read",
     "/api/project": "read", "/api/team": "read", "/api/decisions": "read", "/api/reports": "read",
@@ -3056,6 +3196,7 @@ POST_PERMS = {
     "/api/schedule/acknowledge": "owner",
     "/api/ask/reconcile": "owner",
     "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin", "/api/opportunities": "admin",
+    "/api/money": "owner",
     "/api/chat": "chat", "/api/tasks": "task", "/api/task": "task", "/api/ask": "approve", "/api/project/settings": "admin",
     "/api/project/pause": "admin",
     "/api/notifications/read": "read", "/api/projects": "admin", "/api/project/members": "admin",
@@ -3081,7 +3222,7 @@ NO_AUDIT = {"/api/chat", "/api/ask", "/api/ask/reconcile", "/api/token", "/api/l
             "/api/test_model", "/api/connections/test", "/api/model_login/input", "/api/slack/code",
             "/api/telegram/code", "/api/notifications/read", "/api/studio/try", "/api/upload", "/api/upload_folder",
             "/api/telegram/detect", "/api/slack/detect"}
-AUDIT_LABEL = {"/api/tasks": "create task", "/api/task": "task", "/api/projects": "save project",
+AUDIT_LABEL = {"/api/money": "money", "/api/tasks": "create task", "/api/task": "task", "/api/projects": "save project",
                "/api/secrets": "save credential", "/api/vault": "vault",
                "/api/project/members": "project team", "/api/project/settings": "project settings",
                "/api/project/pause": "pause/resume project", "/api/member": "edit profile", "/api/decisions": "edit decisions",
@@ -3202,6 +3343,10 @@ def make_handler(app: App, key: str):
                     return self._json(403, {"error": "Memory is visible to the founder and admins."})
                 if path in ("/api/member", "/api/memory") and q.get("id") in app.private_rooms() and user["role"] != "owner":
                     return self._json(403, {"error": "That profile is private."})
+                if path == "/api/money/invoice":          # printable invoice (browser print → PDF)
+                    body, ctype = app.money_invoice(q.get("id", ""), q.get("format", "html"))
+                    return self._send(200, body, ctype, {
+                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
                 if path == "/api/audit.csv":
                     body = app.rt.audit.csv(kind=q.get("kind", ""), who=q.get("who", ""), q=q.get("q", "")).encode()
                     return self._send(200, body, "text/csv; charset=utf-8",
@@ -3215,6 +3360,7 @@ def make_handler(app: App, key: str):
                     "/api/vault": lambda: app.vault_state(),
                     "/api/tools": lambda: app.tools_state(),
                     "/api/opportunities": lambda: app.opportunities_state(),
+                    "/api/money": lambda: app.money_state(),
                     "/api/dashboard": lambda: app.dashboard(user),
                     "/api/tasks": lambda: [app._task_json(t) for t in app.rt.tasks.all() if app.can_see_task(user, t)],
                     "/api/task": lambda: app.task_detail(q.get("id", "")),
@@ -3293,7 +3439,11 @@ def make_handler(app: App, key: str):
                     label = AUDIT_LABEL.get(path, path)
                     if path == "/api/task":
                         label = f"task {b.get('action', '')}".strip()
-                    detail = {"name": b.get("name", "")} if path == "/api/secrets" else \
+                    if path == "/api/money":            # financial: ids only, never amounts or client details
+                        label = f"money {b.get('action', '')}".strip()
+                        target = str(b.get("id") or (out.get("id") if isinstance(out, dict) else "") or "")
+                    detail = {"action": b.get("action", ""), "id": target} if path == "/api/money" else \
+                        {"name": b.get("name", "")} if path == "/api/secrets" else \
                         {k: v for k, v in b.items() if k != "secret"} if path == "/api/vault" else (
                         {k: b.get(k) for k in ("id", "resource_id", "plan_id", "draft_id")}
                         if path.startswith(("/api/project/resources", "/api/project/plan/")) else b)
@@ -3321,6 +3471,11 @@ def make_handler(app: App, key: str):
                 return app.tools_save(b)
             if path == "/api/opportunities":
                 return app.opportunities_post(b, user)
+            if path == "/api/money":
+                if not app.ready:
+                    self._json(409, {"error": "setup needed"})
+                    return None
+                return app.money_post(b, user)
             if path == "/api/setup":
                 return app.setup(b)
             if path == "/api/test_model":

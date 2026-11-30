@@ -22,6 +22,7 @@ import IntegrationsPage from '@/pages/integrations/IntegrationsPage'
 import VaultPage from '@/pages/vault/VaultPage'
 import InboxPage from '@/pages/inbox/InboxPage'
 import OpportunitiesPage from '@/pages/opportunities/OpportunitiesPage'
+import MoneyPage from '@/pages/money/MoneyPage'
 
 export default function App() {
   const { key, setKey } = useBootKey()
@@ -53,6 +54,7 @@ function Routes() {
       { path: 'studio', element: <StudioPage /> },
       { path: 'approvals', element: <ApprovalsPage /> },
       { path: 'reports', element: <ReportsPage /> },
+      { path: 'money/:tab?', element: <MoneyPage /> },
       { path: 'activity', element: <ActivityPage /> },
       { path: 'settings/:tab?', element: <SettingsPage /> },
       { path: '*', element: <Navigate to="/home" replace /> },
