@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { Bot, ExternalLink, KeyRound, Save, UserPlus } from 'lucide-react'
+import { Bot, ExternalLink, KeyRound, Plug, Save, UserPlus } from 'lucide-react'
 import { useMemo, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
@@ -8,7 +8,7 @@ import { useUI } from '@/layout/ui-state'
 import { Badge, Button, Card, CardHeader, cx, Field, Input, Select, Textarea } from '@/components/ui'
 import type { VaultData } from '@/pages/vault/types'
 import { ChipInput, useOppAction } from './bits'
-import { MODE_GROUP, MODE_LABEL, MODE_ORDER, MODE_TONE, PLATFORM_RULES, type OppData, type Profile } from './types'
+import { MODE_GROUP, MODE_LABEL, MODE_ORDER, MODE_TONE, PLATFORM_RULES, type ConnectorId, type ConnectorTest, type OppData, type Profile } from './types'
 
 /** What you sell, where to look, and how hard the hunter may push. Saved with {action:"profile"}. */
 export function SetupTab({ data }: { data: OppData }) {
@@ -151,6 +151,17 @@ export function SetupTab({ data }: { data: OppData }) {
         </div>
       </Card>
 
+      <Card>
+        <CardHeader title="Official connectors (MCP)" icon={<Plug />}
+          sub="Upwork and Contra through their official MCP servers — never scraping or browser automation. A platform switches from Assisted to API once its URL and Vault token are set." />
+        <div className="grid gap-3 p-4 lg:grid-cols-2">
+          {(['upwork', 'contra'] as ConnectorId[]).map(id => (
+            <ConnectorCard key={id} id={id} data={data} p={p} set={set} owner={owner} dirty={dirty}
+              entries={vault.data?.entries ?? []} loading={vault.isPending && owner} onVault={() => nav('/vault')} />
+          ))}
+        </div>
+      </Card>
+
       <div className="sticky bottom-0 z-10 -mx-4 flex flex-wrap items-center justify-end gap-2 border-t border-line bg-canvas/95 px-4 py-3 backdrop-blur sm:mx-0 sm:border sm:bg-surface">
         {missingFl && <span className="mr-auto text-[12px] text-warn">Freelancer.com is ticked but has no Vault token — hunts skip it.</span>}
         {dirty && !missingFl && <span className="mr-auto text-[12px] text-muted">Unsaved changes</span>}
@@ -191,6 +202,90 @@ function FreelancerEntry({ owner, value, onChange, auto, onAuto, entries, matche
                 access, including the API — turn this on only once Freelancer has given you that permission.</span></span>
           </label>
         </>}
+    </div>
+  )
+}
+
+const CONNECTOR_COPY: Record<ConnectorId, { name: string; match: RegExp; urlKey: 'upwork_mcp_url' | 'contra_mcp_url'; entryKey: 'upwork_entry' | 'contra_entry' }> = {
+  upwork: { name: 'Upwork', match: /upwork/i, urlKey: 'upwork_mcp_url', entryKey: 'upwork_entry' },
+  contra: { name: 'Contra', match: /contra/i, urlKey: 'contra_mcp_url', entryKey: 'contra_entry' },
+}
+
+function ConnectorCard({ id, data, p, set, owner, dirty, entries, loading, onVault }: {
+  id: ConnectorId; data: OppData; p: Profile; set: <K extends keyof Profile>(k: K, v: Profile[K]) => void
+  owner: boolean; dirty: boolean; entries: VaultData['entries']; loading: boolean; onVault: () => void
+}) {
+  const c = CONNECTOR_COPY[id]
+  const info = data.connectors?.[id]
+  const [result, setResult] = useState<ConnectorTest | null>(null)
+  const test = useOppAction<ConnectorTest>(r => setResult(r))
+  const url = p[c.urlKey]
+  const entry = p[c.entryKey]
+  const matching = entries.filter(e => c.match.test(`${e.platform} ${e.label ?? ''}`))
+  const list = matching.length ? matching : entries
+  const ready = Boolean(info?.ready)
+  return (
+    <div className="flex flex-col gap-2.5 border border-line px-3.5 py-3">
+      <div className="flex items-center gap-2">
+        <h4 className="text-[13.5px] font-semibold">{c.name}</h4>
+        <Badge tone={ready ? 'accent' : 'neutral'}>{ready ? 'API' : 'Assisted'}</Badge>
+        <span className="ml-auto text-[11.5px] text-faint">{ready ? 'Connected (saved)' : 'Not set up'}</span>
+      </div>
+      <Field label="MCP server URL" hint={info?.default_url ? <>Default <span className="font-mono">{info.default_url}</span> — {c.name} may publish a different one; https only.</> : <>Paste the URL {c.name} gives you; https only.</>}>
+        <Input value={url} maxLength={300} onChange={e => set(c.urlKey, e.target.value.trim())} placeholder="https://…" className="font-mono" />
+      </Field>
+      <div>
+        <p className="flex items-center gap-1.5 text-[12.5px] font-medium"><KeyRound className="size-3.5 text-muted" />Access token (from the Vault)</p>
+        {!owner ? (
+          <Note>{entry ? <>Using Vault entry <span className="font-mono">{entry}</span>. </> : 'No token chosen. '}Only the owner can choose a Vault entry.</Note>
+        ) : loading ? <Note>Loading the Vault…</Note>
+          : entries.length === 0 ? (
+            <Note>No Vault entries yet. <button type="button" className="text-accent hover:underline" onClick={onVault}>Add one in the Vault</button> — platform
+              “{c.name}”, kind token, access “Can act”, approval “Ask first time per project”.</Note>
+          ) : <>
+            <Select className="mt-1.5" value={entry} onChange={e => set(c.entryKey, e.target.value)} aria-label={`${c.name} Vault entry`}>
+              <option value="">None — stay assisted</option>
+              {list.map(e => <option key={e.id} value={e.id}>{e.label || e.platform} · {e.platform}{e.secret !== 'configured' ? ` (secret ${e.secret})` : ''}</option>)}
+            </Select>
+            {!matching.length && <Note>No entry has platform “{c.name}” — showing all entries.</Note>}
+            <Note>Sent only as a Bearer token to the URL above. The entry is reserved for Opportunities: teammates can’t use it through their own API calls.</Note>
+          </>}
+      </div>
+      {id === 'upwork' && <>
+        <Field label="AI label" hint="Upwork requires agent output to be labelled: this line is appended to every proposal sent through the connector.">
+          <Input value={p.ai_label} maxLength={200} onChange={e => set('ai_label', e.target.value)} placeholder="Drafted with AI assistance, reviewed by me." />
+        </Field>
+        <label className="flex cursor-pointer items-start gap-2 text-[12.5px]">
+          <input type="checkbox" checked={p.upwork_auto} onChange={e => set('upwork_auto', e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--c-accent)]" />
+          <span><b className="font-medium">Search Upwork on scheduled hunts too</b>
+            <span className="block text-muted">Off: only “Hunt now” searches it. Tick “Upwork” under Where to look as well.</span></span>
+        </label>
+      </>}
+      <ul className="list-disc space-y-0.5 pl-4 text-[12px] text-muted">
+        {(info?.notes ?? []).map(n => <li key={n}>{n}</li>)}
+        <li>Each proposal is a draft you approve in the Inbox; your approval is the confirmation Foundry sends. Client replies stay copy-and-send.</li>
+        <li>Built from public descriptions of the server — not yet verified against a live account. Test the connection to see its real tools.</li>
+      </ul>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="secondary" disabled={!ready || dirty} loading={test.isPending}
+          onClick={() => { setResult(null); test.mutate({ action: 'test_connector', platform: id }) }}>Test connection</Button>
+        {dirty && <span className="text-[11.5px] text-faint">Save first</span>}
+      </div>
+      {result && <ConnectorResult r={result} />}
+    </div>
+  )
+}
+
+function ConnectorResult({ r }: { r: ConnectorTest }) {
+  if (!r.ok) return <p className="border border-line bg-sunken px-3 py-2 text-[12px] text-warn">{r.error ?? 'The test failed.'}</p>
+  return (
+    <div className="space-y-1.5 border border-line bg-sunken px-3 py-2 text-[12px]">
+      <p className="text-ink">Connected{r.server?.name ? ` to ${r.server.name}${r.server.version ? ` ${r.server.version}` : ''}` : ''}: {r.tools?.length ?? 0} tools.</p>
+      {r.matched && Object.keys(r.matched).length > 0 && (
+        <p className="text-muted">Foundry uses: {Object.entries(r.matched).map(([op, t]) => <span key={op} className="mr-2 font-mono">{op}→{t}</span>)}</p>
+      )}
+      {r.missing && r.missing.length > 0 && <p className="text-warn">Not found: {r.missing.join(', ')}</p>}
+      <p className="text-faint"><span className="font-mono">{(r.tools ?? []).join(', ') || '(none)'}</span></p>
     </div>
   )
 }

@@ -18,8 +18,8 @@ the terms version/date it was built against. Re-check quarterly.
 
 | Platform | Mode | Notes (sources in the 2026-12-01 research notes) |
 |---|---|---|
-| **Upwork** | A (MCP) | Official MCP (`mcp.upwork.com`): find jobs, job details, rate insights, messages, **draft → confirm** for proposals/messages. Agent output must be labelled; agent actions (Connects) are charged to you; contracts and payments stay on Upwork. No scraping or proposal spam, even with an API key. |
-| **Contra** | A (MCP) | Official MCP with 60+ tools (proposals, invoices, payment links, messaging), every write prepare-and-confirm (drafts expire in 15 min). Best fit for invoices / payment links. |
+| **Upwork** | A (MCP) once connected, else B | Official MCP (`mcp.upwork.com`): find jobs, job details, rate insights, messages, **draft → confirm** for proposals/messages. Agent output must be labelled; agent actions (Connects) are charged to you; contracts and payments stay on Upwork. No scraping or proposal spam, even with an API key. Scheduled hunts use it only with the explicit `upwork_auto` opt-in. |
+| **Contra** | A (MCP) once connected, else B | Official MCP with 60+ tools (proposals, invoices, payment links, messaging), every write prepare-and-confirm (drafts expire in 15 min). Best fit for invoices / payment links. |
 | **Freelancer.com** | A (API), run as human-approved | Full REST API + sandbox (search, bids, milestones, messages). ToS §33 requires written permission for automated access incl. the API → personal use with per-bid approval; ask Freelancer for permission before heavier use. Scheduled hunts search it only with the explicit `freelancer_auto` opt-in (default off; "Hunt now" may); its Vault entry is reserved for Foundry (agents can't `call_api` it). |
 | **Fiverr** | B | No public API. Agents draft gig copy, buyer replies and deliverables; generic/unedited AI output fails Fiverr's quality bar. |
 | **PeoplePerHour** | B | No public API; proposals cost credits. Drafts only. |
@@ -52,3 +52,48 @@ model work on its tasks).
 `found → qualified → proposal_drafted → proposal_approved → sent → conversation → offer → won → project (delivery)
 → delivered → paid`, plus `lost / skipped`. Every arrow that touches the platform or a client is a draft the
 founder approves; a won opportunity becomes a Foundry project through the normal start approval.
+
+## Upwork and Contra MCP connectors (implemented 2026-12-01)
+
+**Unverified:** we have no real Upwork or Contra credentials. The connectors were built from the platforms' public
+descriptions and tested only against a local fake MCP server. Tool names, argument names, result shapes and even
+the server URLs may differ from what is live — which is why nothing is hard-wired (below). Use **Test connection**
+first and send us the tool list if it doesn't match.
+
+What is built (`james_monitoring/connectors/`):
+
+* `mcp.py` — a dependency-free MCP client over **Streamable HTTP** (JSON-RPC 2.0 POSTs; `application/json` and
+  `text/event-stream` answers; `Mcp-Session-Id` kept; `initialize` → `notifications/initialized` → `tools/list`
+  (paginated) → `tools/call`). https only, no credentials in the URL, every connection pinned to a validated public IP
+  (the agent tools' rules in `tools/web.py`), no proxies, **redirects never followed**, 30 s timeout, 2 MB per answer.
+* Auth is `Authorization: Bearer <token>`; the token comes **only** from `Runtime.vault_use` on the Vault entry the
+  founder chose (`upwork_entry` / `contra_entry`). Like the Freelancer.com entry, it becomes a **system entry**: agents
+  can't reach it through `call_api`/`deploy`. The token is scrubbed from every error and never written to results or
+  the audit log. Searches and connection tests use read access; a send uses act access (so an every-use grant for a
+  send is never spent by a search).
+* Tools are **discovered at runtime** (`tools/list`) and matched to Foundry's operations with a small alias table
+  (`upwork.py`, `contra.py`; a platform prefix like `upwork_find_jobs` also matches). Arguments are filled from each
+  tool's input schema. If the server's tools don't match, the error lists them: "this server's tools don't match what
+  Foundry expects: …".
+* **Hunting:** `search` (Upwork `find_jobs`, Contra `search_jobs`, or aliases) → opportunity rows (`platform`, ext id,
+  title, client, link, description, budget). "Hunt now" may search; scheduled hunts search Upwork only with
+  `upwork_auto` (default off).
+* **Proposals:** Foundry still drafts the text itself (`draft_proposal`) and files it in the Inbox. When the founder
+  approves it in the console, Foundry calls the platform's draft tool (Upwork `create_proposal_draft`/…, Contra
+  `prepare_proposal`/…) and then its confirm tool (`confirm_draft` / `confirm_proposal`) — the founder's approval
+  **is** the confirmation, and preparing + confirming in one step keeps Contra's 15-minute expiry harmless. Recorded
+  exactly once like the Freelancer.com bid: the Vault is settled first (`vault_ready`), a tool mismatch or a failed
+  draft leaves the proposal pending, and only a confirm that started can end "uncertain" (the founder settles it from
+  the lead; nothing is retried).
+* **Labelling:** every proposal sent through the Upwork connector ends with the profile's `ai_label` (default
+  "Drafted with AI assistance, reviewed by me.", editable in Opportunities → Setup).
+* **Settings** (Opportunities → Setup → Official connectors): `upwork_mcp_url` (default `https://mcp.upwork.com/mcp`
+  — may differ, editable), `upwork_entry`, `upwork_auto`, `contra_mcp_url` (no default: paste Contra's), `contra_entry`,
+  `ai_label`. A platform is **API** only when both its URL and entry are set; otherwise it stays **Assisted**. Only the
+  owner can choose Vault entries.
+* **Test connection:** `POST /api/opportunities {action: "test_connector", platform}` runs `initialize` + `tools/list`
+  (no tool call) and returns the tool names and which ones Foundry would use.
+
+Not built: client replies and messages through the connectors (still copy-and-send), Upwork rate insights, Contra
+invoices / payment links, OAuth "connect" buttons (the founder pastes a token into the Vault), and showing the Connects
+cost before approval.

@@ -1111,7 +1111,8 @@ class App:
 
     def opportunities_state(self) -> dict:
         from dataclasses import asdict
-        from .opportunities import PLATFORMS, hunter_of
+        from .opportunities import CONNECTED, PLATFORMS, connector_conf, hunter_of, mode_for
+        from .connectors import DEFAULT_URLS, SPECS
         store, p = self._opps(), self.rt.cfg.opportunities
         items = store.all()
         counts: dict[str, int] = {}
@@ -1127,33 +1128,40 @@ class App:
                     o["ask_execution"] = ""
         return {"profile": asdict(p), "items": shown, "counts": counts, "drafted_today": store.drafted_today(),
                 "hunter": {"id": h.id, "name": h.name} if h else None,
-                "platforms": {k: {"label": v[0], "mode": v[1], "url": v[2]} for k, v in PLATFORMS.items()}}
+                "platforms": {k: {"label": v[0], "mode": mode_for(k, p), "url": v[2]} for k, v in PLATFORMS.items()},
+                "connectors": {k: {"label": SPECS[k].label, "ready": all(connector_conf(k, p)),
+                                   "url": connector_conf(k, p)[0], "entry": connector_conf(k, p)[1],
+                                   "default_url": DEFAULT_URLS[k], "needs_label": SPECS[k].needs_label,
+                                   "notes": SPECS[k].notes} for k in CONNECTED}}
 
     @config_txn
     def opportunities_profile(self, b: dict) -> dict:
-        from .opportunities import parse_profile
+        from .opportunities import ENTRY_KEYS, parse_profile
         raw = self.raw()
         cur = dict(raw.get("opportunities") or {})
-        old_entry = str(cur.get("freelancer_entry") or "")
+        old_entries = {str(cur.get(k) or "") for k in ENTRY_KEYS} - {""}
         keys = ("enabled", "headline", "skills", "keywords", "exclude", "rate", "sources", "hunter", "min_score",
-                "daily_proposals", "every_hours", "freelancer_entry", "freelancer_auto", "portfolio")
+                "daily_proposals", "every_hours", "freelancer_entry", "freelancer_auto", "portfolio",
+                "upwork_mcp_url", "upwork_entry", "upwork_auto", "contra_mcp_url", "contra_entry", "ai_label")
         cur.update({k: b[k] for k in keys if k in b})
         prof = parse_profile(cur)
         cur["every_hours"] = prof.every_hours            # stored clamped (feeds: at least every 6h)
         if prof.hunter and not self.rt.cfg.member(prof.hunter):
             raise ValueError(f"No teammate {prof.hunter}.")
-        if prof.freelancer_entry:
-            self.rt.vault.get(prof.freelancer_entry)
+        new_entries = {getattr(prof, k) for k in ENTRY_KEYS} - {""}
+        for e in new_entries:
+            self.rt.vault.get(e)
         raw["opportunities"] = cur
         self.save_raw(raw)
-        # The chosen Freelancer.com entry is Foundry's own: teammates can't reach it through call_api.
-        if old_entry and old_entry != prof.freelancer_entry:
+        # The chosen platform entries (Freelancer.com, Upwork, Contra) are Foundry's own: teammates can't reach
+        # them through call_api/deploy.
+        for e in old_entries - new_entries:
             try:
-                self.rt.vault.set_system(old_entry, False)
+                self.rt.vault.set_system(e, False)
             except ValueError:
                 pass
-        if prof.freelancer_entry:
-            self.rt.vault.set_system(prof.freelancer_entry, True, "opportunities")
+        for e in new_entries:
+            self.rt.vault.set_system(e, True, "opportunities")
         self.load()
         return self.opportunities_state()
 
@@ -1187,7 +1195,14 @@ class App:
         action = str(b.get("action") or "")
         try:
             if action == "profile":
-                return self.opportunities_profile(b.get("profile") or {})
+                from .opportunities import ENTRY_KEYS
+                newp = b.get("profile") or {}
+                if user.get("role", "owner") != "owner" and any(
+                        k in newp and str(newp[k] or "") != str(getattr(prof, k)) for k in ENTRY_KEYS):
+                    raise PermissionError("Only the owner can choose a Vault entry for a platform.")
+                return self.opportunities_profile(newp)
+            if action == "test_connector":
+                return self._test_connector(str(b.get("platform") or ""), by)
             if action == "hunt":
                 return self.submit(hunt(rt, store, prof, manual=True), timeout=600)
             if action == "add":
@@ -1314,7 +1329,7 @@ class App:
         """Proposal / client reply approvals. API platforms send through the official API (exactly once);
         assisted platforms become 'approved — copy and send' for the founder. An approval only counts for the
         lead state it was drafted for: a stale one (lead re-drafted, withdrawn, closed) is rejected."""
-        from .opportunities import OppError, REPLYABLE, mode_of
+        from .opportunities import OppError, REPLYABLE, connector_ready, mode_of
         asks, store, prof = self.rt.asks, self._opps(), self.rt.cfg.opportunities
         with asks.decision_guard(ask_id):
             pre = asks.get(ask_id)
@@ -1351,6 +1366,8 @@ class App:
             if pre.kind == "proposal" and mode_of(o["platform"]) == "api" and o["platform"] == "freelancer" \
                     and prof.freelancer_entry:
                 return self._send_freelancer_bid(pre, o, by, note)
+            if pre.kind == "proposal" and connector_ready(o["platform"], prof):
+                return self._send_connector_proposal(pre, o, by, note)
             asks.decide(pre.id, "approved", by=by, note=note)
             if pre.kind == "proposal":
                 store.update(oid_, note="approved — copy it and send it on the platform", status="approved")
@@ -1412,6 +1429,99 @@ class App:
         store.note_sent()
         rt._audit("decision", by, "approved", pre.id, {"opp": o["id"], "sent": "freelancer api"})
         return f"{pre.id} approved — bid sent on Freelancer.com"
+
+    def _test_connector(self, platform: str, by: str) -> dict:
+        """initialize + tools/list against a connector's MCP server with its Vault token: the tool names it offers
+        and which of them Foundry would use. No tool is called."""
+        from . import connectors
+        from .connectors import base as cbase
+        from .opportunities import OppError, _vault_read, connector_conf
+        from .vault import NeedsApproval
+        prof, rt = self.rt.cfg.opportunities, self.rt
+        try:
+            spec = connectors.spec(platform)
+        except connectors.ConnectorError as err:
+            raise OppError(str(err)) from None
+        url, entry = connector_conf(platform, prof)
+        if not url or not entry:
+            raise OppError(f"Set {spec.label}'s MCP URL and Vault entry (and save) before testing the connection.")
+        try:
+            token = _vault_read(rt, prof, entry, f"test the {spec.label} MCP connection")
+        except NeedsApproval as err:
+            return {"platform": platform, "ok": False, "waiting": err.ask_id or "",
+                    "error": f"Using the Vault entry needs your approval first ({err.ask_id or 'see the Inbox'}). "
+                             "Approve it, then test again."}
+        try:
+            out = cbase.discover(spec, url, token)
+        except (connectors.MCPError, connectors.ConnectorError) as err:
+            msg = str(err).replace(token, "[secret]") if token else str(err)
+            rt._audit("system", by, "connector test failed", platform, {"error": msg[:300]})
+            return {"platform": platform, "ok": False, "error": msg[:500]}
+        rt._audit("system", by, "connector test", platform, {"tools": len(out["tools"]), "missing": out["missing"]})
+        return {**out, "ok": True}
+
+    def _send_connector_proposal(self, pre, o: dict, by: str, note: str) -> str:
+        """Upwork/Contra through their official MCP. Caller holds the ask's decision guard. The founder's console
+        approval is the confirmation: Foundry creates the platform draft, then confirms it. Nothing is recorded as an
+        execution until the confirm (the send) starts, so a Vault wait, a tool mismatch or a failed draft leaves the
+        proposal pending — never "uncertain"."""
+        from . import connectors
+        from .connectors import base as cbase
+        from .opportunities import PLATFORMS, connector_conf, hunter_of
+        from .vault import NeedsApproval
+        asks, store, prof, rt = self.rt.asks, self._opps(), self.rt.cfg.opportunities, self.rt
+        spec = connectors.spec(o["platform"])
+        url, entry = connector_conf(o["platform"], prof)
+        m = hunter_of(rt, prof)
+        if m is None:
+            raise AskError(f"{pre.id}: no hunter to send the proposal as — pick one in Opportunities setup.")
+        e = rt.vault.get(entry)
+        project = (e.get("projects") or [""])[0]
+        purpose = f"send a proposal on {spec.label} for {o.get('url') or o['ext']}"
+        vask = rt.vault_ready(m.id, project, entry, purpose, write=True, system=True)
+        if vask:
+            return (f"{pre.id} is waiting on the vault request {vask.id} — approve that credential use in the "
+                    "Inbox, then approve this proposal again. Nothing was sent.")
+        try:
+            token = rt.vault_use(m.id, project, entry, purpose, write=True, system=True)
+        except NeedsApproval as err:
+            return (f"{pre.id} is waiting on the vault request {err.ask_id or ''} — approve it, then approve this "
+                    "proposal again. Nothing was sent.")
+        except Exception as err:  # noqa: BLE001
+            raise AskError(f"{pre.id}: the {spec.label} token isn't usable ({str(err)[:160]}). Nothing was "
+                           "sent.") from None
+
+        def scrub(x) -> str:
+            return str(x).replace(token, "[secret]") if token else str(x)
+        text = o.get("proposal", "")
+        if spec.needs_label:
+            text = cbase.with_label(text, prof.ai_label or connectors.DEFAULT_LABEL)
+        try:
+            amount, days = float(o.get("amount") or 0), int(o.get("days") or 0)
+        except (TypeError, ValueError):
+            amount, days = 0.0, 0
+        try:
+            prepared = cbase.prepare_proposal(spec, url, token, str(o["ext"]), text, amount, days)
+        except (connectors.MCPError, connectors.ConnectorError) as err:
+            raise AskError(f"{pre.id}: {scrub(err)[:400]} Nothing was sent; approve again to retry.") from None
+        except Exception as err:  # noqa: BLE001 — the draft is not a send
+            raise AskError(f"{pre.id}: creating the {spec.label} draft failed ({type(err).__name__}). Nothing was "
+                           "sent; approve again to retry.") from None
+        asks.start_execution(pre, by)
+        try:
+            cbase.confirm(prepared)
+        except Exception as err:  # noqa: BLE001
+            asks.finish_execution(pre.id, "uncertain", type(err).__name__)
+            raise AskError(f"{pre.id}: confirming the proposal on {spec.label} failed or is uncertain "
+                           f"({scrub(err)[:160]}). Check {spec.label}, then use “I sent it manually” or “It wasn't "
+                           "sent” on the lead; nothing will be retried.") from None
+        asks.decide(pre.id, "approved", by=by, note=note)
+        asks.finish_execution(pre.id, "succeeded")
+        store.update(o["id"], note=f"proposal sent via the {spec.label} MCP connector", status="sent",
+                     sent_text=text[:6000])
+        store.note_sent()
+        rt._audit("decision", by, "approved", pre.id, {"opp": o["id"], "sent": f"{o['platform']} mcp"})
+        return f"{pre.id} approved — proposal sent on {PLATFORMS[o['platform']][0]}"
 
     # -- web tools ----------------------------------------------------------------------------
     def tools_state(self) -> dict:

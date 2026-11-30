@@ -21,11 +21,24 @@ export interface Profile {
   enabled: boolean; headline: string; skills: string[]; keywords: string[]; exclude: string[]; rate: string
   sources: string[]; hunter: string; min_score: number; daily_proposals: number; every_hours: number
   freelancer_entry: string; freelancer_auto: boolean; portfolio: string
+  upwork_mcp_url: string; upwork_entry: string; upwork_auto: boolean
+  contra_mcp_url: string; contra_entry: string; ai_label: string
 }
 export interface PlatformInfo { label: string; mode: Mode; url: string }
+/** An official MCP connector (Upwork, Contra): "api" mode once both its URL and Vault entry are set. */
+export interface ConnectorInfo {
+  label: string; ready: boolean; url: string; entry: string; default_url: string; needs_label: boolean; notes: string[]
+}
+export type ConnectorId = 'upwork' | 'contra'
+/** POST {action:"test_connector"} — initialize + tools/list only, no tool is called. */
+export interface ConnectorTest {
+  platform: string; ok: boolean; error?: string; waiting?: string
+  tools?: string[]; matched?: Record<string, string>; missing?: string[]; server?: Record<string, string>; protocol?: string
+}
 export interface OppData {
   profile: Profile; items: Opp[]; counts: Record<string, number>; drafted_today: number
   hunter: { id: string; name: string } | null; platforms: Record<string, PlatformInfo>
+  connectors?: Partial<Record<ConnectorId, ConnectorInfo>>
 }
 export interface HuntResult { new: number; scored: number; errors: Record<string, string> }
 export interface WonResult { opportunity: Opp; project: string; ask: string; questions?: string[]; platform?: string }
@@ -47,8 +60,8 @@ export const PLATFORM_RULES: Record<string, { does: string; rule: string }> = {
   himalayas: { does: 'Reads the public job feed', rule: 'Keep the application link unchanged; keep attribution; drop expired jobs.' },
   hn: { does: 'Reads the monthly “Who is hiring” thread', rule: 'Link to the original HN comment.' },
   freelancer: { does: 'Searches projects via the official API; sends a bid only after you approve it', rule: 'Personal use with per-bid approval (ToS §33) — ask Freelancer for permission before heavier use.' },
-  upwork: { does: 'Drafts proposals and replies for you to send', rule: 'No scraping or proposal spam; agent output must be labelled; contracts and payments stay on Upwork.' },
-  contra: { does: 'Drafts proposals and replies for you to send', rule: 'Every write is prepare-and-confirm; invoices and payments stay on Contra.' },
+  upwork: { does: 'With the official MCP connector: searches jobs and sends a proposal (draft → confirm) only after you approve it. Without it: drafts for you to send', rule: 'No scraping or proposal spam; agent output is labelled; Connects are charged for agent actions too; contracts and payments stay on Upwork.' },
+  contra: { does: 'With the official MCP connector: searches jobs and sends a proposal (prepare → confirm) only after you approve it. Without it: drafts for you to send', rule: 'Every write is prepare-and-confirm; invoices and payments stay on Contra.' },
   fiverr: { does: 'Drafts gig copy and buyer replies for you to send', rule: 'No public API; generic or unedited AI output fails Fiverr’s quality bar — edit before sending.' },
   peopleperhour: { does: 'Drafts proposals for you to send', rule: 'No public API; proposals cost credits — send only the ones worth it.' },
   manual: { does: 'Drafts for leads you paste in', rule: 'You send everything yourself, wherever the lead came from.' },

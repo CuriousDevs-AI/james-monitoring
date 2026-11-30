@@ -75,6 +75,13 @@ class Profile:
     freelancer_auto: bool = False                           # scheduled hunts may search the Freelancer.com API
                                                             # (ToS §33: off unless the founder opts in explicitly)
     portfolio: str = ""                                     # proof points the hunter may cite (owner-written)
+    # Official MCP connectors (mode A). A platform is "api" only when both its URL and its Vault entry are set.
+    upwork_mcp_url: str = "https://mcp.upwork.com/mcp"
+    upwork_entry: str = ""                                  # Vault entry with the Upwork MCP bearer token
+    upwork_auto: bool = False                               # scheduled hunts may search Upwork (opt-in)
+    contra_mcp_url: str = ""
+    contra_entry: str = ""
+    ai_label: str = "Drafted with AI assistance, reviewed by me."   # appended to Upwork proposals (their rule)
 
 
 def parse_profile(raw) -> Profile:
@@ -93,7 +100,52 @@ def parse_profile(raw) -> Profile:
                    min_score=min_score, daily_proposals=cap, every_hours=every,
                    freelancer_entry=str(raw.get("freelancer_entry") or ""),
                    freelancer_auto=raw.get("freelancer_auto") is True,
-                   portfolio=str(raw.get("portfolio") or "")[:3000])
+                   portfolio=str(raw.get("portfolio") or "")[:3000],
+                   upwork_mcp_url=_mcp_url(raw.get("upwork_mcp_url", Profile.upwork_mcp_url), "Upwork"),
+                   upwork_entry=str(raw.get("upwork_entry") or ""), upwork_auto=raw.get("upwork_auto") is True,
+                   contra_mcp_url=_mcp_url(raw.get("contra_mcp_url", ""), "Contra"),
+                   contra_entry=str(raw.get("contra_entry") or ""),
+                   ai_label=" ".join(str(raw.get("ai_label", Profile.ai_label) or "").split())[:200])
+
+
+def _mcp_url(v, name: str) -> str:
+    from .connectors.mcp import SCHEMES
+    v = str(v or "").strip()
+    m = re.fullmatch(r"([a-z]+)://[A-Za-z0-9.-]+(:\d{1,5})?(/[\w./~%-]*)?(\?[\w=&%.-]*)?", v)
+    if v and (not m or m.group(1) not in SCHEMES or len(v) > 300):
+        raise ValueError(f"opportunities: the {name} MCP URL must be an https:// address")
+    return v
+
+
+# -- official MCP connectors (Upwork, Contra) -------------------------------------------------------------
+CONNECTED = ("upwork", "contra")
+ENTRY_KEYS = ("freelancer_entry", "upwork_entry", "contra_entry")       # Vault entries reserved for Foundry
+
+
+def connector_conf(platform: str, p: Profile) -> tuple[str, str]:
+    """(MCP URL, Vault entry) for a connector platform, or ("", "")."""
+    if platform not in CONNECTED:
+        return "", ""
+    return getattr(p, f"{platform}_mcp_url"), getattr(p, f"{platform}_entry")
+
+
+def connector_ready(platform: str, p: Profile) -> bool:
+    url, entry = connector_conf(platform, p)
+    return bool(url and entry)
+
+
+def mode_for(platform: str, p: Profile) -> str:
+    """The mode Foundry actually uses: Upwork/Contra are "api" once their connector is set up, else assisted."""
+    return "api" if connector_ready(platform, p) else mode_of(platform)
+
+
+def auto_allowed(platform: str, p: Profile) -> bool:
+    """May a scheduled (not manual) hunt use this platform's API? Freelancer.com and Upwork need an opt-in."""
+    if platform == "freelancer":
+        return p.freelancer_auto
+    if platform == "upwork":
+        return p.upwork_auto
+    return True
 
 
 def oid(platform: str, ext: str) -> str:
@@ -363,7 +415,7 @@ def mode_of(platform: str) -> str:
 async def hunt(rt, store: OppStore, profile: Profile, fetch=None, manual: bool = False) -> dict:
     """Pull new leads from the enabled sources, drop excluded ones, score the new ones. Read-only on platforms.
     The Freelancer.com API is searched only by a manual hunt, or by scheduled ones when the founder opted in
-    (`freelancer_auto`, ToS §33)."""
+    (`freelancer_auto`, ToS §33); the same holds for Upwork's MCP (`upwork_auto`)."""
     fetch = fetch or (lambda src, kw: fetch_feed(src, kw))      # looked up at call time (tests patch it)
     hunter = hunter_of(rt, profile)
     if hunter is None:
@@ -376,6 +428,13 @@ async def hunt(rt, store: OppStore, profile: Profile, fetch=None, manual: bool =
             elif src == "freelancer" and profile.freelancer_entry and (manual or profile.freelancer_auto):
                 token = _vault_read(rt, profile)
                 rows = await asyncio.to_thread(freelancer_search, token, profile.keywords)
+            elif src in CONNECTED and connector_ready(src, profile) and (manual or auto_allowed(src, profile)):
+                from . import connectors
+                from .connectors import base as cbase
+                url, entry = connector_conf(src, profile)
+                token = _vault_read(rt, profile, entry, f"search {PLATFORMS[src][0]} jobs (MCP)")
+                rows = await asyncio.to_thread(cbase.search_jobs, connectors.spec(src), url, token,
+                                               profile.keywords)
             else:
                 continue
         except Exception as e:  # noqa: BLE001 — one source failing never stops the others
@@ -394,14 +453,14 @@ async def hunt(rt, store: OppStore, profile: Profile, fetch=None, manual: bool =
     return {"new": len(new_ids), "scored": scored, "errors": errors}
 
 
-def _vault_read(rt, profile: Profile) -> str:
-    """The Freelancer.com token for read-only search: the hunter's scoped Vault entry, read access only — so an
-    every_use grant given for a bid (act) is never spent by a search. A system use (Foundry's own path)."""
+def _vault_read(rt, profile: Profile, entry: str = "", purpose: str = "search Freelancer.com projects") -> str:
+    """A platform token for a read (search, connection test): the hunter's scoped Vault entry, read access only — so
+    an every_use grant given for a bid (act) is never spent by a search. A system use (Foundry's own path)."""
+    entry = entry or profile.freelancer_entry
     m = need_hunter(rt, profile)
-    e = rt.vault.get(profile.freelancer_entry)
+    e = rt.vault.get(entry)
     project = (e.get("projects") or [""])[0]
-    return rt.vault_use(m.id, project, profile.freelancer_entry, "search Freelancer.com projects", write=False,
-                        system=True)
+    return rt.vault_use(m.id, project, entry, purpose, write=False, system=True)
 
 
 async def score(rt, store: OppStore, profile: Profile, ids: list[str]) -> tuple[int, list[str]]:
