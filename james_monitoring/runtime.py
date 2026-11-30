@@ -1061,6 +1061,39 @@ class Runtime:
         mm = self.cfg.member(room)
         return f"1:1 {self.cfg.owner_name} ↔ {mm.name if mm else room}"
 
+    def _budgeted_context(self, m: Member, ev: Event) -> tuple[str, str, str]:
+        """Assemble the prompt's variable parts inside a budget sized to this model's context window (memory.py):
+        the brief, project memory and the current room come first; the wide board and other rooms are trimmed first.
+        Persona and the action rules are never trimmed (they are outside these sections)."""
+        from . import memory as mem
+        purpose = "work" if ev.task else ""
+        try:
+            conf = self.cfg.llm_for(m, ev.project, purpose)
+        except Exception:  # noqa: BLE001
+            conf = self.cfg.llm
+        room = self.room_of(m, ev)
+        summary = mem.Summaries(self.ws.root).get(room).get("text", "")
+        pmem = mem.project_memory(self.ws, m.id, ev.project) if ev.project else ""
+        fixed = mem.tokens(self.ws.persona(m.id)) + mem.tokens(self.roster()) + 2500    # persona, roster, rules
+        budget = max(1500, mem.prompt_budget(conf) - fixed - HISTORY_TURNS * 250)
+        sections = [
+            ("brief", self.project_brief(m, ev.project), 1),
+            ("project_memory", f"## What you learned on this project\n{pmem}" if pmem else "", 1),
+            ("memory", self.ws.memory(m.id), 1),
+            ("summary", f"## Earlier in this room (verified summary; [msg:N] = message number)\n{summary}"
+             if summary else "", 2),
+            ("conversation", self.conversation_context(m, ev), 2),
+            ("charter", self.ws.charter(), 3),
+            ("board", self.context_for(m), 4),
+        ]
+        kept, cut = mem.fit([s for s in sections if s[1]], budget)
+        got = dict(kept)
+        if cut:
+            log.info("prompt for %s trimmed to fit %s tokens: %s", m.id, budget, ", ".join(cut))
+        context = "\n\n".join(got[n] for n in ("brief", "project_memory", "summary", "board", "conversation")
+                                if got.get(n))
+        return context, got.get("charter", ""), got.get("memory", "")
+
     def conversation_context(self, m: Member, ev: Event) -> str:
         """The current room's recent messages (everyone's, from every channel) + a glance at the member's other rooms,
         so a project's people all know what was said there — like a real team channel."""
@@ -1177,13 +1210,7 @@ class Runtime:
                        f"your tasks are private to them: never share them with the team. Keep their day organised: "
                        f"personal tasks (create_task with owner = you), reminders (remind), and delegate company work "
                        f"to the team with create_task / message_agent when they ask.")
-        context = self.context_for(m)
-        brief = self.project_brief(m, ev.project)
-        if brief:
-            context = brief + "\n\n" + context
-        convo = self.conversation_context(m, ev)
-        if convo:
-            context += "\n\n" + convo
+        context, charter, memory_text = self._budgeted_context(m, ev)
         bspec = browser_spec(self.cfg.browser, m.id) if not m.assistant else ""
         tspec = "" if m.assistant else webtools.spec_for(
             self.cfg.tools, has_api=any(e.get("base_url") for e in self.vault.for_member(m.id, ev.project)))
@@ -1195,7 +1222,7 @@ class Runtime:
                                                         *(TOOL_ACTIONS if tspec else ()))}
         system = build_system(
             company=self.cfg.company, today=today(self.cfg.timezone).isoformat(),
-            charter=self.ws.charter(), persona=self.ws.persona(m.id), memory=self.ws.memory(m.id),
+            charter=charter, persona=self.ws.persona(m.id), memory=memory_text,
             member_name=m.name, member_role=m.role, roster=self.roster(), context=context,
             owner_name=self.cfg.owner_name, can_run_code=self.executor.enabled and not m.monitor,
             channel=channel, needs_approval=[a for a, lv in gated.items() if lv == "red"
@@ -1823,7 +1850,12 @@ class Runtime:
             pinned = from_owner and (flag in ("true", "1", "yes") or (
                 flag not in ("false", "0", "no") and
                 bool(re.search(r"\b(don'?t|do not|never|always|instead|wrong|not like|stop|use)\b", ev.text, re.I))))
-            self.ws.remember(m.id, note, pinned=pinned)
+            if ev.project and not pinned:
+                # what an agent learns while on a project stays with that project (client A ≠ client B)
+                from .memory import remember_for_project
+                remember_for_project(self.ws, m.id, ev.project, note)
+            else:
+                self.ws.remember(m.id, note, pinned=pinned)
             return ""
         if t == "message_agent":
             to = (a.get("to") or "").lower()

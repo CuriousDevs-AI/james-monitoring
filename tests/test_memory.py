@@ -53,3 +53,45 @@ def test_summaries_and_project_memory(tmp_path):
     memory.remember_for_project(ws, "riya", "blog", "Uses Ghost")
     assert "Stripe" in memory.project_memory(ws, "riya", "shop")
     assert "Ghost" not in memory.project_memory(ws, "riya", "shop")    # facts stay with their project
+
+
+def test_runtime_budgets_prompt_and_folds_summaries(tmp_path, monkeypatch):
+    from james_monitoring.llm.fake import FakeLLM
+    from james_monitoring.runtime import Event
+    from james_monitoring.server import App
+    shared = FakeLLM()
+    monkeypatch.setattr("james_monitoring.runtime.make_llm", lambda conf: shared)
+    monkeypatch.setattr("james_monitoring.server.make_llm", lambda conf: shared)
+    monkeypatch.setattr("james_monitoring.scheduler.due_jobs", lambda cfg, state, at: [])
+    app = App(tmp_path / "c", telegram=False)
+    app.base.mkdir(parents=True)
+    app.load()
+    app.setup({"company": "Acme", "owner": "Maria", "timezone": "Europe/Madrid", "provider": "fake"})
+    app.admin.add(name="Riya", role="Engineer", token="")
+    app.load()
+    app.rt.llm = shared
+    app.project_save({"name": "Shop", "members": ["riya"]})
+    rt = app.rt
+    try:
+        # a huge board must not crowd out the persona: budget for an 8k local model
+        for i in range(300):
+            rt.tasks.create(title=f"Backlog item number {i} with a long descriptive title", owner="riya",
+                            created_by="maria", project="shop")
+        monkeypatch.setattr(memory, "prompt_budget", lambda conf: 3000)
+        ev = Event("dm", "status?", sender="maria", project="shop")
+        context, charter, mem_text = rt._budgeted_context(rt.cfg.member("riya"), ev)
+        assert memory.tokens(context + charter + mem_text) <= 3000
+        # remember on a project goes to that project's memory and comes back only there
+        shared.push({"reply": "Noted.", "actions": [{"type": "remember", "note": "Client wants Stripe checkout"}]})
+        app.submit(rt.dispatch("riya", ev), timeout=30)
+        assert "Stripe" in memory.project_memory(rt.ws, "riya", "shop")
+        assert "Stripe" not in rt.ws.memory("riya")
+        # 40 messages in the room → fold the old ones into a verified summary
+        for i in range(40):
+            rt.chat.append("team", "maria", f"Decision {i}: ship T-00{i % 9 + 1}")
+        shared.push({"summary": "## Decisions\n- Decision 3: ship T-004 [msg:3]\n- Invented 9999 [msg:2]"})
+        assert app.submit(memory.summarize_room(rt, "team", rt.cfg.monitor), timeout=30)
+        s = memory.Summaries(rt.ws.root).get("team")
+        assert "T-004" in s["text"] and "9999" not in s["text"] and s["upto"] >= 20
+    finally:
+        app.close()

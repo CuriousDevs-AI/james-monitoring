@@ -130,15 +130,16 @@ def verify_summary(text: str, messages: list[dict], previous: str = "") -> str:
 async def summarize_room(rt, room: str, member, keep_recent: int = 12, min_new: int = 20) -> bool:
     """Fold messages older than the last `keep_recent` into the room's rolling summary (background, verified)."""
     import asyncio
-    chat = getattr(rt.bus, "chat", None) or getattr(getattr(rt.bus, "hub", None), "chat", None)
+    chat = getattr(rt, "chat", None)
     if chat is None:
-        return False
-    msgs = [m for m in chat.since(room, -1) if m.get("kind") != "internal"]
-    if len(msgs) <= keep_recent:
         return False
     store = Summaries(rt.ws.root)
     cur = store.get(room)
-    old = [m for m in msgs[:-keep_recent] if int(m.get("i", -1)) > cur["upto"]]
+    newest = chat.last_index(room)
+    if newest - cur["upto"] <= keep_recent:
+        return False
+    msgs = chat.since(room, cur["upto"], limit=300)            # continues where the last summary stopped
+    old = [m for m in msgs if int(m.get("i", -1)) <= newest - keep_recent and m.get("kind") != "internal"]
     if len(old) < min_new:
         return False
     payload = {"previous_summary": cur["text"], "new_messages": [

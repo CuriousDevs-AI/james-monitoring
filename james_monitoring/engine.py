@@ -341,11 +341,31 @@ async def run_flow(rt) -> str:
                 line = f"{pid}: replenish error {type(e).__name__}"
             if line:
                 lines.append(line)
+    lines += await fold_summaries(rt)
     busy = set(rt.turns)
     digest = await rt.run_work_session(skip=busy, manager_round=False)
     if digest:
         lines.append(digest)
     return "\n".join(lines)
+
+
+async def fold_summaries(rt, max_rooms: int = 3) -> list[str]:
+    """Background compaction: fold old chat of the busiest rooms into their verified rolling summaries."""
+    from .memory import summarize_room
+    mgr = rt.cfg.monitor
+    if not mgr or rt.paused(mgr.id):
+        return []
+    rooms = ["team"] + [f"p-{pid}" for pid, p in rt.cfg.projects.items() if p.status == "active"]
+    out = []
+    for room in rooms:
+        if len(out) >= max_rooms:
+            break
+        try:
+            if await summarize_room(rt, room, mgr):
+                out.append(f"{room}: older chat folded into its summary")
+        except Exception:  # noqa: BLE001
+            log.exception("summary of %s failed", room)
+    return out
 
 
 def flow_due(cfg, state: dict, at: datetime) -> bool:
