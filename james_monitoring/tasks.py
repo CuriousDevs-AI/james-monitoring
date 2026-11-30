@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .fileio import atomic_write, path_lock
 from .mdoc import MDoc
-from .util import parse_date, slugify, today
+from .util import now, parse_date, slugify, today
 
 STATUSES = ["todo", "doing", "review", "blocked", "done", "cut"]
 OPEN = {"todo", "doing", "review", "blocked"}
@@ -118,7 +118,7 @@ class TaskStore:
     def _parsed(self, p: Path) -> tuple | None:
         """(key, doc, digest) for one file, parsed at most once per (mtime, size)."""
         st = p.stat()
-        key = (st.st_mtime_ns, st.st_size)
+        key = (st.st_ino, st.st_mtime_ns, st.st_size)
         hit = self._cache.get(p)
         if not hit or hit[0] != key:
             import hashlib
@@ -359,6 +359,9 @@ class TaskStore:
             t.doc.meta["blocked_on"] = blocked_on if status == "blocked" else ""
             if t.status != status:
                 t.doc.meta["status_since"] = today(self.tz).isoformat()
+                if status == "review":                      # a fresh review always starts at QA (engine.py)
+                    t.doc.meta.pop("review_stage", None)
+                    t.doc.meta["review_stage_since"] = now(self.tz).isoformat(timespec="seconds")
             t.doc.meta["status"] = status
             line = f"- {today(self.tz).isoformat()} — {by}: {status}" + (f" — {note}" if note else "")
             t.doc.add_line("Log", line, newest_first=True)
@@ -383,9 +386,14 @@ class TaskStore:
                     out.append(t2)
         return out
 
-    def mark_rework(self, task_id: str) -> Task:
+    def mark_rework(self, task_id: str, reset_review: bool = False) -> Task:
+        """`reset_review`: the founder asked for changes — the next review starts over (QA, round 0)."""
         with self._editing(task_id) as t:
             t.doc.meta["rework"] = True
+            if reset_review:
+                t.doc.meta.pop("review_stage", None)
+                t.doc.meta.pop("review_stage_since", None)
+                t.doc.meta["review_rounds"] = 0
             self.save(t)
             return t
 

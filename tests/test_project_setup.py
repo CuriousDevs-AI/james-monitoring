@@ -94,6 +94,8 @@ def test_draft_then_approve_starts_project_exactly_once(app):
     assert cfg.projects[pid].status == "active" and cfg.projects[pid].lead == "lena"
     assert {m.id for m in cfg.project_members(pid)} >= {"riya", "lena"}
     assert app.rt.asks.get(ask_id).execution["status"] == "succeeded"
+    from james_monitoring.engine import _replenish_due
+    assert not _replenish_due(app.rt, pid)                    # activation's planner run is the first plan
     assert any(e["action"] == "hire" and e["target"] == "lena" for e in app.rt.audit.entries(limit=50))
     from james_monitoring.project_plans import ProjectPlan
     plan = wait_for(lambda: ProjectPlan(app.rt, pid).read())             # planner kicked in the background

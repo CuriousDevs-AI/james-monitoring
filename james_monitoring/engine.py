@@ -13,6 +13,7 @@ the task log, never trusted blindly. Reviews use the `review` model route (ideal
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -62,7 +63,18 @@ def _json(text: str) -> dict:
     return _json_object(text)
 
 
+class OverBudget(ValueError):
+    """The member already spent today's token budget: no model call is made."""
+
+
+def over_budget(rt, member) -> bool:
+    cap = int(getattr(rt.cfg, "daily_tokens_per_agent", 0) or 0)
+    return bool(cap and rt._usage_today(member.id) >= cap)
+
+
 async def _ask_model(rt, member, project: str, purpose: str, system: str, payload: dict) -> dict:
+    if over_budget(rt, member):
+        raise OverBudget(f"{member.name} is over today's token budget")
     llm = rt.llm_for(member, project, purpose)
     msgs = [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
     for attempt in range(2):
@@ -106,6 +118,34 @@ def reviewer_for(rt, task) -> object | None:
     return mgr if mgr and mgr.id != task.owner else None
 
 
+def _code_evidence(rt, task, limit: int = 8000) -> dict:
+    """The task's code change: diffstat + a bounded diff of its working branch vs the main branch, and the latest
+    recorded coding run. Empty when the project has no repo or the task has no branch."""
+    from pathlib import Path
+
+    from .executor import ExecutorError, _git
+    out: dict = {}
+    run = task.doc.meta.get("last_code_run")
+    if isinstance(run, dict) and run:
+        out["last_code_run"] = {k: str(v)[:1500] for k, v in run.items()}
+    p = rt.cfg.projects.get(task.project)
+    if not p or not p.repo or not (Path(p.repo) / ".git").exists():
+        return out
+    repo = Path(p.repo)
+    branch = rt.executor.branch_for(task.id)
+    try:
+        if not _git(repo, "branch", "--list", branch, timeout=30):
+            return out
+        rng = f"{p.main_branch}...{branch}"
+        out["branch"] = branch
+        out["diffstat"] = _git(repo, "diff", "--stat", rng, timeout=30)[:4000] or "(no changes)"
+        diff = _git(repo, "diff", rng, timeout=60)
+        out["diff"] = diff[:limit] + (f"\n…(diff truncated, {len(diff) - limit} more chars)" if len(diff) > limit else "")
+    except ExecutorError as e:
+        out["git_error"] = str(e)[:300]
+    return out
+
+
 def _evidence(rt, task, limit: int = 12_000) -> dict:
     out_files, used = {}, 0
     for path in re.findall(r"((?:docs|tasks|reports)/[\w./-]+\.\w+)", task.doc.sections.get("Output", "")):
@@ -120,48 +160,107 @@ def _evidence(rt, task, limit: int = 12_000) -> dict:
     return {"task": task.id, "title": task.title, "goal": task.doc.sections.get("Goal", ""),
             "done_means": task.doc.sections.get("Done means", ""),
             "log": "\n".join(task.doc.sections.get("Log", "").splitlines()[:30]),
-            "output": task.doc.sections.get("Output", ""), "output_files": out_files}
+            "output": task.doc.sections.get("Output", ""), "output_files": out_files,
+            "code": _code_evidence(rt, task, max(2000, limit * 2 // 3))}
 
 
-def _note(rt, task_id: str, line: str) -> None:
+class Stale(Exception):
+    """The task moved (status or review stage changed) while a model was thinking: drop the result."""
+
+
+@contextlib.contextmanager
+def _fresh(rt, task_id: str, stage: str | None = None):
+    """Re-read the task under the task write lock (after a model await) and yield it only if it is still in
+    review at `stage` (any stage when None). Raises Stale otherwise."""
+    with rt.tasks._editing(task_id) as t:
+        if t.status != "review" or (stage is not None and str(t.doc.meta.get("review_stage") or "qa") != stage):
+            raise Stale(task_id)
+        yield t
+
+
+def _stamp(rt) -> str:
+    return now(rt.cfg.timezone).isoformat(timespec="seconds")
+
+
+def _note(rt, task_id: str, line: str, stage: str | None = None) -> None:
     try:
-        t = rt.tasks.get(task_id)
-        t.doc.add_line("Log", f"- {now(rt.cfg.timezone).date().isoformat()} — {line}")
-        rt.tasks.save(t)
-    except TaskError:
+        with _fresh(rt, task_id, stage) as t:
+            t.doc.add_line("Log", f"- {now(rt.cfg.timezone).date().isoformat()} — {line}")
+            rt.tasks.save(t)
+    except (TaskError, Stale):
         pass
 
 
-def _set_stage(rt, task_id: str, stage: str, rounds: int | None = None) -> None:
-    t = rt.tasks.get(task_id)
-    t.doc.meta["review_stage"] = stage
-    if rounds is not None:
-        t.doc.meta["review_rounds"] = rounds
-    rt.tasks.save(t)
+def _set_stage(rt, task_id: str, stage: str, rounds: int | None = None, expect: str | None = None,
+               note: str = "") -> None:
+    """Move the review to `stage` — only if the task is still in review at `expect` (raises Stale otherwise)."""
+    with _fresh(rt, task_id, expect) as t:
+        if note:
+            t.doc.add_line("Log", f"- {now(rt.cfg.timezone).date().isoformat()} — {note}")
+        t.doc.meta["review_stage"] = stage
+        t.doc.meta["review_stage_since"] = _stamp(rt)
+        if rounds is not None:
+            t.doc.meta["review_rounds"] = rounds
+        rt.tasks.save(t)
 
 
-async def _send_back(rt, task, by, feedback: str, rounds: int) -> None:
+async def _send_back(rt, task, by, feedback: str, rounds: int, stage: str) -> str:
+    """Return the task to its owner with the reviewer's feedback. The move uses the founder's authority (a review
+    send-back isn't subject to the worker's MAX_DOING / Done-means checks); if even that fails, the founder decides —
+    never a silent no-op that loops. Returns the new status, or "owner" when the founder must decide."""
     if rounds >= MAX_REVIEW_ROUNDS:
-        _set_stage(rt, task.id, "owner", rounds)
-        _note(rt, task.id, f"{by.name}: still failing after {rounds} review rounds — the founder decides")
+        _set_stage(rt, task.id, "owner", rounds, expect=stage,
+                   note=f"{by.name}: still failing after {rounds} review rounds — the founder decides")
         await rt.bus.send_owner(by.id, f"⚠️ {task.id} ({task.title}) still fails review after {rounds} rounds: "
                                        f"{feedback[:300]} — please decide.")
-        return
-    try:
-        rt.tasks.set_status(task.id, "doing", by=by.id, note=f"review: {feedback[:300]}")
-    except TaskError:
-        pass
-    t = rt.tasks.get(task.id)
-    t.doc.add_line("Feedback", f"- {by.name} (review round {rounds}): {feedback.strip()[:1500]}")
-    t.doc.meta["rework"] = True
-    t.doc.meta["review_stage"] = ""
-    t.doc.meta["review_rounds"] = rounds
-    rt.tasks.save(t)
+        return "owner"
+    error, target = "", ""
+    with _fresh(rt, task.id, stage):
+        for cand in ("doing", "todo"):
+            try:
+                rt.tasks.set_status(task.id, cand, by=rt.owner_id, note=f"review by {by.name}: {feedback[:300]}")
+                target = cand
+                break
+            except TaskError as e:
+                error = str(e)
+        if target:
+            t = rt.tasks.get(task.id)
+            t.doc.add_line("Feedback", f"- {by.name} (review round {rounds}): {feedback.strip()[:1500]}")
+            t.doc.meta["rework"] = True
+            t.doc.meta["review_stage"] = ""
+            t.doc.meta.pop("review_stage_since", None)
+            t.doc.meta["review_rounds"] = rounds
+            rt.tasks.save(t)
+    if not target:
+        log.error("review send-back of %s failed: %s", task.id, error)
+        _set_stage(rt, task.id, "owner", rounds, expect=stage,
+                   note=f"{by.name} asked for changes but the task couldn't be moved back ({error[:160]}) — "
+                        "the founder decides")
+        await rt.bus.send_owner(by.id, f"⚠️ {task.id} ({task.title}) failed review but couldn't be sent back to "
+                                       f"{task.owner} ({error[:200]}). Feedback: {feedback[:300]} — please decide.")
+        return "owner"
     rt._audit("agent", by.id, "review: changes requested", task.id, feedback[:300])
+    return target
+
+
+def _qa_feedback(v: dict, failed: list) -> str:
+    fb = str(v.get("feedback") or "").strip()
+    if fb:
+        return fb
+    items = ", ".join(str(c.get("item", "")).strip() for c in failed if str(c.get("item", "")).strip())[:400]
+    return f"Show evidence for: {items}" if items else "QA found no evidence the Done-means are met."
 
 
 async def review_one(rt, task) -> str:
-    """Advance one task in `review` by one stage. Returns what happened (for the digest)."""
+    """Advance one task in `review` by one stage. Returns what happened (for the digest). A task that moved while
+    the reviewer was thinking is left alone (the stale verdict is dropped)."""
+    try:
+        return await _review_one(rt, task)
+    except Stale:
+        return f"{task.id}: changed during review — verdict dropped"
+
+
+async def _review_one(rt, task) -> str:
     stage = str(task.doc.meta.get("review_stage") or "qa")
     rounds = int(task.doc.meta.get("review_rounds") or 0)
     if stage == "owner":
@@ -169,50 +268,80 @@ async def review_one(rt, task) -> str:
     if stage == "qa":
         qa = reviewer_for(rt, task)
         if not qa:
-            _set_stage(rt, task.id, "owner")
+            _set_stage(rt, task.id, "owner", expect="qa")
             return f"{task.id}: no reviewer available → founder"
         try:
-            v = await _ask_model(rt, qa, task.project, "review", QA_SYSTEM, _evidence(rt, task))
+            evidence = await asyncio.to_thread(_evidence, rt, task)
+            v = await _ask_model(rt, qa, task.project, "review", QA_SYSTEM, evidence)
         except (LLMError, ValueError) as e:
-            _note(rt, task.id, f"QA review couldn't run ({str(e)[:120]}) — sent to the founder")
-            _set_stage(rt, task.id, "owner")
+            _set_stage(rt, task.id, "owner", expect="qa",
+                       note=f"QA review couldn't run ({str(e)[:120]}) — sent to the founder")
             return f"{task.id}: QA failed to run → founder"
         checks = v.get("checks") if isinstance(v.get("checks"), list) else []
         failed = [c for c in checks if isinstance(c, dict) and not c.get("ok")]
         verdict = "pass" if v.get("verdict") == "pass" and not failed and checks else "fail"
-        summary = "; ".join(f"{'✅' if c.get('ok') else '❌'} {str(c.get('item', ''))[:80]}" for c in checks[:8])
-        _note(rt, task.id, f"QA by {qa.name}: {verdict}" + (f" — {summary}" if summary else ""))
+        summary = "; ".join(f"{'✅' if c.get('ok') else '❌'} {str(c.get('item', ''))[:80]}"
+                            for c in checks[:8] if isinstance(c, dict))
+        _set_stage(rt, task.id, "qa", expect="qa",
+                   note=f"QA by {qa.name}: {verdict}" + (f" — {summary}" if summary else ""))
         rt._audit("agent", qa.id, f"qa {verdict}", task.id, summary[:300])
         if verdict == "fail":
-            fb = str(v.get("feedback") or "") or "Show evidence for: " + ", ".join(
-                str(c.get("item", "")) for c in failed)[:400] or "QA found no evidence the Done-means are met."
-            await _send_back(rt, task, qa, fb, rounds + 1)
-            return f"{task.id}: QA ✗ → back to {task.owner}"
+            where = await _send_back(rt, task, qa, _qa_feedback(v, failed), rounds + 1, "qa")
+            return f"{task.id}: QA ✗ → " + ("founder" if where == "owner" else f"back to {task.owner}")
         nxt = "manager" if rt.cfg.monitor and qa.id != rt.cfg.monitor.id else "owner"
-        _set_stage(rt, task.id, nxt)
+        _set_stage(rt, task.id, nxt, expect="qa")
         return f"{task.id}: QA ✓ ({qa.name})"
     if stage == "manager":
         mgr = rt.cfg.monitor
         if not mgr or rt.paused(mgr.id):
-            _set_stage(rt, task.id, "owner")
+            _set_stage(rt, task.id, "owner", expect="manager")
             return f"{task.id}: → founder"
         brief = rt.cfg.projects[task.project].description if task.project in rt.cfg.projects else ""
         try:
+            evidence = await asyncio.to_thread(_evidence, rt, task, 6000)
             v = await _ask_model(rt, mgr, task.project, "review", MANAGER_SYSTEM,
-                                 {**_evidence(rt, task, 6000), "project_brief": brief[:4000]})
+                                 {**evidence, "project_brief": brief[:4000]})
         except (LLMError, ValueError) as e:
-            _note(rt, task.id, f"manager review couldn't run ({str(e)[:120]}) — sent to the founder")
-            _set_stage(rt, task.id, "owner")
+            _set_stage(rt, task.id, "owner", expect="manager",
+                       note=f"manager review couldn't run ({str(e)[:120]}) — sent to the founder")
             return f"{task.id}: manager review failed to run → founder"
         if v.get("verdict") != "pass":
-            await _send_back(rt, task, mgr, str(v.get("feedback") or "Not good enough for the founder yet."),
-                             rounds + 1)
-            return f"{task.id}: manager ✗ → back to {task.owner}"
-        _note(rt, task.id, f"Manager review by {mgr.name}: pass — {str(v.get('summary') or '')[:200]}")
-        _set_stage(rt, task.id, "owner")
+            where = await _send_back(rt, task, mgr, str(v.get("feedback") or "Not good enough for the founder yet."),
+                                     rounds + 1, "manager")
+            return f"{task.id}: manager ✗ → " + ("founder" if where == "owner" else f"back to {task.owner}")
+        _set_stage(rt, task.id, "owner", expect="manager",
+                   note=f"Manager review by {mgr.name}: pass — {str(v.get('summary') or '')[:200]}")
         rt._audit("agent", mgr.id, "manager review pass", task.id, str(v.get("summary") or "")[:300])
         return f"{task.id}: manager ✓ → waiting for the founder"
     return ""
+
+
+OWNER_REVIEW_AFTER = 6 * 3600     # seconds a review may wait at QA/manager before the founder sees it anyway
+
+
+def engine_can_run(rt, at: datetime | None = None) -> bool:
+    cfg = rt.cfg
+    at = at or now(cfg.timezone)
+    return bool(getattr(cfg, "flow_minutes", 0)) and not rt.paused("all") and \
+        in_working_hours(getattr(cfg, "working_hours", ""), at)
+
+
+def owner_should_review(rt, task, at: datetime | None = None) -> bool:
+    """A task in review is the founder's when the agents passed it, when the engine can't run (off, paused,
+    outside working hours), or when it has waited at QA/manager for more than OWNER_REVIEW_AFTER."""
+    if str(task.doc.meta.get("review_stage") or "") == "owner":
+        return True
+    at = at or now(rt.cfg.timezone)
+    if not engine_can_run(rt, at):
+        return True
+    since = str(task.doc.meta.get("review_stage_since") or task.doc.meta.get("status_since") or "")
+    try:
+        t0 = datetime.fromisoformat(since)
+    except ValueError:
+        return False
+    if t0.tzinfo is None:
+        t0 = t0.replace(tzinfo=at.tzinfo)
+    return (at - t0).total_seconds() > OWNER_REVIEW_AFTER
 
 
 async def run_reviews(rt) -> list[str]:
@@ -261,15 +390,19 @@ async def replenish(rt, pid: str) -> str:
     if any(a.kind == "project_delivery" and (a.doc.meta.get("payload") or {}).get("project") == pid
            for a in rt.asks.pending()):
         return ""
-    _mark_replenished(rt, pid)
+    feedback = str((rt.ws.state().get("delivery_feedback") or {}).get(pid) or "")
     members = [m for m in rt.cfg.project_members(pid) if not m.assistant]
-    if p.auto_tasks:                                   # drafts already waiting? create them before planning again
-        existing = ProjectPlan(rt, pid).read()
-        if existing and not existing.get("stale") and any(not r.get("created_task") for r in existing["tasks"]):
-            lead = next((m for m in members if m.id == p.lead), rt.cfg.monitor or (members[0] if members else None))
-            n = accept_all(rt, pid, by=lead.id if lead else rt.owner_id)
-            if n:
-                return f"{pid}: created {n} waiting planner task(s)"
+    existing = ProjectPlan(rt, pid).read()
+    waiting = bool(existing and not existing.get("stale")
+                   and any(not r.get("created_task") for r in existing["tasks"]))
+    if waiting and not p.auto_tasks and not feedback:
+        return ""                                      # drafts wait for the founder's review: don't redraft them
+    _mark_replenished(rt, pid)
+    if waiting and p.auto_tasks:                       # drafts already waiting? create them before planning again
+        lead = next((m for m in members if m.id == p.lead), rt.cfg.monitor or (members[0] if members else None))
+        n = accept_all(rt, pid, by=lead.id if lead else rt.owner_id)
+        if n:
+            return f"{pid}: created {n} waiting planner task(s)"
     if not members:
         return f"{pid}: nobody on the project"
     planner = next((m for m in members if m.id == p.lead), rt.cfg.monitor or members[0])
@@ -280,7 +413,8 @@ async def replenish(rt, pid: str) -> str:
         brief = p.description
     done = [{"id": t.id, "title": t.title, "output": t.doc.sections.get("Output", "")[:400]}
             for t in tasks if t.status == "done"]
-    feedback = str((rt.ws.state().get("delivery_feedback") or {}).get(pid) or "")
+    if over_budget(rt, planner):
+        return f"{pid}: planning skipped — {planner.name} is over today's token budget"
     if done and not feedback:
         try:
             v = await _ask_model(rt, planner, pid, "planning", DONE_SYSTEM,
@@ -302,12 +436,16 @@ async def replenish(rt, pid: str) -> str:
     instructions = "Draft the next milestone of tasks toward the brief's deliverables." + (
         f" Already done: {', '.join(d['title'] for d in done[-20:])}." if done else "") + (
         f" The founder sent the delivery back: {feedback[:600]}" if feedback else "")
-    if feedback:
-        rt.ws.update_state(lambda s: (s.get("delivery_feedback") or {}).pop(pid, None))
     try:
         await plan.generate(instructions[:2000], plan.signature())
     except ValueError as e:
         return f"{pid}: planner couldn't draft tasks ({str(e)[:120]})"
+    if feedback:                                       # only now: a failed plan keeps the founder's note for next time
+        def pop(s):
+            fb = s.get("delivery_feedback") or {}
+            if fb.get(pid) == feedback:
+                fb.pop(pid, None)
+        rt.ws.update_state(pop)
     if not p.auto_tasks:
         return f"{pid}: next tasks drafted — review them on the Plan tab"
     created = accept_all(rt, pid, by=planner.id)
@@ -352,28 +490,36 @@ async def run_flow(rt) -> str:
                 lines.append(line)
     lines += await fold_summaries(rt)
     busy = set(rt.turns)
-    digest = await rt.run_work_session(skip=busy, manager_round=False)
+    digest = await rt.run_work_session(skip=busy, manager_round=False, backoff=True)
     if digest:
         lines.append(digest)
     return "\n".join(lines)
 
 
 async def fold_summaries(rt, max_rooms: int = 3) -> list[str]:
-    """Background compaction: fold old chat of the busiest rooms into their verified rolling summaries."""
+    """Background compaction: fold old chat of the busiest rooms into their verified rolling summaries. At most
+    `max_rooms` model calls per tick (failed attempts count too)."""
     from .memory import summarize_room
     mgr = rt.cfg.monitor
     if not mgr or rt.paused(mgr.id):
         return []
+    if over_budget(rt, mgr):
+        return [f"summaries skipped — {mgr.name} is over today's token budget"]
     rooms = ["team"] + [f"p-{pid}" for pid, p in rt.cfg.projects.items() if p.status == "active"]
-    out = []
+    out, attempts = [], 0
     for room in rooms:
-        if len(out) >= max_rooms:
+        if attempts >= max_rooms:
             break
         try:
-            if await summarize_room(rt, room, mgr):
-                out.append(f"{room}: older chat folded into its summary")
+            r = await summarize_room(rt, room, mgr)
         except Exception:  # noqa: BLE001
             log.exception("summary of %s failed", room)
+            r = False
+        if r is None:
+            continue
+        attempts += 1
+        if r:
+            out.append(f"{room}: older chat folded into its summary")
     return out
 
 

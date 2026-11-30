@@ -36,7 +36,10 @@ Folded in the background (the engine's flow tick), never mid-reply. Older messag
 merged into the previous summary with fixed headings (Focus, Decisions, Commitments, Facts, Open questions); every
 fact cites `[msg:N]`. `memory.verify_summary` then drops lines citing messages outside the covered range and lines
 whose ids/numbers don't appear in the source text — cheap guards that keep small models from inventing facts. Raw
-messages are kept, so a summary is an index, never the only copy.
+messages are kept, so a summary is an index, never the only copy. Each fold takes the OLDEST unsummarised messages
+(up to 300, sized to the summariser model's prompt budget), so a busy room catches up in order; a failed fold makes
+that room wait an hour, every attempt counts toward the per-tick room limit, and nothing is folded once the manager
+is over the daily token cap. Within one priority, `memory.fit` trims the raw conversation before the summary.
 
 ## CLI agents with their own sessions
 

@@ -95,3 +95,112 @@ def test_runtime_budgets_prompt_and_folds_summaries(tmp_path, monkeypatch):
         assert "T-004" in s["text"] and "9999" not in s["text"] and s["upto"] >= 20
     finally:
         app.close()
+
+
+def test_fit_trims_conversation_before_summary():
+    summary, chat = "S" * 2000, "C" * 2000                          # 500 tokens each, same priority
+    kept, cut = memory.fit([("summary", summary, 2), ("conversation", chat, 2)], budget=700)
+    assert cut == ["conversation"] and dict(kept)["summary"] == summary
+
+
+def _company(tmp_path, monkeypatch):
+    from james_monitoring.llm.fake import FakeLLM
+    from james_monitoring.server import App
+    shared = FakeLLM()
+    monkeypatch.setattr("james_monitoring.runtime.make_llm", lambda conf: shared)
+    monkeypatch.setattr("james_monitoring.server.make_llm", lambda conf: shared)
+    monkeypatch.setattr("james_monitoring.scheduler.due_jobs", lambda cfg, state, at: [])
+    app = App(tmp_path / "c", telegram=False)
+    app.base.mkdir(parents=True)
+    app.load()
+    app.setup({"company": "Acme", "owner": "Maria", "timezone": "Europe/Madrid", "provider": "fake"})
+    app.admin.add(name="Riya", role="Engineer", token="")
+    app.load()
+    app.rt.llm = shared
+    app.fake = shared
+    return app
+
+
+def test_summary_folds_oldest_chunk_within_budget_and_backs_off(tmp_path, monkeypatch):
+    import json
+    app = _company(tmp_path, monkeypatch)
+    rt, mgr = app.rt, app.rt.cfg.monitor
+    try:
+        for i in range(400):
+            rt.chat.append("team", "maria", f"Note {i}: " + "x" * 200)
+        monkeypatch.setattr(memory, "prompt_budget", lambda conf: 3000)
+        app.fake.push({"summary": "## Facts\n- first note [msg:0]"})
+        assert app.submit(memory.summarize_room(rt, "team", mgr), timeout=30) is True
+        sent = json.loads(app.fake.calls[-1][1][0]["content"])["new_messages"]
+        assert sent[0]["i"] == 0 and len(sent) < 50                 # the oldest first, sized to the budget
+        upto = memory.Summaries(rt.ws.root).get("team")["upto"]
+        assert upto == sent[-1]["i"]
+
+        app.fake.push("garbage")                                       # a failed fold …
+        assert app.submit(memory.summarize_room(rt, "team", mgr), timeout=30) is False
+        calls = len(app.fake.calls)
+        assert app.submit(memory.summarize_room(rt, "team", mgr), timeout=30) is None   # … backs off
+        assert len(app.fake.calls) == calls and memory.Summaries(rt.ws.root).get("team")["upto"] == upto
+
+        rt.ws.update_state(lambda s: s.pop("summary_failed", None))
+        rt._add_usage(mgr.id, rt.cfg.daily_tokens_per_agent, "fake")  # over budget: no call, no attempt
+        assert app.submit(memory.summarize_room(rt, "team", mgr), timeout=30) is None
+        assert len(app.fake.calls) == calls
+        from james_monitoring import engine
+        assert "token budget" in app.submit(engine.fold_summaries(rt), timeout=30)[0]
+    finally:
+        app.close()
+
+
+def test_failed_folds_count_toward_max_rooms(tmp_path, monkeypatch):
+    from james_monitoring import engine
+    app = _company(tmp_path, monkeypatch)
+    rt = app.rt
+    tried = []
+
+    async def fails(rt_, room, member):
+        tried.append(room)
+        return False
+    monkeypatch.setattr(memory, "summarize_room", fails)
+    try:
+        for name in ("A", "B", "C", "D"):
+            app.project_save({"name": name, "members": ["riya"]})
+        raw = app.raw()
+        for p in raw["projects"].values():
+            p["status"] = "active"
+        app.save_raw(raw)
+        app.load()
+        rt = app.rt
+        assert app.submit(engine.fold_summaries(rt, max_rooms=2), timeout=30) == [] and len(tried) == 2
+    finally:
+        app.close()
+
+
+def test_prompt_floor_never_exceeds_the_window(tmp_path, monkeypatch):
+    from james_monitoring.runtime import Event
+    app = _company(tmp_path, monkeypatch)
+    rt = app.rt
+    try:
+        rt.ws.write("charter.md", "Charter " * 3000)
+        monkeypatch.setattr(memory, "window_for", lambda conf: 1000)
+        monkeypatch.setattr(memory, "prompt_budget", lambda conf: 100)
+        context, charter, mem_text = rt._budgeted_context(rt.cfg.member("riya"), Event("dm", "hi", sender="maria"))
+        assert memory.tokens(context + charter + mem_text) <= 620    # floor = 60% of a 1000-token window
+    finally:
+        app.close()
+
+
+def test_task_cache_notices_a_replaced_file_with_same_size_and_mtime(tmp_path):
+    import os
+
+    from james_monitoring.tasks import TaskStore
+    store = TaskStore(tmp_path)
+    t = store.create(title="Alpha", owner="riya", created_by="owner")
+    p = t.path
+    st = p.stat()
+    assert store.get(t.id).title == "Alpha"
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(p.read_text().replace("title: Alpha", "title: Omega"))
+    os.replace(tmp, p)                                                 # new inode, same size
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))                   # and the same mtime
+    assert store.get(t.id).title == "Omega"

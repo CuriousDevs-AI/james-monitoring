@@ -326,6 +326,7 @@ class Runtime:
         self._coding: set[str] = set()                    # tasks with a coding run in progress
         self._gh_lock = asyncio.Lock()
         self._work_lock = asyncio.Lock()                  # one work session at a time
+        self._flow_lock = asyncio.Lock()                  # one flow tick at a time (scheduler or /api/flow)
         self._ask_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.turns: dict[str, dict] = {}                  # who is thinking right now (System health)
         # One browser manager per workspace: a reload keeps it (and its open browser processes).
@@ -338,6 +339,7 @@ class Runtime:
             self._locks, self._bg, self.turns = shared._locks, shared._bg, shared.turns
             self._coding, self._ask_locks, self._gh_lock = shared._coding, shared._ask_locks, shared._gh_lock
             self._work_lock = getattr(shared, "_work_lock", self._work_lock)
+            self._flow_lock = getattr(shared, "_flow_lock", self._flow_lock)
 
     def llm_for(self, m: Member, project: str = "", purpose: str = "") -> LLM:
         """Each person can run on their own model (Claude, Codex, a local model…) — and on a project, on that
@@ -1066,12 +1068,17 @@ class Runtime:
         mm = self.cfg.member(room)
         return f"1:1 {self.cfg.owner_name} ↔ {mm.name if mm else room}"
 
-    def _budgeted_context(self, m: Member, ev: Event) -> tuple[str, str, str]:
+    @staticmethod
+    def _purpose(ev: Event) -> str:
+        """The model route a turn uses (the prompt budget is sized to that same model)."""
+        return "work" if ev.task else ""
+
+    def _budgeted_context(self, m: Member, ev: Event, purpose: str | None = None) -> tuple[str, str, str]:
         """Assemble the prompt's variable parts inside a budget sized to this model's context window (memory.py):
         the brief, project memory and the current room come first; the wide board and other rooms are trimmed first.
         Persona and the action rules are never trimmed (they are outside these sections)."""
         from . import memory as mem
-        purpose = "work" if ev.task else ""
+        purpose = self._purpose(ev) if purpose is None else purpose
         try:
             conf = self.cfg.llm_for(m, ev.project, purpose)
         except Exception:  # noqa: BLE001
@@ -1080,7 +1087,8 @@ class Runtime:
         summary = mem.Summaries(self.ws.root).get(room).get("text", "")
         pmem = mem.project_memory(self.ws, m.id, ev.project) if ev.project else ""
         fixed = mem.tokens(self.ws.persona(m.id)) + mem.tokens(self.roster()) + 2500    # persona, roster, rules
-        budget = max(1500, mem.prompt_budget(conf) - fixed - HISTORY_TURNS * 250)
+        floor = min(1500, int(mem.window_for(conf) * 0.6))     # a floor never larger than the model's window allows
+        budget = max(floor, mem.prompt_budget(conf) - fixed - HISTORY_TURNS * 250)
         sections = [
             ("brief", self.project_brief(m, ev.project), 1),
             ("project_memory", f"## What you learned on this project\n{pmem}" if pmem else "", 1),
@@ -1220,7 +1228,8 @@ class Runtime:
                        f"your tasks are private to them: never share them with the team. Keep their day organised: "
                        f"personal tasks (create_task with owner = you), reminders (remind), and delegate company work "
                        f"to the team with create_task / message_agent when they ask.")
-        context, charter, memory_text = self._budgeted_context(m, ev)
+        purpose = self._purpose(ev)
+        context, charter, memory_text = self._budgeted_context(m, ev, purpose)
         bspec = browser_spec(self.cfg.browser, m.id) if not m.assistant else ""
         tspec = "" if m.assistant else webtools.spec_for(
             self.cfg.tools, has_api=any(e.get("base_url") for e in self.vault.for_member(m.id, ev.project)))
@@ -1238,7 +1247,6 @@ class Runtime:
             channel=channel, needs_approval=[a for a, lv in gated.items() if lv == "red"
                                              and (a != "run_code" or (self.executor.enabled and not m.monitor))],
             extra_actions=(REMIND_SPEC if m.assistant else "") + bspec)
-        purpose = "work" if ev.task else ""
         try:
             llm = self.llm_for(m, ev.project, purpose)
         except LLMError as e:
@@ -2049,7 +2057,7 @@ class Runtime:
         self.ws.remember(t.owner, f"Feedback on {t.id}: {text}", pinned=True)
         if t.status in ("review", "done", "todo", "blocked"):
             t, _ = self.tasks.set_status(t.id, "doing", by=self.owner_id, note="changes requested")
-        self.tasks.mark_rework(t.id)
+        self.tasks.mark_rework(t.id, reset_review=True)        # the next review starts over at QA, round 0
         await asyncio.to_thread(self.ws.commit, f"{t.id}: changes requested", self.cfg.owner_name)
         if self.cfg.member(t.owner):
             async def tell():
@@ -2117,6 +2125,18 @@ class Runtime:
         self.tasks.add_log(task_id, m.id, f"Coding interrupted; owner reconciliation required: {ask.id}")
         self.ws.commit(f"{task_id}: interrupted code needs owner reconciliation", m.name)
 
+    def _record_code_run(self, task_id: str, r) -> None:
+        """The latest coding run on the task (QA reads it as evidence)."""
+        try:
+            with self.tasks._editing(task_id) as t:
+                t.doc.meta["last_code_run"] = {
+                    "at": now(self.cfg.timezone).isoformat(timespec="seconds"), "ok": bool(r.ok),
+                    "branch": r.branch, "commit": r.commit, "diffstat": str(r.diffstat)[:2000],
+                    "output_tail": str(r.output_tail)[-800:]}
+                self.tasks.save(t)
+        except TaskError:
+            pass
+
     async def _run_code_inner(self, m: Member, task_id: str, project_id: str, instructions: str) -> None:
         task = self.tasks.get(task_id)
         prompt = (f"You are working on task {task.id}: {task.title}\n"
@@ -2132,6 +2152,7 @@ class Runtime:
                                       "and use Approvals → Execution recovery; no automatic retry is allowed.")
             return
         self.tasks.set_output(task_id, m.id, f"branch {r.branch} @ {r.commit} ({project_id})")
+        self._record_code_run(task_id, r)
         if not r.ok:
             self.tasks.add_log(task_id, m.id, "coding command failed; working branch retained for owner inspection")
             self.tasks.set_status(task_id, "blocked", by=self.owner_id,
@@ -2752,10 +2773,10 @@ class Runtime:
                 and self.cfg.agent_can_access(t.owner, m.id)
                 and self.project_schedulable(t.project) and any(x.id == m.id for x in self.people_in(t.blocked_on))]
 
-    def next_work(self, m: Member) -> tuple[str, object] | None:
+    def next_work(self, m: Member, exclude: set | None = None) -> tuple[str, object] | None:
         """What a person does first: unblock others → rework asked for by the owner → their top task.
-        The board is read once (id → task map) — not once per candidate task."""
-        held = self.asks.execution_tasks()
+        The board is read once (id → task map) — not once per candidate task. `exclude`: task ids to skip."""
+        held = set(self.asks.execution_tasks()) | set(exclude or ())
         everything = self.tasks.all()
         known = {t.id: t for t in everything}
         waiting = [t for t in self.blocked_on_member(m, everything) if t.id not in held]
@@ -2774,8 +2795,12 @@ class Runtime:
     async def run_flow(self) -> str:
         """The autonomy engine tick (engine.py). Never raises: a failed tick must not block the next ones."""
         from .engine import run_flow
+        if self._flow_lock.locked():               # a tick is already running (scheduled or manual): don't overlap
+            log.info("a flow tick is already running; skipping this one")
+            return ""
         try:
-            digest = await run_flow(self)
+            async with self._flow_lock:
+                digest = await run_flow(self)
         except Exception:  # noqa: BLE001
             log.exception("flow tick failed")
             self._audit("system", "foundry", "flow tick failed", "", "")
@@ -2784,7 +2809,10 @@ class Runtime:
             self._audit("system", "foundry", "flow", "", digest[:1500])
         return digest
 
-    async def run_work_session(self, skip: set | None = None, manager_round: bool = True) -> str:
+    WORK_BACKOFF_TICKS = 2              # flow ticks a member skips a task after a turn that changed nothing on it
+
+    async def run_work_session(self, skip: set | None = None, manager_round: bool = True,
+                               backoff: bool = False) -> str:
         """Each member with open work gets a work session — the team moves without being asked; then the manager
         does a round of the board. Returns a one-line-per-person digest (for the owner, sent silently).
         Coding runs started here keep going in the background: the session doesn't wait for them."""
@@ -2792,10 +2820,18 @@ class Runtime:
             log.info("a work session is already running; skipping this one")
             return ""
         async with self._work_lock:
-            return await self._run_work_session(skip, manager_round)
+            return await self._run_work_session(skip, manager_round, backoff)
 
-    async def _run_work_session(self, skip: set | None, manager_round: bool) -> str:
+    @staticmethod
+    def _work_fingerprint(t) -> tuple:
+        return (t.status, t.doc.sections.get("Log", ""), t.doc.sections.get("Output", ""))
+
+    async def _run_work_session(self, skip: set | None, manager_round: bool, backoff: bool = False) -> str:
+        """`backoff` (flow ticks): a member whose turn on a task changed nothing (status, log, output) skips that
+        task for the next WORK_BACKOFF_TICKS ticks — no repeated idle turns on a stuck task."""
         lines = []
+        waits = dict(self.ws.state().get("work_backoff") or {}) if backoff else {}
+        idle: list[str] = []
         gate = asyncio.Semaphore(max(1, int(getattr(self.cfg, "max_parallel", 3) or 3)))
 
         cap = self.cfg.daily_tokens_per_agent
@@ -2810,10 +2846,12 @@ class Runtime:
         async def one_(m: Member) -> None:
             if m.monitor or self.paused(m.id) or over_budget(m) or (skip and m.id in skip):
                 return
-            nxt = self.next_work(m)
+            nxt = self.next_work(m, exclude={k.split(":", 1)[1] for k, n in waits.items()
+                                             if k.startswith(m.id + ":") and int(n or 0) > 0})
             if not nxt:
                 return
             kind, top = nxt
+            before = self._work_fingerprint(top)
             if kind == "unblock":
                 text = (f"Work session. {self._who(top.owner)} is blocked on you for {top.id} ({top.title}): "
                         f"{top.blocked_on}. Unblock them first: give them what they need with message_agent (or do "
@@ -2831,9 +2869,26 @@ class Runtime:
                           "what's next.")
             reply = await self.dispatch(m.id, Event("system", text, sender="system", task=top.id, project=top.project,
                                                     meta={"work_session": True}))
+            if backoff and top.id not in self._coding:
+                try:
+                    if self._work_fingerprint(self.tasks.get(top.id)) == before:
+                        idle.append(f"{m.id}:{top.id}")
+                except TaskError:
+                    pass
             lines.append(f"• {m.name} ({top.id}{', unblocking' if kind == 'unblock' else ''}"
                          f"{', rework' if kind == 'rework' else ''}): {reply.splitlines()[0][:200] if reply else '-'}")
         await asyncio.gather(*(one(m) for m in self.cfg.team))
+        if backoff:
+            def tick(s):
+                cur = s.setdefault("work_backoff", {})
+                for k in list(cur):
+                    if k in waits:                     # one tick has passed for the waits that were in force
+                        cur[k] = int(cur[k] or 0) - 1
+                    if int(cur[k] or 0) <= 0:
+                        cur.pop(k, None)
+                for k in idle:
+                    cur[k] = self.WORK_BACKOFF_TICKS
+            self.ws.update_state(tick)
         mgr = self.cfg.monitor
         if manager_round and not self.paused(mgr.id) and not over_budget(mgr) and any(t.is_open and self.cfg.agent_can_access(t.owner)
                                          and self.project_schedulable(t.project) for t in self.tasks.all()):

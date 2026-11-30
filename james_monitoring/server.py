@@ -1350,8 +1350,10 @@ class App:
         return {"saved": name, "restart_required": self.ready}
 
     def _owner_review(self, t) -> bool:
-        """With the engine on, a task reaches the founder only after QA and the manager passed it."""
-        return not self.rt.cfg.flow_minutes or str(t.doc.meta.get("review_stage") or "") == "owner"
+        """With the engine on, a task reaches the founder only after QA and the manager passed it — or when the
+        engine can't run (paused, outside working hours) or the review has waited at QA/manager for over 6 hours."""
+        from .engine import owner_should_review
+        return not self.rt.cfg.flow_minutes or owner_should_review(self.rt, t)
 
     def _task_json(self, t) -> dict:
         m = t.doc.meta
@@ -2154,12 +2156,15 @@ class App:
             if pre.status != "pending":
                 raise AskError(f"{pre.id} is already {pre.status}")
             pid = str((pre.doc.meta.get("payload") or {}).get("project") or "")
+            note = str(note or "").strip()
+            if decision == "rejected" and not note:
+                raise ValueError("Say what's missing — the planner turns your note into the next tasks.")
+            if decision == "approved" and pid in self.rt.cfg.projects:
+                self.project_save({"id": pid, "status": "done"})     # first: a failure leaves the ask pending
             asks.decide(pre.id, decision, by=by, note=note)
             self.rt._audit("decision", by, decision, pre.id, {"project": pid, "note": note})
             mgr = self.rt.cfg.monitor
             if decision == "approved":
-                if pid in self.rt.cfg.projects:
-                    self.project_save({"id": pid, "status": "done"})
                 msg = f"✅ {by} accepted the delivery — the project is done."
                 out = f"{pre.id} approved — {pid} marked delivered"
             else:
@@ -2268,7 +2273,13 @@ class App:
         self.rt.ws.commit(f"project {pid} started" + (f"; hired {', '.join(hired.values())}" if hired else ""),
                           author=self.rt.cfg.owner_name)
         self.load()
-        self.rt.ws.update_state(lambda s: (s.get("activation") or {}).pop(pid, None))
+
+        import time as _time
+
+        def finish(s):
+            (s.get("activation") or {}).pop(pid, None)
+            s.setdefault("replenished", {})[pid] = _time.time()   # the first plan is _kick_planner's, not replenish's
+        self.rt.ws.update_state(finish)
         steps.append(f"{len(members)} people on the project")
         if self.rt.sync_project_repo(pid):
             steps.append("brief committed to the repo's foundry/state branch")

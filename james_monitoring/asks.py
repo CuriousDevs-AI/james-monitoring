@@ -94,7 +94,7 @@ class AskStore:
 
     def _load(self, p: Path) -> Ask:
         st = p.stat()
-        key = (st.st_mtime_ns, st.st_size)
+        key = (st.st_ino, st.st_mtime_ns, st.st_size)
         hit = self._cache.get(p)
         if not hit or hit[0] != key:
             hit = (key, MDoc.parse(p.read_text()))

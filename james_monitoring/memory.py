@@ -42,14 +42,17 @@ def prompt_budget(llm_conf) -> int:
 def fit(sections: list[tuple[str, str, int]], budget: int) -> tuple[list[tuple[str, str]], list[str]]:
     """sections: (name, text, priority — lower = more important). Keeps everything if it fits; otherwise trims the
     least important sections first (from their start: the newest material is usually at the end) and drops them
-    when they would be tiny. Returns the kept (name, text) in the original order and the names that were cut."""
+    when they would be tiny. Among sections of equal priority the later-listed one is trimmed first (e.g. the raw
+    conversation before the room summary that condenses it). Returns the kept (name, text) in the original order
+    and the names that were cut."""
     total = sum(tokens(t) for _, t, _ in sections)
     if total <= budget:
         return [(n, t) for n, t, _ in sections], []
     keep = {n: t for n, t, _ in sections}
     cut = []
     marker = "…(older part trimmed)\n"
-    for name, text, prio in sorted(sections, key=lambda s: -s[2]):
+    order = sorted(enumerate(sections), key=lambda x: (-x[1][2], -x[0]))
+    for name, text, prio in (s for _, s in order):
         if total <= budget:
             break
         if prio <= 0:                                           # essentials (persona, action rules) are never cut
@@ -127,35 +130,85 @@ def verify_summary(text: str, messages: list[dict], previous: str = "") -> str:
     return "\n".join(out).strip()
 
 
-async def summarize_room(rt, room: str, member, keep_recent: int = 12, min_new: int = 20) -> bool:
-    """Fold messages older than the last `keep_recent` into the room's rolling summary (background, verified)."""
+SUMMARY_BACKOFF = 3600       # seconds a room waits after a failed fold before it is tried again
+SUMMARY_CHUNK = 300          # most messages folded per call (the oldest first)
+
+
+def _summary_backoff(rt, room: str, failed: bool | None = None) -> float:
+    """Read (failed=None) or set/clear the room's last failed fold time (state `summary_failed`)."""
+    if failed is None:
+        return float((rt.ws.state().get("summary_failed") or {}).get(room) or 0)
+
+    def fn(s):
+        cur = s.setdefault("summary_failed", {})
+        if failed:
+            cur[room] = time.time()
+        else:
+            cur.pop(room, None)
+    rt.ws.update_state(fn)
+    return 0.0
+
+
+async def summarize_room(rt, room: str, member, keep_recent: int = 12, min_new: int = 20) -> bool | None:
+    """Fold the OLDEST not-yet-summarised messages (older than the last `keep_recent`) into the room's rolling
+    summary (background, verified). The payload is sized to the summariser's model budget. Returns None when
+    nothing was attempted (nothing to fold, over budget, backing off after a failure), False when a model call
+    failed (the room then waits SUMMARY_BACKOFF), True when the summary advanced."""
     import asyncio
+    import logging
+    log = logging.getLogger("jm.memory")
     chat = getattr(rt, "chat", None)
     if chat is None:
-        return False
+        return None
     store = Summaries(rt.ws.root)
     cur = store.get(room)
     newest = chat.last_index(room)
     if newest - cur["upto"] <= keep_recent:
-        return False
-    msgs = chat.since(room, cur["upto"], limit=300)            # continues where the last summary stopped
-    old = [m for m in msgs if int(m.get("i", -1)) <= newest - keep_recent and m.get("kind") != "internal"]
-    if len(old) < min_new:
-        return False
-    payload = {"previous_summary": cur["text"], "new_messages": [
-        {"i": m.get("i"), "who": m.get("who"), "text": str(m.get("text", ""))[:1500]} for m in old[-200:]]}
+        return None
+    if time.time() - _summary_backoff(rt, room) < SUMMARY_BACKOFF:
+        return None
+    cap = int(getattr(rt.cfg, "daily_tokens_per_agent", 0) or 0)
+    if cap and rt._usage_today(member.id) >= cap:
+        log.info("summary of %s skipped: %s is over today's token budget", room, member.id)
+        return None
+    msgs = chat.since(room, cur["upto"], limit=1_000_000)     # continues where the last summary stopped
+    eligible = [m for m in msgs if int(m.get("i", -1)) <= newest - keep_recent and m.get("kind") != "internal"]
+    if len(eligible) < min_new:
+        return None
+    try:
+        conf = rt.cfg.llm_for(member, "", "planning")
+    except Exception:  # noqa: BLE001
+        conf = getattr(rt.cfg, "llm", None)
+    room_left = prompt_budget(conf) - tokens(SUMMARY_SYSTEM) - tokens(cur["text"]) - 200
+    old: list[dict] = []
+    for m in eligible[:SUMMARY_CHUNK]:                         # oldest first, as many as the model can take
+        row = {"i": m.get("i"), "who": m.get("who"), "text": str(m.get("text", ""))[:1500]}
+        need = tokens(json.dumps(row, ensure_ascii=False)) + 2
+        if old and need > room_left:
+            break
+        room_left -= need
+        old.append(row)
+    payload = {"previous_summary": cur["text"], "new_messages": old}
     llm = rt.llm_for(member, "", "planning")
-    res = await asyncio.to_thread(llm.complete, SUMMARY_SYSTEM, [{"role": "user", "content": json.dumps(payload)}])
+    try:
+        res = await asyncio.to_thread(llm.complete, SUMMARY_SYSTEM,
+                                      [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
+    except Exception as e:  # noqa: BLE001 — a failed fold backs off; it never blocks the tick
+        log.info("summary of %s failed: %s", room, e)
+        _summary_backoff(rt, room, True)
+        return False
     rt._add_usage(member.id, res.billable_tokens, res.model or "")
     from .project_setup import _json_object
     try:
         text = str(_json_object(res.text).get("summary") or "")
     except (ValueError, TypeError):
-        return False
-    text = verify_summary(text, old, cur["text"])
+        text = ""
+    text = verify_summary(text, old, cur["text"]) if text else ""
     if not text:
+        _summary_backoff(rt, room, True)
         return False
     store.put(room, int(old[-1].get("i", -1)), text[:12_000])
+    _summary_backoff(rt, room, False)
     return True
 
 
