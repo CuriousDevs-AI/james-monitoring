@@ -44,7 +44,8 @@ from .util import normalize_tz, today
 log = logging.getLogger("jm.server")
 
 # Approvals only the founder may give (admins may reject them): credentials, money/bids, client words, starts, deliveries.
-OWNER_ONLY_ASKS = frozenset({"vault_use", "proposal", "client_reply", "start_project", "project_delivery"})
+OWNER_ONLY_ASKS = frozenset({"vault_use", "proposal", "client_reply", "start_project", "project_delivery",
+                             "award"})
 PROVIDERS = ("claude-code", "codex-cli", "opencode", "anthropic", "openai", "openrouter", "gemini", "groq", "mistral", "bedrock", "ollama", "fake")
 
 
@@ -1205,6 +1206,11 @@ class App:
                 return self._test_connector(str(b.get("platform") or ""), by)
             if action == "hunt":
                 return self.submit(hunt(rt, store, prof, manual=True), timeout=600)
+            if action == "sync":                         # "Sync now": Freelancer.com bids, awards and messages
+                from .connectors.freelancer import sync
+                if not prof.freelancer_entry:
+                    raise OppError("Set a Freelancer.com token in Opportunities setup first.")
+                return self.submit(sync(rt, store, prof, manual=True), timeout=600)
             if action == "add":
                 platform = str(b.get("platform") or "manual")
                 if platform not in PLATFORMS:
@@ -1368,6 +1374,9 @@ class App:
                 return self._send_freelancer_bid(pre, o, by, note)
             if pre.kind == "proposal" and connector_ready(o["platform"], prof):
                 return self._send_connector_proposal(pre, o, by, note)
+            if pre.kind == "client_reply" and o["platform"] == "freelancer" and prof.freelancer_entry \
+                    and o.get("fl_thread"):
+                return self._send_freelancer_reply(pre, o, by, note)
             asks.decide(pre.id, "approved", by=by, note=note)
             if pre.kind == "proposal":
                 store.update(oid_, note="approved — copy it and send it on the platform", status="approved")
@@ -1522,6 +1531,87 @@ class App:
         store.note_sent()
         rt._audit("decision", by, "approved", pre.id, {"opp": o["id"], "sent": f"{o['platform']} mcp"})
         return f"{pre.id} approved — proposal sent on {PLATFORMS[o['platform']][0]}"
+    def _send_freelancer_reply(self, pre, o: dict, by: str, note: str) -> str:
+        """An approved client reply on a Freelancer.com lead → posted to the project thread, exactly once. Caller
+        holds the decision guard. As for bids: the Vault is settled before any execution record, so only a send
+        that actually started can be "uncertain"."""
+        import time as _t
+        from .opportunities import freelancer_post_message, hunter_of
+        from .vault import NeedsApproval
+        asks, store, prof, rt = self.rt.asks, self._opps(), self.rt.cfg.opportunities, self.rt
+        text = str(o.get("reply_draft") or "").strip()
+        if not text:
+            raise AskError(f"{pre.id}: the reply is empty — edit it in Opportunities first. Nothing was sent.")
+        m = hunter_of(rt, prof)
+        if m is None:
+            raise AskError(f"{pre.id}: no hunter to send the reply as — pick one in Opportunities setup.")
+        e = rt.vault.get(prof.freelancer_entry)
+        project = (e.get("projects") or [""])[0]
+        purpose = f"reply on {o.get('url') or o['ext']}"
+        vask = rt.vault_ready(m.id, project, prof.freelancer_entry, purpose, write=True, system=True)
+        if vask:
+            return (f"{pre.id} is waiting on the vault request {vask.id} — approve that credential use in the "
+                    "Inbox, then approve this reply again. Nothing was sent.")
+        try:
+            token = rt.vault_use(m.id, project, prof.freelancer_entry, purpose, write=True, system=True)
+        except NeedsApproval as err:
+            return (f"{pre.id} is waiting on the vault request {err.ask_id or ''} — approve it, then approve this "
+                    "reply again. Nothing was sent.")
+        except Exception as err:  # noqa: BLE001
+            raise AskError(f"{pre.id}: the Freelancer.com token isn't usable ({str(err)[:160]}). Nothing was "
+                           "sent.") from None
+        asks.start_execution(pre, by)
+        try:
+            res = freelancer_post_message(token, o["fl_thread"], text)
+        except Exception as err:  # noqa: BLE001
+            asks.finish_execution(pre.id, "uncertain", type(err).__name__)
+            raise AskError(f"{pre.id}: sending the reply failed or is uncertain ({str(err)[:160]}). Check the "
+                           "conversation on Freelancer.com; nothing will be retried.") from None
+        asks.decide(pre.id, "approved", by=by, note=note)
+        asks.finish_execution(pre.id, "succeeded")
+        mid = str((res.get("result") or {}).get("id") or "")
+        sent = {"from": "you", "text": text, "at": int(_t.time()), **({"id": mid} if mid else {})}
+        store.update(o["id"], note=f"reply sent via Freelancer.com API ({mid or 'ok'})", reply_approved=text,
+                     thread=(list(store.get(o["id"]).get("thread") or []) + [sent])[-100:],
+                     fl_seen=(list(store.get(o["id"]).get("fl_seen") or []) + ([mid] if mid else []))[-500:])
+        rt._audit("decision", by, "approved", pre.id, {"opp": o["id"], "sent": "freelancer api"})
+        return f"{pre.id} approved — reply sent on Freelancer.com"
+
+    def _decide_award(self, ask_id: str, decision: str, by: str, note: str) -> str:
+        """"You won X — start the project?" Approving runs the won → project flow (a start_project request) once;
+        a failed start leaves the award pending so it can be approved again."""
+        from .opportunities import OppError
+        asks, store, prof = self.rt.asks, self._opps(), self.rt.cfg.opportunities
+        with asks.decision_guard(ask_id):
+            pre = asks.get(ask_id)
+            if pre.execution:
+                raise AskError(f"{pre.id} already has an execution record; inspect it and reconcile. No retry.")
+            if pre.status != "pending":
+                raise AskError(f"{pre.id} is already {pre.status}")
+            oid_ = str((pre.doc.meta.get("payload") or {}).get("opp") or "")
+            try:
+                o = store.get(oid_)
+            except OppError:
+                o = None
+            if decision == "rejected":
+                asks.decide(pre.id, "rejected", by=by, note=note)
+                if o is not None and o.get("award_ask") == pre.id:
+                    store.update(oid_, note=f"award not started: {note}"[:300])
+                self.rt._audit("decision", by, "rejected", pre.id, {"opp": oid_, "note": note})
+                return f"{pre.id} rejected — no project was started"
+            if o is None or o.get("award_ask") != pre.id or o["status"] in ("won", "lost", "archived") \
+                    or o.get("project"):
+                why = "the lead no longer exists" if o is None else f"the lead moved on (now {o['status']})"
+                asks.decide(pre.id, "rejected", by="foundry", note=f"stale: {why}")
+                return f"{pre.id} is stale — {why}. It was rejected; no project was started."
+            try:
+                r = self._opportunity_won(store, prof, oid_, by)
+            except OppError as err:
+                raise AskError(f"{pre.id}: {err}") from None
+            asks.decide(pre.id, "approved", by=by, note=note or f"project {r['project']} proposed ({r['ask']})")
+            self.rt._audit("decision", by, "approved", pre.id, {"opp": oid_, "project": r["project"]})
+            return (f"{pre.id} approved — project {r['project']} drafted; approve its start request {r['ask']} "
+                    "in the Inbox")
 
     # -- web tools ----------------------------------------------------------------------------
     def tools_state(self) -> dict:
@@ -1665,7 +1755,8 @@ class App:
                 "recommendation": m.get("recommendation", ""), "details": a.doc.sections.get("Details", ""),
                 "created": m.get("created", ""),
                 # a project start request carries its team/repo plan so a draft can be edited exactly
-                **({"payload": m.get("payload") or {}} if a.kind in ("start_project", "vault_use", "project_delivery") else {})}
+                **({"payload": m.get("payload") or {}} if a.kind in ("start_project", "vault_use", "project_delivery", "proposal", "client_reply",
+                                                         "award") else {})}
 
     def task_detail(self, tid: str) -> dict:
         t = self.rt.tasks.get(tid)
@@ -2301,6 +2392,8 @@ class App:
             return {"result": self._decide_delivery(pre.id, decision, by, note)}
         if pre is not None and pre.kind in ("proposal", "client_reply"):
             return {"result": self._decide_opportunity(pre.id, decision, by, note)}
+        if pre is not None and pre.kind == "award":
+            return {"result": self._decide_award(pre.id, decision, by, note)}
         return {"result": self.submit(self.rt.decide_ask(ask_id, decision, by=by, note=note, via="console"))}
 
     def reconcile_ask(self, b: dict, user: dict) -> dict:

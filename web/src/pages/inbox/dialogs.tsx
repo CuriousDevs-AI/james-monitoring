@@ -35,7 +35,7 @@ export function DecideDialog({ value, onClose }: { value: Decision | null; onClo
         : `${approve ? 'Approve' : 'Reject'} ${a.kind && ASK_CHIP[a.kind] ? ASK_CHIP[a.kind].label.toLowerCase() + ' ' : ''}${a.id}?`) : ''}
       footer={<>
         <Button variant="ghost" onClick={close}>Cancel</Button>
-        <Button variant={approve ? 'ok' : 'danger'} loading={m.isPending} onClick={submit}>{approve ? (a?.kind === 'start_project' ? 'Approve and start' : a?.kind === 'vault_use' ? 'Allow' : a?.kind === 'proposal' || a?.kind === 'client_reply' ? 'Approve' : delivery ? 'Accept delivery' : 'Approve and run') : delivery ? 'Send back' : 'Reject'}</Button>
+        <Button variant={approve ? 'ok' : 'danger'} loading={m.isPending} onClick={submit}>{approve ? (a?.kind === 'start_project' ? 'Approve and start' : a?.kind === 'award' ? 'Start the project' : a?.kind === 'vault_use' ? 'Allow' : a?.kind === 'proposal' || a?.kind === 'client_reply' ? 'Approve' : delivery ? 'Accept delivery' : 'Approve and run') : delivery ? 'Send back' : 'Reject'}</Button>
       </>}>
       {a && (
         <div className="space-y-3 text-[13.5px]">

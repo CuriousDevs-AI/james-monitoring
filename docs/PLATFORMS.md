@@ -20,7 +20,7 @@ the terms version/date it was built against. Re-check quarterly.
 |---|---|---|
 | **Upwork** | A (MCP) once connected, else B | Official MCP (`mcp.upwork.com`): find jobs, job details, rate insights, messages, **draft → confirm** for proposals/messages. Agent output must be labelled; agent actions (Connects) are charged to you; contracts and payments stay on Upwork. No scraping or proposal spam, even with an API key. Scheduled hunts use it only with the explicit `upwork_auto` opt-in. |
 | **Contra** | A (MCP) once connected, else B | Official MCP with 60+ tools (proposals, invoices, payment links, messaging), every write prepare-and-confirm (drafts expire in 15 min). Best fit for invoices / payment links. |
-| **Freelancer.com** | A (API), run as human-approved | Full REST API + sandbox (search, bids, milestones, messages). ToS §33 requires written permission for automated access incl. the API → personal use with per-bid approval; ask Freelancer for permission before heavier use. Scheduled hunts search it only with the explicit `freelancer_auto` opt-in (default off; "Hunt now" may); its Vault entry is reserved for Foundry (agents can't `call_api` it). |
+| **Freelancer.com** | A (API), run as human-approved | Full REST API + sandbox (search, bids, milestones, messages); Foundry syncs bids, awards and project messages and posts approved replies (see below). ToS §33 requires written permission for automated access incl. the API → personal use with per-bid approval; ask Freelancer for permission before heavier use. Scheduled hunts search it only with the explicit `freelancer_auto` opt-in (default off; "Hunt now" may); its Vault entry is reserved for Foundry (agents can't `call_api` it). |
 | **Fiverr** | B | No public API. Agents draft gig copy, buyer replies and deliverables; generic/unedited AI output fails Fiverr's quality bar. |
 | **PeoplePerHour** | B | No public API; proposals cost credits. Drafts only. |
 
@@ -46,6 +46,33 @@ model work on its tasks).
 | **Himalayas** | `GET https://himalayas.app/jobs/api` | Keep the application link unchanged; attribution; drop expired jobs |
 | **Hacker News "Who is hiring"** | Algolia `hn.algolia.com/api/v1` | Link to the HN comment |
 | **Algora bounties** | Public bounty listing | Delivery is a merged PR on the issue's repo |
+
+## Freelancer.com conversations and awards (`james_monitoring/connectors/freelancer.py`)
+
+Built against the official REST API / `freelancer-sdk-python` (endpoints below); personal use, every outward
+message approved by the founder.
+
+- **Sync (read-only)** for leads in `sent` / `conversation`: `GET /users/0.1/self/`, the founder's bids
+  (`GET /projects/0.1/bids/?bidders[]=<self>&projects[]=…`), project status (`GET /projects/0.1/projects/?projects[]=…`),
+  project threads (`GET /messages/0.1/threads/?contexts[]=…&context_type=project`) and their messages
+  (`GET /messages/0.1/messages/?threads[]=…`). Uses the Vault entry with **read** access, so it never spends a
+  grant given for a bid or a reply (under "every use" a sync needs its own read approval).
+- **Awarded** bid (`award_status` awarded, or pending = awaiting your acceptance) → an owner-only Inbox approval
+  (`award`) "You won X — start the project?"; approving runs the won → project flow once (brief, team, then the
+  usual project start request). **Rejected / revoked / retracted** bids and **closed / awarded-elsewhere**
+  projects close the lead as `lost` with the reason.
+- **Messages** are appended to the lead's thread (dedupe by message id, last 100 kept). A new client message
+  that awaits an answer auto-drafts a reply (`client_reply` in the Inbox) unless a reply is still pending; at most
+  `daily_proposals` automatic reply drafts per day.
+- **Approved replies** are posted to the project thread (`POST /messages/0.1/threads/<id>/messages/`, form field
+  `message`) exactly once with an execution record; a failed send is "uncertain" and never retried. Other
+  platforms keep "copy and send".
+- **Scheduling**: a sync step runs after each scheduled hunt only when the Freelancer.com entry is set **and**
+  `freelancer_auto` is on; "Sync now" (`{action:"sync"}`) may run any time. At most 20 API requests per sync,
+  20 leads per sync, and a lead is re-read at most every 15 minutes.
+- Field names (`award_status`, `sub_status`, `frontend_project_status`, thread `context`, message `from_user`)
+  follow the API's JSON; the SDK doesn't pin their values, so re-check against a sandbox account before relying on
+  heavier use.
 
 ## Pipeline Foundry models
 

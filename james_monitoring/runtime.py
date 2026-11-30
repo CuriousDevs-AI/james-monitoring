@@ -2265,7 +2265,7 @@ class Runtime:
             raise AskError(f"{pre.id} already has an execution record; inspect it and reconcile if needed. No retry.")
         if pre.status != "pending":
             raise AskError(f"{pre.id} is already {pre.status}")
-        if pre.kind in ("start_project", "project_delivery", "proposal", "client_reply"):
+        if pre.kind in ("start_project", "project_delivery", "proposal", "client_reply", "award"):
             raise AskError(f"{pre.id} needs the console — review and decide it in the Inbox.")
         if pre.kind == "vault_use" and decision == "approved" and via != "console":   # a credential: console only
             raise AskError(f"{pre.id} needs the console — review and decide it in the Inbox.")

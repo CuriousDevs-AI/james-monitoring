@@ -1,8 +1,9 @@
-import { ChevronLeft, ChevronRight, Flag, Search } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Flag, RefreshCw, Search } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { ago } from '@/lib/format'
-import { Badge, Input, Select } from '@/components/ui'
-import { PlatformChip, ScoreBar } from './bits'
+import { useUI } from '@/layout/ui-state'
+import { Badge, Button, Input, Select } from '@/components/ui'
+import { PlatformChip, ScoreBar, useOppAction } from './bits'
 import { labelOf, modeOf, STAGES, STATUS_LABEL, STATUS_TONE, type Opp, type OppData, type StageId } from './types'
 
 /** The kanban: one column per stage, filters on top. Lost / skipped is collapsed by default. */
@@ -33,6 +34,9 @@ export function Pipeline({ data, onOpen }: { data: OppData; onOpen: (id: string)
   const cap = data.profile.daily_proposals
   const capHit = data.drafted_today >= cap
   const filtered = !!(platform || minScore || text.trim())
+  const ui = useUI()
+  const sync = useOppAction<SyncResult>(r => ui.toast(syncText(r), Object.keys(r.errors ?? {}).length ? 'bad' : undefined))
+  const flOut = data.items.filter(o => o.platform === 'freelancer' && (o.status === 'sent' || o.status === 'conversation')).length
 
   return (
     <div>
@@ -52,7 +56,12 @@ export function Pipeline({ data, onOpen }: { data: OppData; onOpen: (id: string)
           <span className="w-6 text-right font-mono tabular-nums">{minScore}</span>
         </label>
         {filtered && <button type="button" className="text-[12.5px] text-accent hover:underline" onClick={() => { setPlatform(''); setMinScore(0); setText('') }}>Clear filters</button>}
-        <div className="sm:ml-auto">
+        <div className="flex items-center gap-2 sm:ml-auto">
+          {!!data.profile.freelancer_entry && (
+            <Button size="sm" variant="ghost" icon={<RefreshCw className="size-3.5" />} loading={sync.isPending}
+              title={`Read bids, awards and client messages for ${flOut} Freelancer.com lead${flOut === 1 ? '' : 's'} that are out (read-only; leads synced in the last 15 minutes are skipped)`}
+              onClick={() => sync.mutate({ action: 'sync' })}>Sync now</Button>
+          )}
           <Badge tone={capHit ? 'warn' : 'neutral'} className="px-2 py-0.5 text-[12px]">
             <span className="font-mono tabular-nums">{data.drafted_today}</span> of <span className="font-mono tabular-nums">{cap}</span> proposals drafted today
           </Badge>
@@ -92,6 +101,22 @@ export function Pipeline({ data, onOpen }: { data: OppData; onOpen: (id: string)
       </div>
     </div>
   )
+}
+
+interface SyncResult {
+  checked: number; awards: number; lost: number; messages: number; drafts: number; skipped?: string
+  errors?: Record<string, string>
+}
+
+function syncText(r: SyncResult): string {
+  if (r.skipped) return `Freelancer.com sync skipped: ${r.skipped}`
+  const parts = [`${r.checked} lead${r.checked === 1 ? '' : 's'} checked`]
+  if (r.awards) parts.push(`${r.awards} award${r.awards === 1 ? '' : 's'} (see the Inbox)`)
+  if (r.lost) parts.push(`${r.lost} closed as lost`)
+  if (r.messages) parts.push(`${r.messages} new message${r.messages === 1 ? '' : 's'}`)
+  if (r.drafts) parts.push(`${r.drafts} reply draft${r.drafts === 1 ? '' : 's'} in the Inbox`)
+  const errs = Object.values(r.errors ?? {})
+  return `Freelancer.com: ${parts.join(' · ')}${errs.length ? ` — ${errs.slice(0, 2).join('; ')}` : ''}`
 }
 
 function LeadCard({ o, data, onOpen }: { o: Opp; data: OppData; onOpen: () => void }) {

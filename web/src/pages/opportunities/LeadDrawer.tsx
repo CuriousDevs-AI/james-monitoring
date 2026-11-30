@@ -105,11 +105,21 @@ export function LeadDrawer({ data, id, onClose }: { data: OppData; id: string | 
             </Section>
           )}
 
+          {(o.awarded || o.lost_reason) && o.platform === 'freelancer' && (
+            <p className={cx('border px-3 py-2 text-[12.5px]', o.awarded ? 'border-ok/40 bg-ok/5' : 'border-line bg-sunken')}>
+              {o.awarded ? <>Freelancer.com: <b className="font-medium">{o.awarded}</b>{o.award_ask && o.status !== 'won' ? ` — approve “start the project?” (${o.award_ask}) in the Inbox.` : '.'}</>
+                : <>Freelancer.com: {o.lost_reason}.</>}
+            </p>
+          )}
+
           {!!o.thread?.length && (
-            <Section title="Client messages">
+            <Section title={`Messages${o.thread.length > 1 ? ` (${o.thread.length})` : ''}`}>
+              {o.platform === 'freelancer' && o.fl_synced_at && (
+                <p className="mb-1.5 text-[11.5px] text-faint">From the Freelancer.com project thread · synced {ago(o.fl_synced_at)}</p>
+              )}
               <ul className="space-y-2">
                 {o.thread.map((m, i) => (
-                  <li key={i} className="border border-line bg-surface px-3 py-2">
+                  <li key={m.id ?? i} className={cx('border px-3 py-2', m.from === 'client' ? 'border-line bg-surface' : 'ml-6 border-line bg-sunken')}>
                     <p className="text-[11.5px] text-faint">{m.from === 'client' ? (o.client || 'Client') : 'You'}{m.at ? ` · ${when(m.at)}` : ''}</p>
                     <p className="mt-0.5 text-[13px] break-words whitespace-pre-wrap">{m.text}</p>
                   </li>

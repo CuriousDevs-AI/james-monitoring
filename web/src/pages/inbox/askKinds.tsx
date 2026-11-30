@@ -1,6 +1,6 @@
 // Extra rendering for the special approval kinds: a project start (team + repo plan) and a Vault credential use
 // (who wants which platform, where, why, read/act and the entry's rule).
-import { FolderPlus, KeyRound, MessageSquareReply, PackageCheck, Send } from 'lucide-react'
+import { FolderPlus, KeyRound, MessageSquareReply, PackageCheck, Send, Trophy } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useSession } from '@/lib/session'
@@ -22,6 +22,7 @@ export const ASK_CHIP: Record<string, { label: string; tone: Tone; icon: ReactNo
   proposal: { label: 'Proposal', tone: 'accent', icon: <Send /> },
   client_reply: { label: 'Client reply', tone: 'info', icon: <MessageSquareReply /> },
   project_delivery: { label: 'Project delivery', tone: 'ok', icon: <PackageCheck /> },
+  award: { label: 'Award', tone: 'ok', icon: <Trophy /> },
 }
 
 /** "Purpose: …\nAccess: act\nRule: first use" → { Purpose, Access, Rule } */
@@ -55,7 +56,8 @@ export function approveEffect(a: Ask): string | null {
       ? 'Approving sends this bid on Freelancer.com through the official API, once (when a Freelancer.com token is set up in Opportunities — otherwise you copy and send it yourself).' + edited
       : 'Approving sends nothing: copy the proposal from Opportunities, send it on the platform yourself, then mark it sent.' + edited
   }
-  if (a.kind === 'client_reply') return 'Approving sends nothing: copy the reply from Opportunities, send it on the platform yourself, then mark it sent. If you edited it there, the edited text is what you copy.'
+  if (a.kind === 'award') return 'Approving drafts a project brief and team from the job and the conversation, and files the project start request — nothing starts until you approve that too. Nothing is sent to the client.'
+  if (a.kind === 'client_reply') return 'Approving a reply on a synced Freelancer.com conversation posts it there through the official API, once. On other platforms it sends nothing: copy the reply from Opportunities, send it yourself, then mark it sent. If you edited it there, the edited text is what’s used.'
   if (a.kind === 'vault_use') {
     const rule = detailLines(a.details).Rule
     return rule === 'every use' ? 'Approving allows this one use. The next use asks you again.'
@@ -69,6 +71,7 @@ export function approveEffect(a: Ask): string | null {
 export function AskExtra({ ask }: { ask: InboxAsk }) {
   if (ask.kind === 'proposal' || ask.kind === 'client_reply') return <OppAskExtra ask={ask} />
   if (ask.kind === 'project_delivery') return <DeliveryExtra ask={ask} />
+  if (ask.kind === 'award') return <AwardExtra ask={ask} />
   return <BaseAskExtra ask={ask} />
 }
 
@@ -142,8 +145,9 @@ function OppAskExtra({ ask }: { ask: InboxAsk }) {
     ? [o.price || (o.amount ? `Amount ${o.amount}` : ''), o.days ? `${o.days} days` : ''].filter(Boolean).join(' · ')
     : fb.terms.replace(/\s+·\s+/, ' · ')
   const clientMsg = isReply ? (o?.thread?.filter(t => t.from === 'client').at(-1)?.text || fb.client) : ''
-  const viaApi = !isReply && o?.platform === 'freelancer' && !!q.data?.profile.freelancer_entry
-  const how = viaApi ? 'Approve sends this bid on Freelancer.com through the official API.'
+  const viaApi = o?.platform === 'freelancer' && !!q.data?.profile.freelancer_entry && (!isReply || !!o?.fl_thread)
+  const how = viaApi ? (isReply ? 'Approve posts this reply in the Freelancer.com project thread through the official API.'
+    : 'Approve sends this bid on Freelancer.com through the official API.')
     : `Approve sends nothing — you copy it and send it on ${label || 'the platform'}, then mark it sent.`
   return (
     <div className="mt-1.5 space-y-1.5 text-[12px]">
@@ -164,6 +168,25 @@ function OppAskExtra({ ask }: { ask: InboxAsk }) {
           </div>
         </div>
       )}
+    </div>
+  )
+}
+
+/** Award: which lead was won, and the way to it in Opportunities. */
+function AwardExtra({ ask }: { ask: InboxAsk }) {
+  const { can } = useSession()
+  const nav = useNavigate()
+  const q = useOpps(can('admin'))
+  const oppId = String((ask.payload as { opp?: string } | undefined)?.opp ?? '')
+  const o = q.data?.items.find(x => x.id === oppId)
+  return (
+    <div className="mt-1.5 space-y-1 text-[12px]">
+      <dl className="grid gap-x-3 gap-y-0.5 sm:grid-cols-[auto_1fr]">
+        {o && <Row k="Lead" v={<><b className="font-medium text-ink">{o.title}</b>{o.budget ? <> · <span className="font-mono">{o.budget}</span></> : null}</>} />}
+        {o?.awarded && <Row k="Freelancer.com" v={o.awarded} />}
+        <Row k="Approve" v="Drafts the project (brief, team, repo) and files its start request for you to approve." />
+      </dl>
+      {oppId && can('admin') && <button type="button" className="text-accent hover:underline" onClick={() => nav(`/opportunities?lead=${encodeURIComponent(oppId)}`)}>Open the lead</button>}
     </div>
   )
 }

@@ -145,6 +145,11 @@ class Scheduler:
                             await hunt(self.rt, OppStore(self.rt.ws.root), self.rt.cfg.opportunities)
                         except Exception:  # noqa: BLE001 — never block the next hunt
                             log.exception("hunt failed")
+                        from .connectors.freelancer import sync as freelancer_sync
+                        try:                     # bids, awards and messages — only with the freelancer_auto opt-in
+                            await freelancer_sync(self.rt, OppStore(self.rt.ws.root), self.rt.cfg.opportunities)
+                        except Exception:  # noqa: BLE001
+                            log.exception("freelancer sync failed")
                     else:
                         raise ValueError("Unknown scheduled job")
                     record["status"] = "completed"

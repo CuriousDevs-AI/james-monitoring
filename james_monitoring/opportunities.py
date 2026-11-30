@@ -233,6 +233,16 @@ class OppStore:
             d["sent_log"] = [t for t in d["sent_log"] if t > time.time() - 7 * 86400]
             self._write(d)
 
+    def note_reply_draft(self) -> None:
+        """An automatic reply draft (Freelancer.com sync) — counted against the daily draft cap."""
+        with self._lock, path_lock(self.path):
+            d = self._read()
+            d["reply_log"] = [t for t in d.get("reply_log", []) if t > time.time() - 86400] + [int(time.time())]
+            self._write(d)
+
+    def replies_drafted_today(self) -> int:
+        return sum(1 for t in self._read().get("reply_log", []) if t > time.time() - 86400)
+
     def drafted_today(self) -> int:
         day = time.time() - 86400
         return sum(1 for o in self._read()["items"].values() if o.get("drafted_at", 0) > day)
@@ -308,42 +318,9 @@ def excluded(lead: dict, exclude: list[str]) -> bool:
 
 
 # -- Freelancer.com official API (personal use, each bid approved by the founder) ------------------------
-FL_API = "https://www.freelancer.com/api"
-
-
-def freelancer_search(token: str, keywords: list[str], limit: int = 30, opener=None) -> list[dict]:
-    q = urllib.parse.urlencode({"query": " ".join(keywords[:5]), "limit": limit, "full_description": "true",
-                                "job_details": "true", "compact": "true"})
-    req = urllib.request.Request(f"{FL_API}/projects/0.1/projects/active/?{q}",
-                                 headers={"freelancer-oauth-v1": token, "User-Agent": UA})
-    data = json.loads((opener or urllib.request.urlopen)(req, timeout=30).read())
-    rows = []
-    for p in (data.get("result") or {}).get("projects", []):
-        b = p.get("budget") or {}
-        cur = (p.get("currency") or {}).get("code", "")
-        rows.append({"platform": "freelancer", "ext": str(p.get("id")), "id": oid("freelancer", str(p.get("id"))),
-                     "title": clean(p.get("title", ""), 200), "client": "",
-                     "url": safe_url(f"https://www.freelancer.com/projects/{p.get('seo_url', p.get('id'))}"),
-                     "description": clean(p.get("description") or p.get("preview_description") or ""),
-                     "tags": [j.get("name", "") for j in p.get("jobs") or []],
-                     "budget": f"{b.get('minimum', '')}–{b.get('maximum', '')} {cur}".strip("– "),
-                     "posted": str(p.get("time_submitted", "")), "type": p.get("type", "")})
-    return rows
-
-
-def freelancer_bid(token: str, project_id: str, bidder_id: int, amount: float, days: int, text: str,
-                   opener=None) -> dict:
-    body = json.dumps({"project_id": int(project_id), "bidder_id": int(bidder_id), "amount": float(amount),
-                       "period": int(days), "milestone_percentage": 100, "description": text[:1500]}).encode()
-    req = urllib.request.Request(f"{FL_API}/projects/0.1/bids/", data=body, method="POST",
-                                 headers={"freelancer-oauth-v1": token, "Content-Type": "application/json",
-                                          "User-Agent": UA})
-    return json.loads((opener or urllib.request.urlopen)(req, timeout=30).read())
-
-
-def freelancer_self_id(token: str, opener=None) -> int:
-    req = urllib.request.Request(f"{FL_API}/users/0.1/self/", headers={"freelancer-oauth-v1": token, "User-Agent": UA})
-    return int(json.loads((opener or urllib.request.urlopen)(req, timeout=20).read())["result"]["id"])
+# The helpers live in connectors/freelancer.py; re-exported here (callers and tests patch them on this module).
+from .connectors.freelancer import (FL_API, freelancer_bid, freelancer_post_message,  # noqa: E402,F401
+                                    freelancer_search, freelancer_self_id)
 
 
 # -- the hunter's model work -------------------------------------------------------------------------------
@@ -454,8 +431,8 @@ async def hunt(rt, store: OppStore, profile: Profile, fetch=None, manual: bool =
 
 
 def _vault_read(rt, profile: Profile, entry: str = "", purpose: str = "search Freelancer.com projects") -> str:
-    """A platform token for a read (search, connection test): the hunter's scoped Vault entry, read access only — so
-    an every_use grant given for a bid (act) is never spent by a search. A system use (Foundry's own path)."""
+    """A platform token for a read (search, sync, connection test): the hunter's scoped Vault entry, read access
+    only — so an every_use grant given for a bid (act) is never spent by a read. A system use (Foundry's own path)."""
     entry = entry or profile.freelancer_entry
     m = need_hunter(rt, profile)
     e = rt.vault.get(entry)
@@ -558,7 +535,10 @@ async def draft_proposal(rt, store: OppStore, profile: Profile, opp_id: str) -> 
     return store.get(opp_id)
 
 
-async def draft_reply(rt, store: OppStore, profile: Profile, opp_id: str, client_message: str) -> dict:
+async def draft_reply(rt, store: OppStore, profile: Profile, opp_id: str, client_message: str,
+                      append: bool = True) -> dict:
+    """Draft a reply to the client's latest message. `append=False` when the message is already in the lead's
+    thread (a Freelancer.com sync stored it)."""
     o = store.get(opp_id)
     _check_draftable(o)
     msg = str(client_message or "").strip()[:4000]
@@ -569,11 +549,14 @@ async def draft_reply(rt, store: OppStore, profile: Profile, opp_id: str, client
     prev_ask = o.get("reply_ask") or ""
     if prev_ask and _ask_pending(rt, prev_ask):
         raise OppError(f"Approve or reject the pending reply ({prev_ask}) first.")
-    thread = (o.get("thread") or [])[-12:] + [{"from": "client", "text": msg, "at": int(time.time())}]
+    thread = list(o.get("thread") or [])
+    if append:
+        thread.append({"from": "client", "text": msg, "at": int(time.time())})
+    thread = thread[-100:]
     m = need_hunter(rt, profile)
     v = await ask_json(rt, m, REPLY_SYSTEM, {"profile": profile_payload(profile), "lead": {
         k: o.get(k, "") for k in ("title", "client", "description")}, "proposal": o.get("proposal", ""),
-        "thread": thread})
+        "thread": [{k: t.get(k, "") for k in ("from", "text")} for t in thread[-13:]]})
     reply = str(v.get("reply") or "").strip()
     if not reply:
         raise OppError("The reply came back empty — try again or write it yourself.")
