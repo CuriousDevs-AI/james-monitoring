@@ -117,6 +117,11 @@ class App:
         try:
             await self._stop_services(self.sched, self.gw, self.slack)
         finally:
+            if self.rt is not None:
+                try:
+                    await asyncio.wait_for(self.rt.browser.close_all(), 30)
+                except Exception:  # noqa: BLE001 - never block shutdown on a browser
+                    log.exception("closing browsers")
             # This loop belongs only to this App, including work from pre-reload runtimes.
             pending = asyncio.all_tasks() - {asyncio.current_task()}
             for task in pending:
@@ -628,6 +633,8 @@ class App:
         name = p.get("name") or pid
         p["status"] = "paused" if pause else "active"
         self.save_raw(raw)
+        if pause:
+            self.rt.browser.request_stop(project=pid, why=f"project {pid} paused")
         self.rt.ws.write(f"projects/{pid}.md", re.sub(r"(?m)^Status: .*$", f"Status: {p['status']}",
                                                       self.rt.ws.read(f"projects/{pid}.md") or f"# {name}\n\nStatus: {p['status']}\n"))
         self.rt.ws.commit(f"project {pid} {'paused' if pause else 'resumed'}", author=self.rt.cfg.owner_name)
@@ -1689,6 +1696,24 @@ class App:
         rt.ws.commit(f"{tid}: {act} by {user['name']}", author=user["name"])
         return {**self._task_json(t), "message": msg if isinstance(msg, str) else ""}
 
+    # -- isolated browser (docs/BROWSER.md) -------------------------------------------------
+    def browser_status(self) -> dict:
+        return {"integrations": self.rt.browser.status()}
+
+    def browser_login(self, b: dict, user: dict) -> dict:
+        if user.get("role") != "owner":
+            raise PermissionError("Only the founder logs in to a browser integration.")
+        msg = self.submit(self.rt.browser.login(str(b.get("integration", "")), str(b.get("url", "")),
+                                                wait=False, who=user["name"]), timeout=90)
+        return {"message": msg}
+
+    def browser_stop(self, b: dict) -> dict:
+        stopped = self.submit(self.rt.browser.stop(str(b.get("integration", "") or "")), timeout=60)
+        return {"stopped": stopped}
+
+    def browser_pause(self, b: dict) -> dict:
+        return {"message": self.rt.browser_pause(str(b.get("integration", "")), bool(b.get("pause", True)))}
+
     def pause(self, who: str, pause: bool) -> dict:
         msg = self.rt.set_paused(who, pause)
         if not pause:
@@ -2031,6 +2056,7 @@ GET_PERMS = {
     "/api/opencode/models": "admin", "/api/settings": "admin", "/api/audit": "admin", "/api/audit.csv": "admin",
     "/api/health": "admin", "/api/studio/templates": "admin", "/api/reminders": "owner", "/api/users": "owner",
     "/api/model_login": "admin", "/api/connections/login": "admin",
+    "/api/browser": "admin",
 }
 POST_PERMS = {
     "/api/project/resources": "admin",
@@ -2056,6 +2082,7 @@ POST_PERMS = {
     "/api/setup": "owner", "/api/test_model": "admin", "/api/model_check": "admin", "/api/model_login": "admin",
     "/api/connections/login": "admin", "/api/model_login/input": "admin", "/api/model_login/cancel": "admin",
     "/api/model_key": "admin",
+    "/api/browser/login": "owner", "/api/browser/stop": "admin", "/api/browser/pause": "admin",
 }
 # Console actions that are recorded in the audit log by the generic hook (decisions are recorded by the runtime,
 # chat is its own record; probes and codes that change nothing — or carry secrets — are not recorded).
@@ -2075,7 +2102,9 @@ AUDIT_LABEL = {"/api/tasks": "create task", "/api/task": "task", "/api/projects"
                "/api/reminders": "reminders", "/api/users": "sign-in links", "/api/model_key": "save API key",
                "/api/model_login": "model login", "/api/connections/login": "model login",
                "/api/github/connect": "connect GitHub", "/api/slack/connect": "connect Slack",
-               "/api/telegram/manager": "connect Telegram", "/api/restart": "restart team", "/api/setup": "set up company"}
+               "/api/telegram/manager": "connect Telegram", "/api/restart": "restart team", "/api/setup": "set up company",
+               "/api/browser/login": "browser login", "/api/browser/stop": "stop browser",
+               "/api/browser/pause": "pause/resume browser"}
 
 
 def make_handler(app: App, key: str):
@@ -2173,6 +2202,7 @@ def make_handler(app: App, key: str):
                     "/api/models/routes": app.models_routes,
                     "/api/models/team": lambda: app.models_team(),
                     "/api/models/health": lambda: app.models_health(),
+                    "/api/browser": lambda: app.browser_status(),
                     "/api/connections": lambda: app.connections(),
                     "/api/opencode/models": lambda: __import__("james_monitoring.connections", fromlist=["x"]).opencode_models(),
                     "/api/member": lambda: app.member_detail(q.get("id", ""), user),
@@ -2358,6 +2388,9 @@ def make_handler(app: App, key: str):
                 "/api/clients": lambda: app.clients_save(b),
                 "/api/reminders": lambda: app.reminders_save(b),
                 "/api/users": lambda: app.users_save(b),
+                "/api/browser/login": lambda: app.browser_login(b, user),
+                "/api/browser/stop": lambda: app.browser_stop(b),
+                "/api/browser/pause": lambda: app.browser_pause(b),
             }
             return routes[path]()
     return H

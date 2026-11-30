@@ -20,6 +20,7 @@ keychain = ["keyring>=25,<26; sys_platform == 'darwin'"]
 anthropic = ["anthropic>=0.40"]
 openai = ["openai>=1.40"]
 slack = ["slack_sdk>=3.27"]
+browser = ["playwright>=1.45"]   # then: playwright install chromium (docs/BROWSER.md)
 all = ["anthropic>=0.40", "openai>=1.40", "slack_sdk>=3.27"]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "anthropic>=0.40", "openai>=1.40", "slack_sdk>=3.27"]
 
@@ -35,3 +36,4 @@ james_monitoring = ["templates/*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["browser: needs Playwright and its Chromium (skipped when missing)"]
