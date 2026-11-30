@@ -6,9 +6,9 @@ What Foundry agents can do beyond chat, tasks and files. Every tool is an *actio
 | Action | Default | What it does | Setup |
 |---|---|---|---|
 | `web_search` | 🟢 | Top results (title, link, snippet). Agents must cite links they use. | Integrations → Web tools: Brave (`BRAVE_API_KEY`), Tavily (`TAVILY_API_KEY`) or your own SearXNG URL |
-| `fetch_url` | 🟢 | Reads a public web page as plain text (≤ 20k chars). | On by default; private, loopback and link-local addresses are always refused, including after redirects. Extra blocked sites in Integrations |
-| `call_api` | 🟡 | Calls a platform's API with a Vault credential: `{entry, method, path, body}`. GET results go back to the agent inside its turn. | Vault → an API key/token entry with an **API base URL** (https only) and how the key is sent (Bearer, a header, or a query parameter). Paths are relative to that base URL |
-| `deploy` | 🔴 | Deploys a folder of the project repo to Vercel or Netlify. | The platform's CLI installed (`npm i -g vercel` / `npm i -g netlify-cli`) and a Vault token for it |
+| `fetch_url` | 🟢 | Reads a public web page as plain text (≤ 20k chars). | On by default; only globally routable addresses are reached (private, loopback, link-local, CGNAT `100.64/10`, reserved, documentation and multicast ranges are refused), on every hop of a redirect. Extra blocked sites in Integrations |
+| `call_api` | 🟡 | Calls a platform's API with a Vault credential: `{entry, method, path, body}`. GET results go back to the agent inside its turn. Redirects are never followed: the agent gets the 3xx status and `Location` | Vault → an API key/token entry with an **API base URL** (https only) and how the key is sent (Bearer, a header, or a query parameter). Paths are relative to that base URL |
+| `deploy` | 🔴 | Deploys a folder of the project repo to Vercel or Netlify. The folder can't be the repo root and can't contain `.foundry`; the token is passed as `VERCEL_TOKEN` / `NETLIFY_AUTH_TOKEN` in the environment, never on the command line | The platform's CLI installed (`npm i -g vercel` / `npm i -g netlify-cli`) and a Vault token for it |
 | `browser_*` | 🟢/🟡/🔴 | Isolated browser per integration — see [BROWSER.md](BROWSER.md). | `browser.integrations` in config.yaml; you log in yourself once |
 
 ## Credentials never reach the model
@@ -17,6 +17,21 @@ What Foundry agents can do beyond chat, tasks and files. Every tool is an *actio
 the project (and agent, if limited), "read-only" entries refuse non-GET calls, and the entry's approval rule applies
 (first use per project, or every use). The secret is put in the request's auth header/query only; any echo of it in a
 response is replaced with `[secret]` before the agent sees it, and the audit log records the use without the value.
+An every-use approval is spent only when the secret was actually read. Changing an entry's access (read → act) or
+its approval rule clears every approval given so far. Vault approvals are decided in the console only, never from a
+chat channel.
+
+## Network safety
+
+Every connection resolves the host, checks that **every** address is globally routable, and connects to that checked
+IP (TLS still verifies the real host name), so a DNS answer that changes after the check (rebinding) can't reach the
+local network. Environment proxies are not used for agent fetches.
+
+## Untrusted content in a turn
+
+Once a turn has read untrusted content (`web_search`, `fetch_url`, `call_api`, any browser step), these actions wait
+for the owner in that turn whatever the policy says: `call_api` writes (non-GET), `deploy`, `message_agent`,
+`post_group`, `post_room`. `remember` is refused in that turn. The approval card says why it waits.
 
 ## Google Sheets / Docs
 

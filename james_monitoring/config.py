@@ -291,11 +291,12 @@ class Config:
 
     def permission(self, member: Member, action: str, project: str = "") -> str:
         """green | yellow | red for this person and action — the most specific setting wins:
-        this person on this project → the project → the person → the company."""
+        this person on this project → the project → the person → the company. An action nobody configured is red
+        (it waits for the owner); never-gated actions (runtime NO_GATE) don't ask this at all."""
         p = self.projects.get(project) if project else None
         pa = p.agents.get(member.id) if p else None
         return ((pa.permissions.get(action) if pa else None) or (p.permissions.get(action) if p else None)
-                or member.permissions.get(action) or self.permissions.get(action) or "green")
+                or member.permissions.get(action) or self.permissions.get(action) or "red")
 
     def llm_for(self, member: Member, project: str = "", purpose: str = "") -> "LLMConfig":
         """The model for this person — on a project: their project model → the project's → theirs → the company's."""

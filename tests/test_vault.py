@@ -83,3 +83,64 @@ def test_every_use_needs_one_approval_per_use_and_read_only_blocks_writes(app):
         rt.vault_use("omar", "blog", eid, "read jobs again")
     app.vault_post({"action": "remove", "id": eid})
     assert app.vault_state()["entries"] == []
+
+
+def test_every_use_approval_survives_a_failed_read(app):
+    """#24: an every_use approval is spent only by a use that actually got the secret."""
+    eid = app.vault_post({"platform": "Payroll", "kind": "token", "mode": "read", "approval": "every_use",
+                          "projects": ["blog"]})["id"]                      # no value stored yet
+    rt = app.rt
+    with pytest.raises(NeedsApproval):
+        rt.vault_use("omar", "blog", eid, "read")
+    app.decide(next(a for a in rt.asks.pending() if a.kind == "vault_use").id, "approved")
+    with pytest.raises(VaultError, match="No secret is stored"):
+        rt.vault_use("omar", "blog", eid, "read")
+    with pytest.raises(VaultError, match="No secret is stored"):            # still approved: not burnt
+        rt.vault_use("omar", "blog", eid, "read")
+    app.vault_post({"action": "secret", "id": eid, "secret": "tok_PAY"})
+    assert rt.vault_use("omar", "blog", eid, "read") == "tok_PAY"
+    with pytest.raises(NeedsApproval):                                        # now it's spent
+        rt.vault_use("omar", "blog", eid, "read again")
+
+
+def test_changing_mode_or_rule_clears_approvals(app):
+    """#33: approvals given for read-only (or under another rule) don't carry over to act."""
+    base = {"platform": "Stripe", "kind": "api_key", "mode": "read", "approval": "first_use", "projects": ["shop"],
+            "secret": "sk_X"}
+    eid = app.vault_post(base)["id"]
+    rt = app.rt
+    with pytest.raises(NeedsApproval):
+        rt.vault_use("riya", "shop", eid, "list")
+    app.decide(next(a for a in rt.asks.pending() if a.kind == "vault_use").id, "approved")
+    assert rt.vault_use("riya", "shop", eid, "list") == "sk_X"
+    app.vault_post({**base, "id": eid, "label": "renamed"})                  # unrelated edit keeps the approval
+    assert rt.vault_use("riya", "shop", eid, "list") == "sk_X"
+    app.vault_post({**base, "id": eid, "mode": "act"})                       # read → act: start over
+    assert rt.vault.get(eid)["approved"] == []
+    with pytest.raises(NeedsApproval):
+        rt.vault_use("riya", "shop", eid, "charge", write=True)
+    app.decide(next(a for a in rt.asks.pending() if a.kind == "vault_use").id, "approved")
+    assert rt.vault_use("riya", "shop", eid, "charge", write=True) == "sk_X"
+    app.vault_post({**base, "id": eid, "mode": "act", "approval": "every_use"})   # a new rule: start over
+    assert rt.vault.get(eid)["approved"] == [] and rt.vault.get(eid)["once"] == []
+    with pytest.raises(NeedsApproval):
+        rt.vault_use("riya", "shop", eid, "charge", write=True)
+
+
+def test_vault_use_is_approved_only_in_the_console(app):
+    """#34: a credential approval can't come from a chat channel."""
+    from james_monitoring.asks import AskError
+    eid = app.vault_post({"platform": "Stripe", "kind": "api_key", "mode": "read", "approval": "first_use",
+                          "projects": ["shop"], "secret": "sk_X"})["id"]
+    rt = app.rt
+    with pytest.raises(NeedsApproval):
+        rt.vault_use("riya", "shop", eid, "list")
+    ask = next(a for a in rt.asks.pending() if a.kind == "vault_use")
+    for via in ("telegram", "slack", ""):
+        with pytest.raises(AskError, match="needs the console"):
+            app.submit(rt.decide_ask(ask.id, "approved", by="Maria", via=via))
+    assert rt.asks.get(ask.id).status == "pending"
+    with pytest.raises(NeedsApproval):
+        rt.vault_use("riya", "shop", eid, "list")
+    app.decide(ask.id, "approved")                                           # the console path
+    assert rt.vault_use("riya", "shop", eid, "list") == "sk_X"

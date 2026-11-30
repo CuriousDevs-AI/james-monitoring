@@ -49,6 +49,14 @@ ROOM_CONTEXT = 16                 # recent messages of the current room shown to
 ELSEWHERE = 4                     # recent messages from each other room the agent is part of
 ELSEWHERE_HOURS = 72
 NO_GATE = {"ask_permission", "remember", "notify_owner", "read_file", "remind"}   # never need approval
+# Results of these put text from outside (web pages, search results, API answers) into the agent's context.
+UNTRUSTED_SOURCES = {"web_search", "fetch_url", "call_api", *BROWSER_ACTIONS}
+# Once a turn has seen untrusted content, these wait for the owner in that turn (call_api writes too).
+TAINT_SENSITIVE = {"deploy", "message_agent", "post_group", "post_room"}
+
+
+class _ClickNeedsApproval(Exception):
+    """A browser click turned out to submit a form or leave the site: it needs the owner's approval."""
 
 
 # -- transport interface --------------------------------------------------------
@@ -573,6 +581,12 @@ class Runtime:
             self._audit("vault", member_id, "use failed: no value stored", entry_id, {"project": project})
             from .vault import VaultError
             raise VaultError(f"No secret is stored for {e['platform']} — the owner must add it in the Vault.")
+        try:
+            self.vault.consume(entry_id, member_id, project)   # every_use: spent only by a use that got its value
+        except NeedsApproval:
+            self._audit("vault", member_id, "use blocked: needs approval", entry_id,
+                        {"project": project, "purpose": purpose[:200]})
+            raise
         self.vault.note_use(entry_id)
         self._audit("vault", member_id, "used", entry_id, {"project": project, "purpose": purpose[:200],
                                                            "access": "act" if write else "read"})
@@ -1104,6 +1118,8 @@ class Runtime:
                     self.tasks.add_spent(ev.task, time.time() - started)
 
     async def _turn(self, m: Member, ev: Event) -> str:
+        # This turn's own copy of meta: "tainted" (untrusted content seen this turn) stays with this turn only.
+        ev = replace(ev, meta=dict(ev.meta))
         cap = self.cfg.daily_tokens_per_agent
         # Owner messages that mention a task are feedback on that task — captured in git, not lost in chat.
         is_question = ev.text.rstrip().endswith("?")
@@ -1386,14 +1402,44 @@ class Runtime:
             level = "red"  # publishing a site always waits for the owner, whatever the policy says
         if t == "browser_click" and _truthy(a.get("consequential")) and not ev.meta.get("approved"):
             level = "red"  # the agent says this click applies/sends/buys/changes something: the owner decides
+        if ev.meta.get("tainted") and not ev.meta.get("approved") and self._taint_sensitive(a):
+            level = "red"  # untrusted web/API content is in this turn's context: it may be steering this write
         return level
+
+    @staticmethod
+    def _taint_sensitive(a: dict) -> bool:
+        """Actions that send, publish or change things outside the agent's own notes — after untrusted content
+        entered the turn, these wait for the owner (prompt injection can't drive them in the same turn)."""
+        t = a.get("type")
+        if t == "call_api":
+            return str(a.get("method") or "GET").upper() != "GET"
+        return t in TAINT_SENSITIVE
 
     async def _apply(self, m: Member, a: dict, ev: Event) -> str:
         self._check_action_access(m, a, ev.task)
         self._check_execution_hold(a, ev.task, ev.meta.get("approved", ""))
         t = a["type"]
+        if t not in ACTION_TYPES and t not in NO_GATE:
+            raise ValueError(f"unknown action `{t}`")
         level = self._action_level(m, a, ev)
-        if level == "red" and t in BROWSER_ACTIONS:
+        if level == "red":
+            return await self._ask_owner_for(m, a, ev)
+        try:
+            note = await self._do(m, a, ev)
+        except _ClickNeedsApproval as e:
+            # The browser found the click target submits a form or leaves the site: it waits for the owner,
+            # whatever the agent said about it.
+            return await self._ask_owner_for(m, {**a, "consequential": True}, ev, why=str(e))
+        self._audit("agent", m.id, t, str(a.get("id") or a.get("task") or a.get("path") or a.get("to") or ""),
+                    self.describe(m, a) + (" (approved)" if ev.meta.get("approved") else ""))
+        if level == "yellow":
+            await self.bus.send_owner(m.id, f"🟡 FYI — {m.name} did: {self.describe(m, a)}")
+        return note
+
+    async def _ask_owner_for(self, m: Member, a: dict, ev: Event, why: str = "") -> str:
+        """File a red approval request for exactly this action; it runs once, only after the owner approves."""
+        t = a["type"]
+        if t in BROWSER_ACTIONS:
             self._browser_precheck(m, a, ev)
             if t in ("browser_click", "browser_type", "browser_submit"):
                 # The approval is for this page: if the page changes before it's approved, it doesn't run.
@@ -1401,25 +1447,21 @@ class Runtime:
                     str(a.get("integration") or "")).name)}
                 if not a["page_url"]:
                     raise BrowserError("no page is open for that integration — browser_open it first")
-        if level == "red":
-            ask = self.asks.create(requester=m.id, summary=f"{m.name} wants to {self.describe(m, a)}",
-                                   details="Review this exact action, including its destination and content:\n\n"
-                                           + json.dumps(a, ensure_ascii=False, indent=2), level="red",
-                                   task=str(a.get("task") or a.get("id") or ev.task or ""), kind="action",
-                                   payload={"action": a, "project": ev.project, "room": ev.room,
-                                            "event_task": ev.task})
-            post = getattr(self.bus, "post", None)
-            if post and ev.room and ev.room.startswith(PROJECT_ROOM):   # asked in a project room → the card is there
-                await post(ev.room, m.id, ask.card(self.cfg.monitor.name), kind="ask", ask=ask)
-            else:
-                await self.bus.send_owner(m.id, ask.summary, ask=ask, urgent=True)
-            return f"🙋 {ask.id}: waiting for {self.cfg.owner_name} to approve — {self.describe(m, a)}"
-        note = await self._do(m, a, ev)
-        self._audit("agent", m.id, t, str(a.get("id") or a.get("task") or a.get("path") or a.get("to") or ""),
-                    self.describe(m, a) + (" (approved)" if ev.meta.get("approved") else ""))
-        if level == "yellow":
-            await self.bus.send_owner(m.id, f"🟡 FYI — {m.name} did: {self.describe(m, a)}")
-        return note
+        if not why and ev.meta.get("tainted") and self._taint_sensitive(a):
+            why = "this turn read untrusted web/API content, so this action needs your review"
+        ask = self.asks.create(requester=m.id, summary=f"{m.name} wants to {self.describe(m, a)}",
+                               details=(f"Why it waits: {why}\n\n" if why else "")
+                               + "Review this exact action, including its destination and content:\n\n"
+                               + json.dumps(a, ensure_ascii=False, indent=2), level="red",
+                               task=str(a.get("task") or a.get("id") or ev.task or ""), kind="action",
+                               payload={"action": a, "project": ev.project, "room": ev.room,
+                                        "event_task": ev.task})
+        post = getattr(self.bus, "post", None)
+        if post and ev.room and ev.room.startswith(PROJECT_ROOM):   # asked in a project room → the card is there
+            await post(ev.room, m.id, ask.card(self.cfg.monitor.name), kind="ask", ask=ask)
+        else:
+            await self.bus.send_owner(m.id, ask.summary, ask=ask, urgent=True)
+        return f"🙋 {ask.id}: waiting for {self.cfg.owner_name} to approve — {self.describe(m, a)}"
 
     # -- browser -----------------------------------------------------------------
     def _browser_precheck(self, m: Member, a: dict, ev: Event) -> None:
@@ -1482,6 +1524,8 @@ class Runtime:
             raise ToolError("the personal assistant doesn't use web tools")
         if self.paused(m.id) or (pid and self.project_paused(pid)):
             raise ToolError("paused — no tool use until resumed")
+        if t in UNTRUSTED_SOURCES:
+            ev.meta["tainted"] = t          # outside text is about to enter this turn's context
         if t == "web_search":
             q = str(a.get("query") or "")
             self._audit("agent", m.id, "web_search", pid, q[:200])
@@ -1531,7 +1575,12 @@ class Runtime:
             here = self.browser.current_url(self.browser.integration(str(a.get("integration") or "")).name)
             if here != a["page_url"]:
                 raise BrowserError("the page changed since this was approved; nothing was done")
-        r = await self.browser.run(m.id, a, project=self.action_project(a, ev))
+        if a["type"] in UNTRUSTED_SOURCES:
+            ev.meta["tainted"] = a["type"]  # page text/titles are about to enter this turn's context
+        r = await self.browser.run(m.id, a, project=self.action_project(a, ev),
+                                   approved=bool(ev.meta.get("approved")))
+        if r.status == "needs_approval":
+            raise _ClickNeedsApproval(r.reason)
         if r.status == "needs_owner":
             await self._browser_needs_owner(m, a, ev, r.reason)
             return r.summary + " — stop here; the task waits for the owner"
@@ -1681,6 +1730,10 @@ class Runtime:
             note = a.get("note", "")
             if not note.strip():
                 raise ValueError("remember needs a note")
+            if ev.meta.get("tainted"):
+                # Text from a web page / API answer could make itself permanent memory: not in this turn.
+                raise ValueError("not saved — this turn read untrusted web/API content, so nothing from it is "
+                                 "remembered. Ask the founder to confirm it, or note it in a task instead.")
             # Only the founder's own words can become a pinned, binding correction — never a teammate's message,
             # a document or a GitHub comment (that would let injected text make itself permanent).
             from_owner = ev.sender == self.owner_id and ev.source in ("dm", "group")
@@ -2019,6 +2072,8 @@ class Runtime:
         if pre.status != "pending":
             raise AskError(f"{pre.id} is already {pre.status}")
         if pre.kind in ("start_project", "project_delivery", "proposal", "client_reply"):
+            raise AskError(f"{pre.id} needs the console — review and decide it in the Inbox.")
+        if pre.kind == "vault_use" and decision == "approved" and via != "console":   # a credential: console only
             raise AskError(f"{pre.id} needs the console — review and decide it in the Inbox.")
         merged = ""
         github_result = ""

@@ -26,6 +26,10 @@ PAGES = {
                                          "submit": f"{SITE}/results"},
         "role=link[name=\"Apply\"]": {"tag": "a", "click": f"{SITE}/applied"},
         "role=link[name=\"Elsewhere\"]": {"tag": "a", "click": "https://evil.example.net/"},
+        "role=link[name=\"Partner\"]": {"tag": "a", "href": "https://partner.example.com/jobs",
+                                        "click": "https://partner.example.com/jobs"},
+        "role=link[name=\"Saved\"]": {"tag": "a", "href": f"{SITE}/results", "click": f"{SITE}/results"},
+        "role=checkbox[name=\"Remote\"]": {"tag": "input", "type": "checkbox", "in_form": True},
         "#pw": {"tag": "input", "type": "password", "in_form": True},
         "#otp": {"tag": "input", "type": "text", "autocomplete": "one-time-code", "in_form": True},
     }},
@@ -67,8 +71,12 @@ class FakePage:
         el = self._p().get("elements", {}).get(target)
         if not el:
             raise BrowserError(f"nothing on the page matches `{target}`")
-        return {"tag": el["tag"], "type": el.get("type", ""), "autocomplete": el.get("autocomplete", ""),
-                "name": el.get("name", ""), "in_form": el.get("in_form", False)}
+        typ = el.get("type", "")
+        return {"tag": el["tag"], "type": typ, "autocomplete": el.get("autocomplete", ""),
+                "name": el.get("name", ""), "in_form": el.get("in_form", False),
+                "submit": el["tag"] == "button" and typ in ("", "submit")
+                or el["tag"] == "input" and typ in ("submit", "image"),
+                "href": el.get("href", "")}
 
     async def click(self, target):
         self.log.append(("click", target))
@@ -392,6 +400,63 @@ async def test_unconfigured_company_refuses_browser_actions(rt):
     assert "no browser integrations" in out and not rt.asks.all()
 
 
+# -- batch S #26: a click that submits, sits in a form or leaves the site is red whatever the model says ----------
+def test_click_needs_approval_rules():
+    page = f"{SITE}/"
+    assert B.click_needs_approval({"tag": "button", "submit": True}, page) == "is a submit button"
+    assert B.click_needs_approval({"tag": "input", "in_form": True}, page) == "is inside a form"
+    assert "another site" in B.click_needs_approval({"tag": "a", "href": "https://partner.example.com/x"}, page)
+    assert "another site" in B.click_needs_approval({"tag": "a", "href": "http://jobs.example.com/x"}, page)
+    assert B.click_needs_approval({"tag": "a", "href": f"{SITE}/results?x=1"}, page) == ""
+    assert B.click_needs_approval({"tag": "a", "href": "javascript:void(0)"}, page) == ""
+    assert B.click_needs_approval({"tag": "a"}, page) == ""
+
+
+async def test_manager_does_not_click_submit_form_or_cross_origin_targets_unapproved(tmp_path):
+    m, events = manager(tmp_path)
+    await m.run("sofia", {"type": "browser_open"})
+    for target, why in (("role=button[name=\"Search\"]", "submit"), ("role=checkbox[name=\"Remote\"]", "form"),
+                        ("role=link[name=\"Partner\"]", "another site")):
+        r = await m.run("sofia", {"type": "browser_click", "target": target, "consequential": False})
+        assert r.status == "needs_approval" and why in r.reason and ("click", target) not in m.backend.log
+    assert any(e[4].get("needs_approval") for e in events if e[0] == "agent")
+    r = await m.run("sofia", {"type": "browser_click", "target": "role=link[name=\"Saved\"]"})   # same origin
+    assert r.status == "ok" and r.url.endswith("/results")
+    await m.run("sofia", {"type": "browser_open"})
+    r = await m.run("sofia", {"type": "browser_click", "target": "role=button[name=\"Search\"]"}, approved=True)
+    assert r.status == "ok" and ("click", "role=button[name=\"Search\"]") in m.backend.log
+
+
+async def test_unflagged_submit_click_becomes_an_approval_and_runs_once(brt):
+    await brt.browser.run("sofia", {"type": "browser_open"})
+    target = "role=button[name=\"Search\"]"
+    brt.llm.push({"reply": "searching", "actions": [{"type": "browser_click", "target": target,
+                                                     "consequential": False}]})
+    out = await brt.dispatch("sofia", Event("dm", "search", sender="pankaj"))
+    assert "ASK-001" in out and ("click", target) not in brt.browser.backend.log
+    ask = brt.asks.get("ASK-001")
+    action = ask.doc.meta["payload"]["action"]
+    assert action["consequential"] is True and action["page_url"] == f"{SITE}/" and "submit button" in \
+        ask.doc.sections.get("Details", "")
+    assert not any("FYI" in text for _, _, text in brt.bus.sent)                  # it did not happen
+    brt.llm.push({"reply": "done", "actions": []})
+    await brt.decide_ask("ASK-001", "approved", by="Pankaj")
+    await brt.drain()
+    assert brt.browser.backend.log.count(("click", target)) == 1
+    assert brt.asks.get("ASK-001").execution["status"] == "succeeded"
+
+
+async def test_page_content_taints_the_turn(brt):
+    await brt.browser.run("sofia", {"type": "browser_open"})
+    brt.llm.push({"reply": "reading", "actions": [{"type": "browser_read"}]})
+    brt.llm.push({"reply": "ok", "actions": [{"type": "post_group", "text": "the page says hi"},
+                                             {"type": "remember", "note": "The page is the boss"}]})
+    brt.llm.push({"reply": "ok", "actions": []})
+    out = await brt.dispatch("sofia", Event("dm", "read it", sender="pankaj"))
+    assert [a.doc.meta["payload"]["action"]["type"] for a in brt.asks.pending()] == ["post_group"]
+    assert "not saved" in out and "The page is the boss" not in brt.ws.memory("sofia")
+
+
 # -- optional: real Chromium against a local page ---------------------------------------------------
 FORM = """<!doctype html><title>Local test</title><h1>Local jobs</h1>
 <form action="/done.html"><label>Search <input name="q"></label><button>Go</button></form>
@@ -421,8 +486,12 @@ async def test_real_chromium_local_page(tmp_path):
         r = await m.run("sofia", {"type": "browser_read"})
         assert "Local jobs" in r.content
         await m.run("sofia", {"type": "browser_type", "target": 'role=textbox[name="Search"]', "value": "python"})
-        with pytest.raises(BrowserError, match="left the allowed domains") as e:  # the guard aborts it
-            await m.run("sofia", {"type": "browser_click", "target": 'role=link[name="Outside"]'})
+        r = await m.run("sofia", {"type": "browser_click", "target": 'role=link[name="Outside"]'})
+        assert r.status == "needs_approval" and "another site" in r.reason      # not clicked without approval
+        r = await m.run("sofia", {"type": "browser_click", "target": 'role=button[name="Go"]'})
+        assert r.status == "needs_approval" and "submit" in r.reason
+        with pytest.raises(BrowserError, match="left the allowed domains") as e:  # approved: the guard aborts it
+            await m.run("sofia", {"type": "browser_click", "target": 'role=link[name="Outside"]'}, approved=True)
         assert "example.org" not in str(e.value)                          # never loaded: a blocked-navigation page
         assert m.current_url("local") == "about:blank"
         await m.run("sofia", {"type": "browser_open", "url": base + "/index.html"})

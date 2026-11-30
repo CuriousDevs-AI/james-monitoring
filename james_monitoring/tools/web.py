@@ -1,17 +1,22 @@
 """Agent tools beyond the browser: web search, page fetch, platform API calls through the Vault, and deploys.
 
 Every result an agent sees is labelled as untrusted data. Nothing here reads a secret except through
-`Runtime.vault_use`, which checks scope and approval and audits the use. Network fetches refuse private, loopback
-and link-local addresses so a model can't be steered into the owner's local network.
+`Runtime.vault_use`, which checks scope and approval and audits the use. Network fetches only reach globally
+routable addresses (validated on every connection, which is pinned to the validated IP) so a model can't be steered
+into the owner's local network; API calls never follow redirects.
 """
 from __future__ import annotations
 
+import functools
 import html
+import http.client
 import ipaddress
 import json
+import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import urllib.error
 import urllib.parse
@@ -25,6 +30,7 @@ SEARCH_PROVIDERS = ("none", "brave", "tavily", "searxng")
 SEARCH_KEY_ENV = {"brave": "BRAVE_API_KEY", "tavily": "TAVILY_API_KEY"}
 DEPLOY_TARGETS = ("vercel", "netlify")
 MAX_FETCH_BYTES = 1_500_000
+FOUNDRY_DIR = ".foundry"           # private project records in a client repo: never deployed
 MAX_TEXT = 20_000
 UA = "Foundry-agent/1.0 (+self-hosted; respects robots and rate limits)"
 
@@ -81,23 +87,87 @@ def spec_for(settings: ToolSettings, has_api: bool) -> str:
 
 
 # -- network safety -------------------------------------------------------------------------
+def _ip_allowed(ip) -> bool:
+    """Only globally routable unicast addresses: no private, loopback, link-local, CGNAT (100.64/10), reserved,
+    documentation, multicast or unspecified ranges (IPv4-mapped IPv6 is judged as the IPv4 address)."""
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast and not ip.is_unspecified
+
+
+def _host_ok(host: str, blocked: list[str] | None) -> str:
+    host = host.lower().rstrip(".")
+    if host in (blocked or []) or any(host.endswith("." + b) for b in blocked or []):
+        raise ToolError(f"{host} is blocked by the founder")
+    return host
+
+
+def resolve_public(host: str, port: int, blocked: list[str] | None = None) -> str:
+    """Resolve once and return one validated IP to connect to. Every address the name resolves to must be public,
+    so a name can't mix a public and a private answer."""
+    host = _host_ok(host, blocked)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError):
+        raise ToolError(f"can't resolve {host}") from None
+    ips = [ipaddress.ip_address(str(info[4][0]).split("%")[0]) for info in infos]
+    if not ips:
+        raise ToolError(f"can't resolve {host}")
+    for ip in ips:
+        if not _ip_allowed(ip):
+            raise ToolError(f"{host} points to a private or local address — not allowed")
+    return str(ips[0])
+
+
 def check_public_url(url: str, blocked: list[str] | None = None) -> str:
     u = urllib.parse.urlparse(str(url).strip())
     if u.scheme not in ("http", "https") or not u.hostname:
         raise ToolError("only http(s) URLs")
-    host = u.hostname.lower()
-    if host in (blocked or []) or any(host.endswith("." + b) for b in blocked or []):
-        raise ToolError(f"{host} is blocked by the founder")
-    try:
-        infos = socket.getaddrinfo(host, u.port or (443 if u.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
-        raise ToolError(f"can't resolve {host}") from None
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast \
-                or ip.is_unspecified:
-            raise ToolError(f"{host} points to a private or local address — not allowed")
+    resolve_public(u.hostname, u.port or (443 if u.scheme == "https" else 80), blocked)
     return u.geturl()
+
+
+# Every connection resolves and validates inside connect() and then connects to exactly that IP, so a DNS answer
+# that changes between a check and the connection (rebinding) can't reach a private address. TLS still verifies the
+# certificate against the real host name (SNI), and the Host header carries the real name.
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *a, blocked=None, **kw):
+        super().__init__(*a, **kw)
+        self._blocked = blocked or []
+
+    def connect(self):
+        ip = resolve_public(self.host, self.port, self._blocked)
+        self.sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *a, blocked=None, **kw):
+        super().__init__(*a, **kw)
+        self._blocked = blocked or []
+
+    def connect(self):
+        ip = resolve_public(self.host, self.port, self._blocked)
+        sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, blocked):
+        super().__init__()
+        self.blocked = blocked
+
+    def http_open(self, req):
+        return self.do_open(functools.partial(_PinnedHTTPConnection, blocked=self.blocked), req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, blocked):
+        super().__init__(context=ssl.create_default_context())
+        self.blocked = blocked
+
+    def https_open(self, req):
+        return self.do_open(functools.partial(_PinnedHTTPSConnection, blocked=self.blocked), req,
+                            context=self._context)
 
 
 class _NoRedirectToPrivate(urllib.request.HTTPRedirectHandler):
@@ -105,12 +175,21 @@ class _NoRedirectToPrivate(urllib.request.HTTPRedirectHandler):
         self.blocked = blocked
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        check_public_url(newurl, self.blocked)          # every hop is re-checked
+        check_public_url(newurl, self.blocked)          # every hop is re-checked (and re-pinned on connect)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open(req: urllib.request.Request, blocked: list[str], timeout: float = 20):
-    opener = urllib.request.build_opener(_NoRedirectToPrivate(blocked))
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """API calls carry a credential: a redirect goes back to the agent as-is and is never followed."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open(req: urllib.request.Request, blocked: list[str], timeout: float = 20, follow_redirects: bool = True):
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),                 # no environment proxies: the pinned IP is the peer
+        _PinnedHTTPHandler(blocked), _PinnedHTTPSHandler(blocked),
+        _NoRedirectToPrivate(blocked) if follow_redirects else _NoRedirects())
     return opener.open(req, timeout=timeout)
 
 
@@ -221,10 +300,13 @@ def api_request(entry: dict, secret: str, method: str, path: str, body=None, blo
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with _open(req, blocked or []) as r:
+        with _open(req, blocked or [], follow_redirects=False) as r:
             status, text = r.status, r.read(MAX_FETCH_BYTES).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        status, text = e.code, e.read(4000).decode("utf-8", "replace")
+        status, text = e.code, (e.read(4000) or b"").decode("utf-8", "replace")
+        if 300 <= e.code < 400:
+            loc = (e.headers.get("Location") if e.headers else "") or ""
+            text = f"redirect not followed (API calls never follow redirects) — Location: {loc or '(none)'}\n{text}"
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise ToolError(f"{entry.get('platform')} API unreachable: {getattr(e, 'reason', e)}") from None
     text = text.replace(secret, "[secret]") if secret else text
@@ -239,20 +321,26 @@ def run_deploy(target: str, repo: Path, folder: str, token: str, site: str = "")
     d = (root / (folder or ".")).resolve()
     if root != d and root not in d.parents or not d.is_dir():
         raise ToolError("dir must be a folder inside the project repo")
+    if d == root:
+        raise ToolError("dir must be the site's own folder (e.g. dist, public), not the whole repo")
+    if FOUNDRY_DIR in d.relative_to(root).parts or next(d.rglob(FOUNDRY_DIR), None) is not None:
+        raise ToolError(f"dir must not contain the private {FOUNDRY_DIR} folder")
     if target == "vercel":
         exe = shutil.which("vercel")
         if not exe:
             raise ToolError("the Vercel CLI isn't installed (npm i -g vercel)")
-        cmd = [exe, "deploy", str(d), "--yes", "--prod", "--token", token]
+        cmd, env = [exe, "deploy", str(d), "--yes", "--prod"], {"VERCEL_TOKEN": token}
     else:
         exe = shutil.which("netlify")
         if not exe:
             raise ToolError("the Netlify CLI isn't installed (npm i -g netlify-cli)")
         if not site:
             raise ToolError("netlify needs the site id")
-        cmd = [exe, "deploy", "--dir", str(d), "--prod", "--site", site, "--auth", token, "--json"]
+        cmd = [exe, "deploy", "--dir", str(d), "--prod", "--site", site, "--json"]
+        env = {"NETLIFY_AUTH_TOKEN": token}
     try:
-        r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=900)
+        # The token goes in the environment, never argv (argv is visible to every process on the machine).
+        r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=900, env={**os.environ, **env})
     except subprocess.TimeoutExpired:
         raise ToolError("deploy timed out after 15 minutes") from None
     out = (r.stdout + "\n" + r.stderr).replace(token, "[secret]")

@@ -72,7 +72,7 @@ Run `jm browser login` while `jm run` is stopped or the integration is idle; oth
 |---|---|---|
 | `browser_open` `{integration, url}` | 🟢 green | Open an allowed page (default: `start_url`) |
 | `browser_read` `{integration}` | 🟢 green | Accessibility snapshot of the page, bounded by `read_chars` |
-| `browser_click` `{integration, target, consequential}` | 🟡 yellow | Click; `consequential: true` makes it 🔴 |
+| `browser_click` `{integration, target, consequential}` | 🟡 yellow | Click; `consequential: true` makes it 🔴. A target that is a submit button, is inside a form, or links to another origin is never clicked without approval, whatever the flag says: the step stops and becomes a 🔴 approval for that page |
 | `browser_type` `{integration, target, value}` | 🟡 yellow | Fill a field (never password/code/card fields) |
 | `browser_submit` `{integration, target}` | 🔴 red | Submit the form the target belongs to |
 

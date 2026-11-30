@@ -101,6 +101,8 @@ class Vault:
                 e = data["entries"].setdefault(eid, {"id": eid, "created": int(time.time()), "uses": 0,
                                                      "last_used": 0, "approved": []})
             scope_changed = set(projects) != set(e.get("projects", [])) or set(agents) != set(e.get("agents", []))
+            # Approvals were given under the old rule: read→act or a different approval rule starts over.
+            rule_changed = e.get("mode", mode) != mode or e.get("approval", approval) != approval
             base_url = str(b.get("base_url") or "").strip().rstrip("/")
             if base_url and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?(/[\w./~%-]*)?", base_url):
                 raise VaultError("The API base URL must be https://host[/path].")
@@ -112,7 +114,9 @@ class Vault:
                      approval=approval, projects=projects, agents=agents,
                      username=" ".join(str(b.get("username") or "").split())[:120] if kind == "login" else "",
                      notes=str(b.get("notes") or "").strip()[:1000], updated=int(time.time()))
-            if scope_changed:
+            if rule_changed:
+                e["approved"], e["once"] = [], []
+            elif scope_changed:
                 e["approved"] = [g for g in e.get("approved", [])
                                  if g.split(":")[0] in projects and (not agents or g.split(":")[1] in agents)]
             self._write(data)
@@ -136,24 +140,33 @@ class Vault:
         return [e for e in self.entries() if self.allowed(e, member, project)]
 
     def check(self, eid: str, member: str, project: str, write: bool) -> dict:
-        """Raise unless this use is allowed right now. Does not read the secret."""
+        """Raise unless this use is allowed right now. Does not read the secret and does not spend an every_use
+        approval — the caller spends it with `consume` once the secret was actually read."""
         e = self.get(eid)
         if not self.allowed(e, member, project):
             raise VaultError(f"{e['platform']} isn't available to {member} on {project or 'this work'}.")
         if write and e.get("mode") != "act":
             raise VaultError(f"{e['platform']} is read-only for the team.")
         rule, key = e.get("approval", "first_use"), f"{project}:{member}"
-        if rule == "every_use":
-            with self._lock, path_lock(self.path):          # an approval covers exactly one use
-                data = self._read()
-                cur = data["entries"].get(eid, {})
-                if key not in cur.get("once", []):
-                    raise NeedsApproval(f"Each use of {e['platform']} needs the owner's approval.")
-                cur["once"].remove(key)
-                self._write(data)
-        elif rule == "first_use" and key not in e.get("approved", []):
+        if rule == "every_use" and key not in e.get("once", []):
+            raise NeedsApproval(f"Each use of {e['platform']} needs the owner's approval.")
+        if rule == "first_use" and key not in e.get("approved", []):
             raise NeedsApproval(f"Using {e['platform']} on this project needs the owner's approval first.")
         return e
+
+    def consume(self, eid: str, member: str, project: str) -> None:
+        """Spend one every_use approval (an approval covers exactly one use). Raises NeedsApproval when another use
+        spent it first; a no-op for the other rules."""
+        with self._lock, path_lock(self.path):
+            data = self._read()
+            cur = data["entries"].get(eid) or {}
+            if cur.get("approval") != "every_use":
+                return
+            key = f"{project}:{member}"
+            if key not in cur.get("once", []):
+                raise NeedsApproval(f"Each use of {cur.get('platform', eid)} needs the owner's approval.")
+            cur["once"].remove(key)
+            self._write(data)
 
     def grant(self, eid: str, member: str, project: str) -> None:
         """The owner approved a use: first_use → allowed from now on; every_use → one use."""
