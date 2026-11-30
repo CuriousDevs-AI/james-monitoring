@@ -37,6 +37,11 @@ def due_jobs(cfg, state: dict, at: datetime) -> list[str]:
     from .engine import flow_due
     if flow_due(cfg, state, at):
         jobs.append("flow")
+    opp = getattr(cfg, "opportunities", None)
+    if opp is not None and opp.enabled and opp.sources:
+        last = ran.get("hunt")
+        if not last or (at - datetime.fromisoformat(last)).total_seconds() >= opp.every_hours * 3600:
+            jobs.append("hunt")
     gh = getattr(cfg, "github", None)
     if gh is not None and gh.enabled:
         last = ran.get("github")
@@ -134,6 +139,12 @@ class Scheduler:
                         await self.rt.run_checks()
                     elif job == "flow":
                         await self.rt.run_flow()
+                    elif job == "hunt":
+                        from .opportunities import OppStore, hunt
+                        try:
+                            await hunt(self.rt, OppStore(self.rt.ws.root), self.rt.cfg.opportunities)
+                        except Exception:  # noqa: BLE001 — never block the next hunt
+                            log.exception("hunt failed")
                     else:
                         raise ValueError("Unknown scheduled job")
                     record["status"] = "completed"

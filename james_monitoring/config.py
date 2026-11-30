@@ -242,6 +242,7 @@ class Config:
     secret_store: SecretStore | None = field(default=None, repr=False, compare=False)
     browser: BrowserSettings = field(default_factory=BrowserSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
+    opportunities: "Any" = None     # opportunities.Profile (what the founder sells, where to hunt)
     flow_minutes: int = 0          # the autonomy engine's tick (0 = off): reviews, replenish, keep people working
     working_hours: str = ""        # "" / "24x7" = always, or "Mon-Sat 09:00-21:00"
 
@@ -383,6 +384,14 @@ def _working_hours(v: Any) -> str:
     except ValueError as e:
         raise ConfigError(f"monitor.working_hours: {e}") from None
     return " ".join(str(v or "").split())
+
+
+def _opportunities(raw: Any):
+    from .opportunities import parse_profile
+    try:
+        return parse_profile(raw)
+    except (ValueError, TypeError) as e:
+        raise ConfigError(f"config: {e}") from None
 
 
 def _tools(raw: Any) -> ToolSettings:
@@ -627,6 +636,7 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         secret_store=secret_store,
         browser=_browser(raw.get("browser")),
         tools=_tools(raw.get("tools")),
+        opportunities=_opportunities(raw.get("opportunities")),
     )
     cfg.slack.secret_store = secret_store
     models = [cfg.llm, *cfg.model_routes.values()]

@@ -316,3 +316,149 @@ def profile_payload(p: Profile) -> dict:
 async def ask_json(rt, member, system: str, payload: dict) -> dict:
     from .engine import _ask_model
     return await _ask_model(rt, member, "", "planning", system, payload)
+
+
+# -- the pipeline (called from the server and the scheduler) -------------------------------------------------
+def hunter_of(rt, profile: Profile):
+    m = rt.cfg.member(profile.hunter) if profile.hunter else None
+    return m if m and not m.assistant else rt.cfg.monitor
+
+
+def mode_of(platform: str) -> str:
+    return PLATFORMS.get(platform, ("", "assisted", ""))[1]
+
+
+async def hunt(rt, store: OppStore, profile: Profile, fetch=None) -> dict:
+    """Pull new leads from the enabled sources, drop excluded ones, score the new ones. Read-only on platforms."""
+    fetch = fetch or (lambda src, kw: fetch_feed(src, kw))      # looked up at call time (tests patch it)
+    found, errors = [], {}
+    for src in profile.sources:
+        try:
+            if src in FEEDS:
+                rows = await asyncio.to_thread(fetch, src, profile.keywords)
+            elif src == "freelancer" and profile.freelancer_entry:
+                token = _vault_read(rt, profile)
+                rows = await asyncio.to_thread(freelancer_search, token, profile.keywords)
+            else:
+                continue
+        except Exception as e:  # noqa: BLE001 — one source failing never stops the others
+            errors[src] = str(e)[:200]
+            continue
+        found += [r for r in rows if not excluded(r, profile.exclude)]
+    new_ids = store.upsert_many(found)
+    scored = await score(rt, store, profile, new_ids) if new_ids else 0
+    rt._audit("system", hunter_of(rt, profile).id, "hunt", "", {"new": len(new_ids), "errors": errors})
+    return {"new": len(new_ids), "scored": scored, "errors": errors}
+
+
+def _vault_read(rt, profile: Profile) -> str:
+    """The Freelancer.com token for read-only search: the hunter's scoped Vault entry (read access)."""
+    m = hunter_of(rt, profile)
+    e = rt.vault.get(profile.freelancer_entry)
+    project = (e.get("projects") or [""])[0]
+    return rt.vault_use(m.id, project, profile.freelancer_entry, "search Freelancer.com projects", write=False)
+
+
+async def score(rt, store: OppStore, profile: Profile, ids: list[str]) -> int:
+    m = hunter_of(rt, profile)
+    n = 0
+    for i in range(0, len(ids), 8):
+        batch = [store.get(x) for x in ids[i:i + 8]]
+        payload = {"profile": profile_payload(profile),
+                   "leads": [{"id": o["id"], "title": o["title"], "client": o.get("client", ""),
+                              "budget": o.get("budget", ""), "tags": o.get("tags", [])[:10],
+                              "description": o.get("description", "")[:1500]} for o in batch]}
+        try:
+            v = await ask_json(rt, m, SCORE_SYSTEM, payload)
+        except Exception:  # noqa: BLE001
+            continue
+        for s in v.get("scores") or []:
+            if not isinstance(s, dict) or s.get("id") not in {o["id"] for o in batch}:
+                continue
+            try:
+                sc = max(0, min(100, int(s.get("score", 0))))
+            except (TypeError, ValueError):
+                continue
+            flags = [str(x)[:120] for x in (s.get("red_flags") or [])][:5]
+            status = "qualified" if sc >= profile.min_score and not flags else "skipped"
+            store.update(s["id"], note=str(s.get("why", ""))[:300], status=status, score=sc,
+                         why=str(s.get("why", ""))[:300], red_flags=flags)
+            n += 1
+    return n
+
+
+def _check_draftable(o: dict) -> None:
+    if mode_of(o["platform"]) == "tracker":
+        raise OppError(f"{PLATFORMS[o['platform']][0]} forbids outside AI on the work — Foundry only tracks it.")
+
+
+async def draft_proposal(rt, store: OppStore, profile: Profile, opp_id: str) -> dict:
+    o = store.get(opp_id)
+    _check_draftable(o)
+    if o["status"] not in ("found", "qualified", "skipped", "approved"):
+        raise OppError(f"{opp_id} is {o['status']} — a proposal is already in progress or done.")
+    if store.drafted_today() >= profile.daily_proposals:
+        raise OppError(f"Today's proposal limit ({profile.daily_proposals}) is reached — raise it in Opportunities "
+                       "settings if you really want more.")
+    m = hunter_of(rt, profile)
+    v = await ask_json(rt, m, PROPOSAL_SYSTEM, {"profile": profile_payload(profile), "lead": {
+        k: o.get(k, "") for k in ("title", "client", "budget", "description", "tags", "url")}})
+    text = str(v.get("proposal") or "").strip()
+    if len(text) < 40:
+        raise OppError("The proposal came back empty — try again or write it yourself.")
+    try:
+        amount = float(v.get("amount") or 0)
+        days = int(v.get("days") or 0)
+    except (TypeError, ValueError):
+        amount, days = 0.0, 0
+    ask = rt.asks.create(requester=m.id, level="red", kind="proposal", default="wait",
+                         summary=f"Send a proposal: {o['title'][:90]} ({PLATFORMS[o['platform']][0]})",
+                         details=f"{text}\n\nPrice: {v.get('price', '')}  ·  Timeline: {days or '?'} days\n"
+                                 f"Risks: {'; '.join(str(x) for x in v.get('risks') or []) or '-'}\n"
+                                 f"Lead: {o.get('url', '')}",
+                         payload={"opp": opp_id})
+    store.update(opp_id, note=f"proposal drafted ({ask.id})", status="proposal_pending", proposal=text,
+                 price=str(v.get("price") or "")[:80], amount=amount, days=days,
+                 questions=[str(q)[:200] for q in v.get("questions") or []][:3],
+                 risks=[str(r)[:200] for r in v.get("risks") or []][:5], ask=ask.id, drafted_at=int(time.time()))
+    rt._audit("agent", m.id, "proposal drafted", opp_id, ask.id)
+    return store.get(opp_id)
+
+
+async def draft_reply(rt, store: OppStore, profile: Profile, opp_id: str, client_message: str) -> dict:
+    o = store.get(opp_id)
+    _check_draftable(o)
+    msg = str(client_message or "").strip()[:4000]
+    if not msg:
+        raise OppError("Paste the client's message.")
+    thread = (o.get("thread") or [])[-12:] + [{"from": "client", "text": msg, "at": int(time.time())}]
+    m = hunter_of(rt, profile)
+    v = await ask_json(rt, m, REPLY_SYSTEM, {"profile": profile_payload(profile), "lead": {
+        k: o.get(k, "") for k in ("title", "client", "description")}, "proposal": o.get("proposal", ""),
+        "thread": thread})
+    reply = str(v.get("reply") or "").strip()
+    if not reply:
+        raise OppError("The reply came back empty — try again or write it yourself.")
+    ask = rt.asks.create(requester=m.id, level="red", kind="client_reply", default="wait",
+                         summary=f"Reply to {o.get('client') or 'the client'}: {o['title'][:80]}",
+                         details=f"Client wrote:\n{msg[:1500]}\n\nDraft reply:\n{reply}\n\n"
+                                 f"Risks: {'; '.join(str(x) for x in v.get('risks') or []) or '-'}",
+                         payload={"opp": opp_id})
+    store.update(opp_id, note=f"reply drafted ({ask.id})", status="conversation", thread=thread,
+                 reply_draft=reply, reply_ask=ask.id)
+    return store.get(opp_id)
+
+
+async def brief_from_won(rt, store: OppStore, profile: Profile, opp_id: str) -> dict:
+    """A won opportunity → a project brief (validated by project_setup.clean_brief)."""
+    from .project_setup import clean_brief
+    o = store.get(opp_id)
+    _check_draftable(o)
+    m = hunter_of(rt, profile)
+    v = await ask_json(rt, m, BRIEF_SYSTEM, {"job": {k: o.get(k, "") for k in ("title", "client", "budget",
+                                                                                 "description", "url")},
+                                              "proposal": o.get("proposal", ""), "thread": o.get("thread", [])[-12:]})
+    v = {k: (str(x) if not isinstance(x, str) else x) for k, x in v.items() if isinstance(k, str)}
+    v.setdefault("name", o["title"][:80])
+    v["inputs"] = (v.get("inputs", "") + f"\nOriginal job: {o.get('url', '')}").strip()
+    return clean_brief(v)

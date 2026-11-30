@@ -1037,6 +1037,152 @@ class App:
                 names.update((cfg.slack.bot_token_env, cfg.slack.app_token_env))
         return names - {""}
 
+    # -- opportunities ------------------------------------------------------------------------
+    def _opps(self):
+        from .opportunities import OppStore
+        return OppStore(self.rt.ws.root)
+
+    def opportunities_state(self) -> dict:
+        from dataclasses import asdict
+        from .opportunities import PLATFORMS, hunter_of
+        store, p = self._opps(), self.rt.cfg.opportunities
+        items = store.all()
+        counts: dict[str, int] = {}
+        for o in items:
+            counts[o["status"]] = counts.get(o["status"], 0) + 1
+        h = hunter_of(self.rt, p)
+        return {"profile": asdict(p), "items": items[:500], "counts": counts, "drafted_today": store.drafted_today(),
+                "hunter": {"id": h.id, "name": h.name} if h else None,
+                "platforms": {k: {"label": v[0], "mode": v[1], "url": v[2]} for k, v in PLATFORMS.items()}}
+
+    @config_txn
+    def opportunities_profile(self, b: dict) -> dict:
+        from .opportunities import parse_profile
+        raw = self.raw()
+        cur = dict(raw.get("opportunities") or {})
+        keys = ("enabled", "headline", "skills", "keywords", "exclude", "rate", "sources", "hunter", "min_score",
+                "daily_proposals", "every_hours", "freelancer_entry", "portfolio")
+        cur.update({k: b[k] for k in keys if k in b})
+        prof = parse_profile(cur)
+        if prof.hunter and not self.rt.cfg.member(prof.hunter):
+            raise ValueError(f"No teammate {prof.hunter}.")
+        if prof.freelancer_entry:
+            self.rt.vault.get(prof.freelancer_entry)
+        raw["opportunities"] = cur
+        self.save_raw(raw)
+        self.load()
+        return self.opportunities_state()
+
+    def opportunities_post(self, b: dict) -> dict:
+        from .opportunities import (OppError, PLATFORMS, brief_from_won, clean, draft_proposal, draft_reply,
+                                    hunt, oid)
+        store, prof, rt = self._opps(), self.rt.cfg.opportunities, self.rt
+        action = str(b.get("action") or "")
+        try:
+            if action == "profile":
+                return self.opportunities_profile(b.get("profile") or {})
+            if action == "hunt":
+                return self.submit(hunt(rt, store, prof), timeout=600)
+            if action == "add":
+                platform = str(b.get("platform") or "manual")
+                if platform not in PLATFORMS:
+                    raise OppError("Unknown platform.")
+                title = clean(b.get("title") or "", 200)
+                if not title:
+                    raise OppError("Give the lead a title.")
+                url = str(b.get("url") or "").strip()[:500]
+                ext = url or title
+                row = {"id": oid(platform, ext), "platform": platform, "ext": ext, "title": title,
+                       "client": clean(b.get("client") or "", 120), "url": url,
+                       "description": clean(b.get("description") or "", 6000), "tags": [],
+                       "budget": clean(b.get("budget") or "", 80), "posted": ""}
+                store.upsert_many([row])
+                if b.get("qualified"):
+                    store.update(row["id"], status="qualified", note="added by the founder")
+                return store.get(row["id"])
+            oid_ = str(b.get("id") or "")
+            if action == "draft":
+                return self.submit(draft_proposal(rt, store, prof, oid_), timeout=300)
+            if action == "reply":
+                return self.submit(draft_reply(rt, store, prof, oid_, str(b.get("message") or "")), timeout=300)
+            if action == "edit":
+                fields = {k: str(b[k])[:6000] for k in ("proposal", "reply_draft", "notes") if k in b}
+                if "amount" in b:
+                    fields["amount"] = float(b["amount"] or 0)
+                return store.update(oid_, note="edited by the founder", **fields)
+            if action == "status":
+                st = str(b.get("status") or "")
+                if st not in ("qualified", "skipped", "sent", "lost", "archived", "conversation"):
+                    raise OppError("Use the Won action to start a project from a lead.")
+                if st == "sent":
+                    store.note_sent()
+                return store.update(oid_, note=str(b.get("note") or "")[:300], status=st)
+            if action == "won":
+                from .project_setup import propose_team
+                o = store.get(oid_)
+                brief = self.submit(brief_from_won(rt, store, prof, oid_), timeout=300)
+                proposal = self.submit(propose_team(rt, brief, "Keep the team small for a client job."),
+                                       timeout=300)
+                team = {"members": [r["member"] for r in proposal["roles"] if r.get("member")],
+                        "hires": [r["hire"] for r in proposal["roles"] if r.get("hire")], "lead": proposal.get("lead", "")}
+                slug_name = re.sub(r"[^a-z0-9-]+", "-", brief["name"].lower()).strip("-")[:60] or "client-project"
+                r = self.project_draft({"brief": brief, "repo": {"mode": "create", "name": slug_name}, "team": team})
+                store.update(oid_, note=f"won → project {r['id']} ({r['ask']})", status="won", project=r["id"])
+                return {"opportunity": store.get(oid_), "project": r["id"], "ask": r["ask"],
+                        "questions": proposal.get("questions", []), "platform": o["platform"]}
+        except OppError as e:
+            raise ValueError(str(e)) from None
+        raise ValueError("Unknown opportunities action.")
+
+    def _decide_opportunity(self, ask_id: str, decision: str, by: str, note: str) -> str:
+        """Proposal / client reply approvals. API platforms send through the official API (exactly once);
+        assisted platforms become 'approved — copy and send' for the founder."""
+        from .opportunities import freelancer_bid, freelancer_self_id, mode_of
+        asks, store, prof = self.rt.asks, self._opps(), self.rt.cfg.opportunities
+        with asks.decision_guard(ask_id):
+            pre = asks.get(ask_id)
+            if pre.execution:
+                raise AskError(f"{pre.id} already has an execution record; inspect it and reconcile. No retry.")
+            if pre.status != "pending":
+                raise AskError(f"{pre.id} is already {pre.status}")
+            oid_ = str((pre.doc.meta.get("payload") or {}).get("opp") or "")
+            o = store.get(oid_)
+            if decision == "rejected":
+                asks.decide(pre.id, "rejected", by=by, note=note)
+                store.update(oid_, note=f"{pre.kind} rejected: {note}"[:300],
+                             status="qualified" if pre.kind == "proposal" else "conversation")
+                self.rt._audit("decision", by, "rejected", pre.id, {"opp": oid_, "note": note})
+                return f"{pre.id} rejected — nothing was sent"
+            if pre.kind == "proposal" and mode_of(o["platform"]) == "api" and o["platform"] == "freelancer" \
+                    and prof.freelancer_entry:
+                asks.start_execution(pre, by)
+                try:
+                    e = self.rt.vault.get(prof.freelancer_entry)
+                    m = (self.rt.cfg.member(prof.hunter) if prof.hunter else None) or self.rt.cfg.monitor
+                    token = self.rt.vault_use(m.id, (e.get("projects") or [""])[0], prof.freelancer_entry,
+                                              f"bid on {o['url']}", write=True)
+                    res = freelancer_bid(token, o["ext"], freelancer_self_id(token), o.get("amount") or 0,
+                                         o.get("days") or 7, o.get("proposal", ""))
+                except Exception as err:  # noqa: BLE001
+                    asks.finish_execution(pre.id, "uncertain", type(err).__name__)
+                    raise AskError(f"{pre.id}: sending the bid failed or is uncertain ({str(err)[:160]}). Check "
+                                   "Freelancer.com before trying again; nothing will be retried.") from None
+                asks.decide(pre.id, "approved", by=by, note=note)
+                asks.finish_execution(pre.id, "succeeded")
+                store.update(oid_, note=f"bid sent via Freelancer.com API ({(res.get('result') or {}).get('id', '')})",
+                             status="sent")
+                store.note_sent()
+                self.rt._audit("decision", by, "approved", pre.id, {"opp": oid_, "sent": "freelancer api"})
+                return f"{pre.id} approved — bid sent on Freelancer.com"
+            asks.decide(pre.id, "approved", by=by, note=note)
+            if pre.kind == "proposal":
+                store.update(oid_, note="approved — copy it and send it on the platform", status="approved")
+            else:
+                store.update(oid_, note="reply approved — copy it and send it on the platform",
+                             reply_approved=o.get("reply_draft", ""))
+            self.rt._audit("decision", by, "approved", pre.id, {"opp": oid_, "sent": "by the founder"})
+            return f"{pre.id} approved — copy the text and send it on {o['platform']}; then mark it sent"
+
     # -- web tools ----------------------------------------------------------------------------
     def tools_state(self) -> dict:
         from .tools.web import DEPLOY_TARGETS, SEARCH_KEY_ENV, SEARCH_PROVIDERS
@@ -1788,6 +1934,8 @@ class App:
             return {"result": self._decide_start(pre.id, decision, by, note)}
         if pre is not None and pre.kind == "project_delivery":
             return {"result": self._decide_delivery(pre.id, decision, by, note)}
+        if pre is not None and pre.kind in ("proposal", "client_reply"):
+            return {"result": self._decide_opportunity(pre.id, decision, by, note)}
         return {"result": self.submit(self.rt.decide_ask(ask_id, decision, by=by, note=note, via="console"))}
 
     def reconcile_ask(self, b: dict, user: dict) -> dict:
@@ -2305,7 +2453,7 @@ GET_PERMS = {
     "/api/project/plan": "admin",
     "/api/schedule/runs": "owner",
     "/api/executions": "owner",
-    "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin",
+    "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin", "/api/opportunities": "admin",
     "/api/state": "any", "/api/dashboard": "read", "/api/live": "read", "/api/project/live": "read", "/api/tasks": "read", "/api/task": "read", "/api/asks": "read",
     "/api/chat": "read", "/api/rooms": "read", "/api/pulse": "read", "/api/thread": "read", "/api/member": "read",
     "/api/project": "read", "/api/team": "read", "/api/decisions": "read", "/api/reports": "read",
@@ -2324,7 +2472,7 @@ POST_PERMS = {
     "/api/project/plan/accept": "admin",
     "/api/schedule/acknowledge": "owner",
     "/api/ask/reconcile": "owner",
-    "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin",
+    "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin", "/api/opportunities": "admin",
     "/api/chat": "chat", "/api/tasks": "task", "/api/task": "task", "/api/ask": "approve", "/api/project/settings": "admin",
     "/api/project/pause": "admin",
     "/api/notifications/read": "read", "/api/projects": "admin", "/api/project/members": "admin",
@@ -2483,6 +2631,7 @@ def make_handler(app: App, key: str):
                     "/api/secrets": lambda: app.secrets_status(),
                     "/api/vault": lambda: app.vault_state(),
                     "/api/tools": lambda: app.tools_state(),
+                    "/api/opportunities": lambda: app.opportunities_state(),
                     "/api/dashboard": lambda: app.dashboard(user),
                     "/api/tasks": lambda: [app._task_json(t) for t in app.rt.tasks.all() if app.can_see_task(user, t)],
                     "/api/task": lambda: app.task_detail(q.get("id", "")),
@@ -2587,6 +2736,8 @@ def make_handler(app: App, key: str):
                 return app.vault_post(b)
             if path == "/api/tools":
                 return app.tools_save(b)
+            if path == "/api/opportunities":
+                return app.opportunities_post(b)
             if path == "/api/setup":
                 return app.setup(b)
             if path == "/api/test_model":
