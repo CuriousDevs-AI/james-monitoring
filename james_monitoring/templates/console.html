@@ -369,7 +369,7 @@ const PROVIDERS = [["claude-code", "Claude subscription — claude CLI, no API k
   ["opencode", "OpenCode — any model: GLM, Claude, GPT, Gemini, free models"],
   ["ollama", "Ollama — models on this machine (free, private)"], ["openrouter", "OpenRouter — many models, one API key"], ["gemini", "Gemini API"], ["groq", "Groq API — limited Free plan available"], ["mistral", "Mistral API — limited Free mode available"], ["bedrock", "Amazon Bedrock API key"], ["anthropic", "Anthropic API key"], ["openai", "OpenAI API key (or any OpenAI-compatible server)"]];
 const LEVEL_TXT = {green: "Just do it", yellow: "Do it, tell me", red: "Ask me first"};
-const ACTION_TXT = {create_task: "Create tasks", update_task: "Update tasks (status, dates)", write_file: "Save documents (docs/)", message_agent: "Message a teammate", post_group: "Post in All hands", post_room: "Post in a project room", run_code: "Run the coding agent (branch only)"};
+const ACTION_TXT = {create_task: "Create tasks", update_task: "Update tasks (status, dates)", write_file: "Save documents (docs/)", message_agent: "Message a teammate", post_group: "Post in All hands", post_room: "Post in a project room", run_code: "Run the coding agent (branch only)", browser_open: "Browser: open a page", browser_read: "Browser: read a page", browser_click: "Browser: click", browser_type: "Browser: type into a field", browser_submit: "Browser: submit a form"};
 // Model ids for OpenCode (free models first) — suggestions in every model box.
 async function modelSuggest(input, providerEl) {
   const id = "models-" + Math.random().toString(36).slice(2); const dl = h("datalist", {id}); input.setAttribute("list", id); input.after(dl);
