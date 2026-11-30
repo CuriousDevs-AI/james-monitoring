@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, ExternalLink, Plus, Sparkles } from 'lucide-react'
+import { AlertTriangle, ExternalLink, Hash, Plus, Sparkles } from 'lucide-react'
 import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
 import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
@@ -19,6 +20,7 @@ interface PlanResp {
 export function PlanTab({ id }: { id: string }) {
   const { name } = useSession()
   const ui = useUI()
+  const nav = useNavigate()
   const qc = useQueryClient()
   const [instructions, setInstructions] = useState('')
   const [consent, setConsent] = useState(false)
@@ -123,7 +125,13 @@ export function PlanTab({ id }: { id: string }) {
           ))}
         </section>
       ) : (
-        <Card><Empty icon={<Sparkles />} title="No drafts yet">Generate a plan above, or add tasks by hand.</Empty></Card>
+        <Card>
+          <Empty icon={<Sparkles />} title="No drafts yet"
+            action={<Button size="sm" icon={<Hash className="size-3.5" />} onClick={() => nav(`/projects/${id}/chat`)}>Open the room</Button>}>
+            When a project starts, the planner drafts the first tasks on its own and posts in the project room when it's done
+            (or if it couldn't). You can also generate a plan above, or add tasks by hand.
+          </Empty>
+        </Card>
       )}
     </div>
   )

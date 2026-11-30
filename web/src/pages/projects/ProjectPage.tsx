@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, Hash, KanbanSquare, Pause, Play, Plus, Users,
+  AlertTriangle, ArrowLeft, ArrowRight, Check, CheckCircle2, FileText, Hash, Hourglass, Inbox, KanbanSquare, Pause, Pencil, Play, Plus, Users,
 } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
@@ -20,6 +20,7 @@ import { ResourcesTab } from './ResourcesTab'
 import { PlanTab } from './PlanTab'
 import { TeamTab } from './TeamTab'
 import { SettingsTab } from './SettingsTab'
+import { BRIEF_FIELDS, parseBriefDoc } from './newProject'
 
 type Tab = 'overview' | 'chat' | 'board' | 'resources' | 'plan' | 'team' | 'settings'
 const ADMIN_TABS: Tab[] = ['plan', 'settings']
@@ -39,8 +40,10 @@ export default function ProjectPage() {
     if (q.isError) { ui.toast(`That project couldn't be opened: ${errMsg(q.error)}`, 'bad'); nav('/projects', { replace: true }) }
   }, [q.isError])
 
+  const proposed = (q.data?.status || 'active') === 'proposed'
   let tab: Tab = ALL_TABS.includes(rawTab as Tab) ? (rawTab as Tab) : 'overview'
   if (ADMIN_TABS.includes(tab) && !can('admin')) tab = 'overview'
+  if (proposed && (tab === 'board' || tab === 'plan')) tab = 'overview'
   const setTab = (t: Tab) => nav(`/projects/${id}${t === 'overview' ? '' : '/' + t}`)
 
   const pause = useMutation({
@@ -59,10 +62,11 @@ export default function ProjectPage() {
   const tabs: { value: Tab; label: ReactNode; count?: number }[] = [
     { value: 'overview', label: 'Overview' },
     { value: 'chat', label: 'Room' },
-    { value: 'board', label: 'Board', count: p.counts.open },
+    ...(proposed ? [] : [{ value: 'board' as Tab, label: 'Board', count: p.counts.open }]),
     { value: 'resources', label: 'Resources' },
     { value: 'team', label: 'Team', count: p.members.length },
-    ...(can('admin') ? [{ value: 'plan' as Tab, label: 'AI task drafts' }, { value: 'settings' as Tab, label: 'Settings' }] : []),
+    ...(can('admin') && !proposed ? [{ value: 'plan' as Tab, label: 'AI task drafts' }] : []),
+    ...(can('admin') ? [{ value: 'settings' as Tab, label: 'Settings' }] : []),
   ]
 
   return (
@@ -85,16 +89,34 @@ export default function ProjectPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {can('admin') && status !== 'done' && (
+          {proposed && can('admin') && (
+            <Button icon={<Pencil className="size-4" />} onClick={() => nav(`/projects?new=1&edit=${encodeURIComponent(p.id)}`)}>Edit draft</Button>
+          )}
+          {proposed && can('approve') && (
+            <Button variant="primary" icon={<Inbox className="size-4" />} onClick={() => nav('/inbox')}>Review &amp; approve</Button>
+          )}
+          {can('admin') && status !== 'done' && !proposed && (
             <Button icon={paused ? <Play className="size-4" /> : <Pause className="size-4" />} loading={pause.isPending}
               title={paused ? 'Everyone can work on it again; what waited is answered' : 'Nobody works on it: messages, tasks and coding wait until you resume'}
               onClick={() => paused ? pause.mutate(false) : setConfirmPause(true)}>
               {paused ? 'Resume project' : 'Pause project'}
             </Button>
           )}
-          {can('task') && <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => ui.newTask({ project: p.id })}>Task</Button>}
+          {can('task') && !proposed && <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => ui.newTask({ project: p.id })}>Task</Button>}
         </div>
       </div>
+
+      {proposed && (
+        <div className="mt-4">
+          <Banner tone="info" icon={<Hourglass />}
+            action={<span className="flex flex-wrap gap-2">
+              {can('approve') && <Button size="sm" onClick={() => nav('/inbox')}>Open Inbox</Button>}
+              {can('admin') && <Button size="sm" variant="ghost" onClick={() => nav(`/projects?new=1&edit=${encodeURIComponent(p.id)}`)}>Edit draft</Button>}
+            </span>}>
+            <b>This project hasn't started.</b> It starts when you approve it.
+          </Banner>
+        </div>
+      )}
 
       {paused && (
         <div className="mt-4">
@@ -110,20 +132,20 @@ export default function ProjectPage() {
           {p.lead ? <span className="flex items-center gap-2"><Avatar name={name(p.lead)} size={22} />{name(p.lead)}</span> : <span className="text-muted">Not set</span>}
         </Meta>
         <Meta label="Team">{p.members.length ? <Facepile ids={p.members} max={8} /> : <span className="text-muted">Nobody yet</span>}</Meta>
-        <div className="min-w-[200px] flex-1">
+        {!proposed && <div className="min-w-[200px] flex-1">
           <Meta label="Progress">
             <span className="flex items-center gap-3">
               <Progress pct={pct} />
               <span className="text-[12px] tabular-nums text-muted">{p.counts.done}/{p.counts.total} · {pct}%</span>
             </span>
           </Meta>
-        </div>
+        </div>}
       </div>
 
       <div className="mt-5"><Tabs value={tab} onChange={setTab} items={tabs} /></div>
 
       <div className="mt-6">
-        {tab === 'overview' && <OverviewTab p={p} goTab={setTab} />}
+        {tab === 'overview' && (proposed ? <BriefCard id={p.id} /> : <OverviewTab p={p} goTab={setTab} />)}
         {tab === 'chat' && (
           <Card className="overflow-hidden">
             <ChatPanel room={p.room || `p-${p.id}`} className="h-[min(640px,calc(100dvh-260px))] min-h-[420px]" />
@@ -153,6 +175,29 @@ function Meta({ label, children }: { label: string; children: ReactNode }) {
       <div className="mb-1 text-[11.5px] font-medium tracking-wide text-faint uppercase">{label}</div>
       {children}
     </div>
+  )
+}
+
+/* ---------- Brief (a project that hasn't started) ---------- */
+function BriefCard({ id }: { id: string }) {
+  const q = useQuery({ queryKey: ['doc', `projects/${id}/brief.md`], queryFn: () => api.get<{ text: string }>('/api/doc', { path: `projects/${id}/brief.md` }), retry: false })
+  const brief = q.data ? parseBriefDoc(q.data.text) : {}
+  const rows = BRIEF_FIELDS.filter(f => (brief[f.key] ?? '').trim())
+  return (
+    <Card>
+      <CardHeader icon={<FileText />} title="Brief" sub="What the team will work from once the project starts" />
+      {q.isPending ? <div className="flex justify-center py-8"><Spinner /></div>
+        : rows.length === 0 ? <Empty icon={<FileText />} title="No brief found">Edit the draft to write one.</Empty> : (
+          <dl className="divide-y divide-line">
+            {rows.map(f => (
+              <div key={f.key} className="grid gap-1 px-3.5 py-2.5 sm:grid-cols-[160px_minmax(0,1fr)] sm:gap-4">
+                <dt className="text-[12px] font-medium text-muted">{f.label}</dt>
+                <dd className="text-[13px] leading-relaxed break-words whitespace-pre-wrap">{brief[f.key]}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+    </Card>
   )
 }
 

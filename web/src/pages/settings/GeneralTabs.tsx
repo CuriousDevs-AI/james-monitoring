@@ -118,13 +118,13 @@ export function PermissionsTab({ draft, set }: { draft: Draft; set: SetDraft }) 
                 <div className="text-[13.5px] font-medium">{ACTION_TXT[a] ?? a}</div>
                 {ACTION_DESC[a] && <div className="text-xs text-muted">{ACTION_DESC[a]}</div>}
               </div>
-              <div role="radiogroup" aria-label={ACTION_TXT[a] ?? a} className="grid shrink-0 grid-cols-3 gap-1 rounded-lg bg-sunken p-1">
+              <div role="radiogroup" aria-label={ACTION_TXT[a] ?? a} className="grid shrink-0 grid-cols-3 gap-1 bg-sunken p-1">
                 {LEVELS.map(l => {
                   const on = (draft.permissions[a] ?? 'green') === l.v
                   return (
                     <button key={l.v} type="button" role="radio" aria-checked={on}
                       onClick={() => set(d => ({ permissions: { ...d.permissions, [a]: l.v } }))}
-                      className={cx('flex h-8 items-center justify-center gap-1.5 rounded-md border px-2.5 text-[12.5px] whitespace-nowrap transition',
+                      className={cx('flex h-8 items-center justify-center gap-1.5 border px-2.5 text-[12.5px] whitespace-nowrap transition',
                         on ? cx(l.on, 'font-medium shadow-card') : 'border-transparent text-muted hover:text-ink')}>
                       <span aria-hidden className={cx('size-2 rounded-full', l.v === 'green' ? 'bg-ok' : l.v === 'yellow' ? 'bg-warn' : 'bg-bad')} />
                       {LEVEL_TXT[l.v]}

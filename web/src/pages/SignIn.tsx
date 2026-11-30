@@ -1,5 +1,5 @@
-import { ArrowRight, KeyRound, ShieldCheck, Sparkles, Users } from 'lucide-react'
-import { useState, type FormEvent } from 'react'
+import { ArrowRight, FileText, KeyRound, ListChecks, ShieldCheck, Users, Zap } from 'lucide-react'
+import { useState, type FormEvent, type ReactNode } from 'react'
 import { keyFromInput } from '@/lib/api'
 import { signIn } from '@/lib/session'
 import { Button, Input } from '@/components/ui'
@@ -14,7 +14,7 @@ export default function SignIn({ onSignedIn }: { onSignedIn: (key: string) => vo
   async function submit(e: FormEvent) {
     e.preventDefault()
     const key = keyFromInput(value)
-    if (!key) { setError('Paste the console link or the key from it.'); return }
+    if (!key) { setError('Paste the sign-in link or the key from it.'); return }
     setBusy(true); setError('')
     try {
       await signIn(key)
@@ -22,7 +22,7 @@ export default function SignIn({ onSignedIn }: { onSignedIn: (key: string) => vo
     } catch (err) {
       const msg = (err as Error).message
       setError(msg === 'forbidden' ? "That key doesn't open this company. Check the link, or ask the owner for a new one."
-        : `Couldn't reach the console (${msg}). Is \`jm run\` still running?`)
+        : `Couldn't reach Foundry (${msg}). Is \`jm run\` still running?`)
     } finally { setBusy(false) }
   }
 
@@ -33,22 +33,24 @@ export default function SignIn({ onSignedIn }: { onSignedIn: (key: string) => vo
         <div className="flex items-center gap-2.5">
           <Logo className="size-7" />
           <div>
-            <div className="text-[13px] leading-tight font-semibold">james-monitoring</div>
-            <div className="text-[10px] text-muted">Team console</div>
+            <div className="text-[13px] leading-tight font-semibold">Foundry</div>
+            <div className="text-[10px] text-muted">Your AI company</div>
           </div>
         </div>
         <div className="max-w-md">
-          <p className="mb-3 text-[10px] font-semibold tracking-[.08em] text-accent uppercase">Your AI company</p>
-          <h1 className="text-[30px] leading-[1.15] font-semibold tracking-[-.015em]">Tell it the outcome.<br />Your team does the work.</h1>
+          <p className="mb-3 text-[10px] font-semibold tracking-[.08em] text-accent uppercase">An AI company you run</p>
+          <h1 className="text-[30px] leading-[1.15] font-semibold tracking-[-.015em]">Write the brief.<br />Your AI team does the work.</h1>
           <p className="mt-4 text-[14px] leading-relaxed text-muted">
-            AI teammates with real roles, a plan and a board — working inside the rules and approvals you set,
-            and reporting only what actually happened.
+            Foundry turns a written brief into a working team. You stay in charge of every start, every risky step
+            and every result — the team works at agent speed in between.
           </p>
-          <ul className="mt-8 divide-y divide-line border border-line bg-surface text-[13px]">
-            <li className="flex gap-3 px-4 py-3"><Users className="mt-0.5 size-4 shrink-0 text-accent" />Hire, assign and review a whole team from one place</li>
-            <li className="flex gap-3 px-4 py-3"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-accent" />Risky actions wait for your approval — and run exactly once</li>
-            <li className="flex gap-3 px-4 py-3"><Sparkles className="mt-0.5 size-4 shrink-0 text-accent" />Any model: Claude, Codex, local Ollama, API providers</li>
-          </ul>
+          <ol className="mt-8 divide-y divide-line border border-line bg-surface text-[13px]">
+            <Step n={1} icon={<FileText />}>You write a brief: what you want and what done means</Step>
+            <Step n={2} icon={<Users />}>An AI proposes the team and the plan</Step>
+            <Step n={3} icon={<ListChecks />}>You review, change it, and approve the start</Step>
+            <Step n={4} icon={<Zap />}>Agents work at agent speed, inside your rules and approvals</Step>
+            <Step n={5} icon={<ShieldCheck />}>Reports say only what really happened, with links to the evidence</Step>
+          </ol>
         </div>
         <p className="text-[11.5px] text-muted">Self-hosted. Your data stays in your files and git.</p>
       </aside>
@@ -58,17 +60,17 @@ export default function SignIn({ onSignedIn }: { onSignedIn: (key: string) => vo
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 lg:invisible">
             <Logo className="size-6" />
-            <span className="text-[13px] font-semibold">james-monitoring</span>
+            <span className="text-[13px] font-semibold">Foundry</span>
           </div>
           <ThemeButton />
         </div>
         <div className="mx-auto flex w-full max-w-[380px] flex-1 flex-col justify-center py-10">
           <div className="mb-5 flex size-10 items-center justify-center border border-accent/40 bg-accent-soft text-accent"><KeyRound className="size-4.5" /></div>
-          <h2 className="text-[22px] font-semibold tracking-[-.01em]">Sign in to your console</h2>
+          <h2 className="text-[22px] font-semibold tracking-[-.01em]">Sign in to Foundry</h2>
           <p className="mt-1 text-[13px] text-muted">Paste the link <code className="bg-sunken px-1 font-mono text-[12px]">jm run</code> printed, or a sign-in link the owner sent you.</p>
           <form onSubmit={submit} className="mt-7 space-y-3">
             <label className="block space-y-1.5">
-              <span className="text-[13px] font-medium">Console link or key</span>
+              <span className="text-[13px] font-medium">Sign-in link or key</span>
               <Input autoFocus value={value} onChange={e => { setValue(e.target.value); setError('') }}
                 placeholder="http://localhost:8765/?k=…" className="h-10 font-mono text-[12.5px]" autoComplete="off" spellCheck={false}
                 aria-invalid={!!error} />
@@ -86,5 +88,15 @@ export default function SignIn({ onSignedIn }: { onSignedIn: (key: string) => vo
         <p className="text-center text-[11.5px] text-muted">Your key is kept only in this browser.</p>
       </main>
     </div>
+  )
+}
+
+function Step({ n, icon, children }: { n: number; icon: ReactNode; children: ReactNode }) {
+  return (
+    <li className="flex items-start gap-3 px-4 py-3">
+      <span className="mt-px w-3 shrink-0 font-mono text-[11px] text-faint tabular-nums">{n}</span>
+      <span className="mt-0.5 shrink-0 text-accent [&>svg]:size-4">{icon}</span>
+      <span>{children}</span>
+    </li>
   )
 }

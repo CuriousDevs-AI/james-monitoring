@@ -6,8 +6,8 @@ import { api } from '@/lib/api'
 import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
 import { Badge, Button, Card, CardHeader, ErrorNote, Field, Input, Spinner } from '@/components/ui'
-import { Checkbox, CopyButton, ResultLine, type Result } from './bits'
-import { errText } from './text'
+import { Checkbox, CopyButton, ResultLine, type Result } from '@/pages/settings/bits'
+import { errText } from '@/pages/settings/text'
 
 interface GhState { enabled?: boolean; owner?: string; repo?: string; project?: number | string; prs?: boolean; last_sync?: string; url?: string; error?: string }
 interface GhStatus { ok: boolean; login?: string; projects_ok?: boolean; fix?: string; error?: string }
@@ -44,7 +44,7 @@ export default function GithubTab() {
   return (
     <Card>
       <CardHeader icon={<GitBranch />} title="GitHub" sub="Optional. Shared tasks become GitHub issues; code tasks can open real pull requests." />
-      <div className="space-y-5 border-t border-line px-5 py-4">
+      <div className="space-y-5 px-4 py-4">
         <p className="text-[13px] leading-relaxed text-muted">
           Private-assistant tasks are never sent. Board edits and comments from GitHub become review requests here, not automatic
           approvals — the board shows the local state until you approve. Everything runs through your signed-in <code className="font-mono">gh</code> account.
@@ -61,10 +61,10 @@ export default function GithubTab() {
           {g.url && <a className="inline-flex items-center gap-1 text-[13px] text-accent hover:underline" href={g.url} target="_blank" rel="noopener noreferrer">Open board <ExternalLink className="size-3" /></a>}
         </div>
         {s?.ok && !s.projects_ok && s.fix && (
-          <div className="rounded-lg border border-line bg-sunken px-3.5 py-3 text-[13px]">
+          <div className="border border-line bg-sunken px-3.5 py-3 text-[13px]">
             <div className="mb-1.5">Give <code className="font-mono">gh</code> Projects access — run this in a terminal:</div>
             <div className="flex flex-wrap items-center gap-2">
-              <code className="rounded bg-surface px-2 py-1 font-mono text-[12px] break-all">{s.fix}</code>
+              <code className="bg-surface px-2 py-1 font-mono text-[12px] break-all">{s.fix}</code>
               <CopyButton text={s.fix} />
             </div>
           </div>

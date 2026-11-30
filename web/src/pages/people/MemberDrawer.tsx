@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Bell, Check, MessageSquare, Pause, Pencil, Pin, PinOff, Play, Plus, Trash2, X } from 'lucide-react'
+import { Bell, Check, ExternalLink, MessageSquare, Pause, Pencil, Pin, PinOff, Play, Plus, Trash2, UserMinus, X } from 'lucide-react'
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
@@ -7,16 +7,18 @@ import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
 import { STATUS_LABEL, STATUS_TONE } from '@/lib/format'
 import {
-  Avatar, Badge, Button, Card, Drawer, Empty, ErrorNote, Field, IconButton, Input, Select, Spinner, Textarea, type Tone,
+  Avatar, Badge, Button, Card, Dialog, Drawer, Empty, ErrorNote, Field, IconButton, Input, Select, Spinner, Textarea, type Tone,
 } from '@/components/ui'
-import { ACTION_TXT, errText, LEVEL_TXT, modelLabel, ModelFields, ProjectChips, Section } from './common'
+import { ACTION_TXT, DangerGhost, errText, LEVEL_TXT, LiveBadge, modelLabel, ModelFields, ProjectChips, Section, type Live } from './common'
+import type { TeamMember } from './MemberCard'
 
 interface MemberTask { id: string; title: string; status: string }
 interface MemberDetail {
   id: string; name: string; role: string; manager: boolean; status: string[]; projects: string[]; persona: string
   llm: { own: boolean; provider: string; model: string; allow_free: boolean }; permissions: Record<string, string>
-  department: string; assistant: boolean; skill_files: string[]; tasks: MemberTask[]; log: string
+  department: string; assistant: boolean; skill_files: string[]; tasks: MemberTask[]; log: string; live?: Live
 }
+interface MemberStatus { ok: boolean; username?: string; in_group?: boolean; manager?: boolean; reads_groups?: boolean; error?: string }
 interface MemoryEntry { id: string; text: string; pinned: boolean; date?: string }
 interface Reminder { id: string; at: string; text: string; member: string }
 
@@ -33,13 +35,13 @@ export function MemberDrawer({ id, onClose }: { id: string | null; onClose: () =
       title={m?.name ?? 'Profile'} sub={m?.role}>
       {q.isPending ? <div className="flex justify-center py-16"><Spinner className="size-5" /></div>
         : q.isError ? <ErrorNote error={q.error} />
-        : <Profile key={m!.id} m={m!} />}
+        : <Profile key={m!.id} m={m!} onRemoved={onClose} />}
     </Drawer>
   )
 }
 
-function Profile({ m }: { m: MemberDetail }) {
-  const { state, can } = useSession()
+function Profile({ m, onRemoved }: { m: MemberDetail; onRemoved: () => void }) {
+  const { state, can, name } = useSession()
   const ui = useUI()
   const nav = useNavigate()
   const qc = useQueryClient()
@@ -61,6 +63,21 @@ function Profile({ m }: { m: MemberDetail }) {
   const [perms, setPerms] = useState<Record<string, string>>(m.permissions ?? {})
   const [persona, setPersona] = useState(m.persona ?? '')
   const [showDone, setShowDone] = useState(false)
+  const [confirmRemove, setConfirmRemove] = useState(false)
+  const team = useQuery({ queryKey: ['team'], queryFn: () => api.get<{ members: TeamMember[] }>('/api/team') })
+  const tm = team.data?.members.find(x => x.id === m.id)
+  const live = m.live ?? tm?.live
+  const manager = name(state.manager ?? '') || 'the manager'
+  const remove = useMutation({
+    mutationFn: () => api.post<{ tasks_moved?: string[] }>('/api/remove', { id: m.id }),
+    onSuccess: r => {
+      setConfirmRemove(false)
+      ui.toast(`Removed ${m.name}` + (r.tasks_moved?.length ? ` — ${r.tasks_moved.length} open task${r.tasks_moved.length > 1 ? 's' : ''} went to ${manager}` : ''))
+      qc.invalidateQueries()
+      onRemoved()
+    },
+    onError: e => ui.toast(errText(e), 'bad'),
+  })
 
   const pause = useMutation({
     mutationFn: () => api.post<{ message?: string }>('/api/pause', { who: m.id, pause: !paused }),
@@ -86,6 +103,16 @@ function Profile({ m }: { m: MemberDetail }) {
 
   return (
     <div>
+      <div className="mb-4 border border-line bg-sunken px-3.5 py-3" aria-live="polite">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11.5px] font-semibold tracking-wide text-faint uppercase">Right now</span>
+          {live ? <LiveBadge live={live} /> : <span className="text-[12.5px] text-faint">Unknown</span>}
+          <span className="flex-1" />
+          {live?.task && <Button size="sm" variant="ghost" icon={<ExternalLink className="size-3.5" />} onClick={() => ui.openTask(live.task!)}>Open {live.task}</Button>}
+          {live?.ask && can('approve') && <Button size="sm" variant="ghost" icon={<ExternalLink className="size-3.5" />} onClick={() => nav('/inbox')}>Open Inbox</Button>}
+        </div>
+        {live?.detail && <p className="mt-1 text-[13px] break-words">{live.detail}</p>}
+      </div>
       <div className="flex items-center gap-3">
         <Avatar name={m.name} size={48} />
         <div className="min-w-0 flex-1">
@@ -96,6 +123,10 @@ function Profile({ m }: { m: MemberDetail }) {
             {paused && <Badge tone="warn">Paused</Badge>}
           </div>
           {m.status?.[1] && <p className="mt-1 line-clamp-2 text-[12.5px] text-muted">{m.status[1]}</p>}
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {tm && (tm.has_token ? (admin ? <TelegramStatus id={m.id} /> : <Badge tone="accent">Telegram</Badge>) : <Badge>Console only</Badge>)}
+            {tm && <Badge>{tm.persona_lines ? `Persona · ${tm.persona_lines} lines` : 'No persona'}</Badge>}
+          </div>
         </div>
       </div>
       <div className="mt-4 flex flex-wrap gap-2">
@@ -103,7 +134,17 @@ function Profile({ m }: { m: MemberDetail }) {
         {can('task') && <Button size="sm" icon={<Plus className="size-3.5" />} onClick={() => ui.newTask({ owner: m.id })}>Task</Button>}
         {admin && <Button size="sm" icon={paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
           loading={pause.isPending} onClick={() => pause.mutate()}>{paused ? 'Resume' : 'Pause'}</Button>}
+        <span className="flex-1" />
+        {admin && !m.manager && <DangerGhost icon={<UserMinus className="size-3.5" />} onClick={() => setConfirmRemove(true)}>Remove</DangerGhost>}
       </div>
+      <Dialog open={confirmRemove} onClose={() => setConfirmRemove(false)} title={`Remove ${m.name}?`}
+        footer={<>
+          <Button variant="ghost" onClick={() => setConfirmRemove(false)}>Keep {m.name}</Button>
+          <Button variant="danger" loading={remove.isPending} onClick={() => remove.mutate()}>Remove</Button>
+        </>}>
+        <p className="text-[14px]">{m.name} leaves the team. Their open tasks go to <b>{manager}</b> to hand out again.</p>
+        <p className="mt-2 text-[13px] text-muted">Their persona, memory and work stay in the team repo history.</p>
+      </Dialog>
 
       <Section title={`Tasks · ${open.length} open`}
         action={finished > 0 && <Button size="sm" variant="ghost" onClick={() => setShowDone(v => !v)}>{showDone ? 'Hide finished' : `Show finished (${finished})`}</Button>}>
@@ -161,7 +202,7 @@ function Profile({ m }: { m: MemberDetail }) {
           {actionTypes.length > 0 && (
             <div className="space-y-1.5">
               <span className="text-[13px] font-medium">What they may do on their own</span>
-              <div className="divide-y divide-line rounded-lg border border-line">
+              <div className="divide-y divide-line border border-line">
                 {actionTypes.map(a => (
                   <div key={a} className="flex flex-col gap-1.5 px-3 py-2 sm:flex-row sm:items-center">
                     <span className="flex-1 text-[13px]">{ACTION_TXT[a] ?? a}</span>
@@ -195,7 +236,7 @@ function Profile({ m }: { m: MemberDetail }) {
       {m.assistant && <Section title="Reminders"><Reminders member={m.id} /></Section>}
 
       <Section title="Activity">
-        {m.log ? <pre className="max-h-80 overflow-auto rounded-lg border border-line bg-sunken p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-muted">{m.log}</pre>
+        {m.log ? <pre className="max-h-80 overflow-auto border border-line bg-sunken p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-muted">{m.log}</pre>
           : <p className="text-[13px] text-muted">No activity yet.</p>}
       </Section>
     </div>
@@ -322,4 +363,20 @@ function Reminders({ member }: { member: string }) {
       </form>
     </div>
   )
+}
+
+function TelegramStatus({ id }: { id: string }) {
+  const q = useQuery({
+    queryKey: ['member_status', id], staleTime: 60_000, retry: false,
+    queryFn: () => api.post<MemberStatus>('/api/member_status', { id }),
+  })
+  if (q.isPending) return <Badge>Checking Telegram…</Badge>
+  if (q.isError) return null
+  const s = q.data
+  if (!s.ok) return <Badge tone="bad">Bot token not working</Badge>
+  return <>
+    <Badge tone="accent">@{s.username}</Badge>
+    <Badge tone={s.in_group ? 'ok' : 'bad'} dot>{s.in_group ? 'In the group' : 'Not in the group'}</Badge>
+    {s.manager && <Badge tone={s.reads_groups ? 'ok' : 'warn'}>{s.reads_groups ? 'Reads the group' : 'Privacy on — send /setprivacy → Disable to @BotFather'}</Badge>}
+  </>
 }

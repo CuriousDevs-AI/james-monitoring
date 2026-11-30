@@ -17,6 +17,10 @@ import ReportsPage from '@/pages/reports/ReportsPage'
 import ActivityPage from '@/pages/activity/ActivityPage'
 import SettingsPage from '@/pages/settings/SettingsPage'
 import SetupPage from '@/pages/setup/SetupPage'
+import ModelsPage from '@/pages/models/ModelsPage'
+import IntegrationsPage from '@/pages/integrations/IntegrationsPage'
+import VaultPage from '@/pages/vault/VaultPage'
+import InboxPage from '@/pages/inbox/InboxPage'
 
 export default function App() {
   const { key, setKey } = useBootKey()
@@ -32,8 +36,13 @@ export default function App() {
 function Routes() {
   const router = useMemo(() => createHashRouter([{
     path: '/', element: <AppShell />, children: [
-      { index: true, element: <Navigate to="/overview" replace /> },
-      { path: 'overview', element: <Overview /> },
+      { index: true, element: <Navigate to="/home" replace /> },
+      { path: 'home', element: <Overview /> },
+      { path: 'overview', element: <Navigate to="/home" replace /> },
+      { path: 'inbox', element: <InboxPage /> },
+      { path: 'models', element: <ModelsPage /> },
+      { path: 'integrations/:tab?', element: <IntegrationsPage /> },
+      { path: 'vault', element: <VaultPage /> },
       { path: 'chat/:room?', element: <ChatPage /> },
       { path: 'tasks', element: <TasksPage /> },
       { path: 'projects', element: <ProjectsPage /> },
@@ -44,7 +53,7 @@ function Routes() {
       { path: 'reports', element: <ReportsPage /> },
       { path: 'activity', element: <ActivityPage /> },
       { path: 'settings/:tab?', element: <SettingsPage /> },
-      { path: '*', element: <Navigate to="/overview" replace /> },
+      { path: '*', element: <Navigate to="/home" replace /> },
     ],
   }]), [])
   return <RouterProvider router={router} />

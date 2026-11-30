@@ -5,7 +5,7 @@ import { KeyRound, Lock, RefreshCw } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '@/lib/api'
 import { Badge, Button, Card, CardHeader, cx, Empty, Field, Input, Select, Spinner } from '@/components/ui'
-import { ResultLine, type Result } from './bits'
+import { ResultLine, type Result } from '@/pages/settings/bits'
 
 interface Secrets { backend: 'keychain' | 'env' | string; encrypted_at_rest: boolean; namespace?: string; entries: { name: string; status: string }[] }
 
@@ -20,7 +20,7 @@ export default function SecretsTab() {
     onMutate: () => setResult({ tone: 'neutral', text: 'Saving…' }),
     onSuccess: r => setResult({
       tone: 'ok', text: r.restart_required
-        ? 'Saved. Restart James before checking the connection. Running clients may still use the old value; saving does not revoke it at the provider.'
+        ? 'Saved. Restart Foundry before checking the connection. Running clients may still use the old value; saving does not revoke it at the provider.'
         : 'Saved to the store. The connection itself has not been checked.',
     }),
     onError: () => setResult({ tone: 'bad', text: 'Save could not be confirmed. Check the store status before retrying; the value has been cleared.' }),
@@ -34,7 +34,7 @@ export default function SecretsTab() {
         action={<Button size="sm" icon={<RefreshCw className={cx('size-3.5', q.isFetching && 'animate-spin')} />} disabled={q.isFetching} onClick={() => q.refetch()}>
           {d ? 'Check again' : 'Check status'}
         </Button>} />
-      <div className="space-y-5 border-t border-line px-5 py-4">
+      <div className="space-y-5 px-4 py-4">
         {q.isFetching && !d ? <div className="flex items-center gap-2 text-[13px] text-muted"><Spinner /> Checking credential storage… macOS Keychain may ask for permission.</div>
           : q.isError ? <p className="text-[13px] text-bad">Status could not be checked. Check you are the owner and the store is unlocked, then try again.</p>
           : !d ? <p className="text-[13px] text-muted">Not checked yet. Checking reads the store only when you click.</p>
@@ -49,7 +49,7 @@ export default function SecretsTab() {
                 : 'Environment mode stores .env values in plain text (file mode 0600). Keep the file and its backups private.'}</p>
             </div>
             {entries.length ? (
-              <ul className="divide-y divide-line rounded-lg border border-line">
+              <ul className="divide-y divide-line border border-line">
                 {entries.map(e => (
                   <li key={e.name} className="flex items-center gap-3 px-3.5 py-2.5">
                     <KeyRound className="size-3.5 shrink-0 text-faint" />
@@ -78,7 +78,7 @@ export default function SecretsTab() {
           <ResultLine result={result} />
         </form>
         <p className="text-xs text-muted">
-          No reveal, delete or automatic migration here. Pick the backend and a stable namespace in config.yaml while James is stopped.
+          No reveal, delete or automatic migration here. Pick the backend and a stable namespace in config.yaml while Foundry is stopped.
           GitHub never backs up secret values — re-enter them separately when recovering.
         </p>
       </div>

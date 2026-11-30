@@ -1,36 +1,31 @@
-// Settings (admin). One shared draft (Company, Permissions, Channels fields) saved with one Save; edits survive switching
-// tabs. Owner-only tabs: Secrets and Access.
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Bot, Building2, GitBranch, KeyRound, Lock, Radio, ShieldCheck, type LucideIcon } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { useBlocker, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { api } from '@/lib/api'
+// Settings (admin). Company (incl. schedule & budget) and Approvals policy share one draft saved with one Save; edits
+// survive switching tabs. Access is owner-only. Models, channels, GitHub and secrets moved to their own pages
+// (/models, /integrations, /vault) — the old /settings/<tab> links redirect there.
+import { Building2, Lock, ShieldCheck, type LucideIcon } from 'lucide-react'
+import { useRef, useState, type KeyboardEvent } from 'react'
+import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useSession } from '@/lib/session'
-import { useUI } from '@/layout/ui-state'
-import { Button, cx, Dialog, Empty, ErrorNote, PageHeader, Spinner } from '@/components/ui'
-import { errText } from './text'
-import { same, toBody, toDraft, type Draft, type SetDraft, type SettingsData } from './draft'
+import { cx, Empty, ErrorNote, PageHeader, Spinner } from '@/components/ui'
 import { CompanyTab, PermissionsTab } from './GeneralTabs'
-import ModelsTab from './ModelsTab'
-import ChannelsTab from './ChannelsTab'
-import GithubTab from './GithubTab'
-import SecretsTab from './SecretsTab'
 import AccessTab from './AccessTab'
+import { DraftBar, useSettingsDraft } from './useDraft'
 
-type TabId = 'company' | 'models' | 'permissions' | 'channels' | 'github' | 'secrets' | 'access'
+type TabId = 'company' | 'permissions' | 'access'
 interface TabDef { id: TabId; label: string; icon: LucideIcon; desc: string; owner?: boolean; draft?: boolean }
 const TABS: TabDef[] = [
-  { id: 'company', label: 'Company', icon: Building2, desc: 'Name, timezone, your git identity, the daily rhythm and the coding tool.', draft: true },
-  { id: 'models', label: 'AI models', icon: Bot, desc: 'CLI and API models, planning / work routing and optional fallbacks. These save as you go.' },
-  { id: 'permissions', label: 'Permissions', icon: ShieldCheck, desc: 'The company’s defaults for what people may do on their own.', draft: true },
-  { id: 'channels', label: 'Channels', icon: Radio, desc: 'Where the team talks to you: the console always; Telegram and Slack if you want them on your phone.', draft: true },
-  { id: 'github', label: 'GitHub', icon: GitBranch, desc: 'Optional: the task board as a GitHub Project, and code changes as pull requests.' },
-  { id: 'secrets', label: 'Secrets', icon: KeyRound, desc: 'Replace stored credentials without ever showing their values.', owner: true },
+  { id: 'company', label: 'Company', icon: Building2, desc: 'Name, timezone, your git identity, the daily rhythm, the token budget and the coding tool.', draft: true },
+  { id: 'permissions', label: 'Approvals policy', icon: ShieldCheck, desc: 'The company’s defaults for what people may do on their own, and what needs your approval first.', draft: true },
   { id: 'access', label: 'Access', icon: Lock, desc: 'Who else can open this console, and what they may do. Saves as you go.', owner: true },
 ]
+/** Tabs that moved out of Settings. */
+const MOVED: Record<string, string> = {
+  models: '/models', channels: '/integrations/channels', github: '/integrations/github', secrets: '/vault',
+}
 
 export default function SettingsPage() {
   const { can } = useSession()
+  const { tab } = useParams()
+  if (tab && MOVED[tab]) return <Navigate to={MOVED[tab]} replace />
   if (!can('admin')) return (
     <div className="mx-auto max-w-[1180px] px-4 py-7 sm:px-8">
       <PageHeader title="Settings" />
@@ -41,9 +36,7 @@ export default function SettingsPage() {
 }
 
 function Settings() {
-  const { can, state, refresh } = useSession()
-  const { toast } = useUI()
-  const qc = useQueryClient()
+  const { can } = useSession()
   const nav = useNavigate()
   const { tab: tabParam } = useParams()
   const [params] = useSearchParams()
@@ -52,52 +45,12 @@ function Settings() {
   const tab: TabId = tabs.some(t => t.id === wanted) ? wanted! : 'company'
   const def = tabs.find(t => t.id === tab)!
 
-  /* ---- shared draft ---- */
-  const q = useQuery({ queryKey: ['settings'], queryFn: () => api.get<SettingsData>('/api/settings') })
-  const git = state.git as { name?: string; email?: string } | undefined
-  const [base, setBase] = useState<Draft | null>(null)
-  const [draft, setDraftState] = useState<Draft | null>(null)
-  const dirty = !!draft && !!base && !same(draft, base)
-  // Take fresh server values only while nothing is being edited — never overwrite unsaved changes.
-  const baseRef = useRef<Draft | null>(null)
-  useEffect(() => {
-    if (!q.data) return
-    const fresh = toDraft(q.data, git)
-    const prevBase = baseRef.current
-    baseRef.current = fresh
-    setBase(fresh)
-    setDraftState(prev => (!prev || same(prev, prevBase)) ? fresh : prev)
-  }, [q.data]) // eslint-disable-line react-hooks/exhaustive-deps
-  const set: SetDraft = useCallback(patch => setDraftState(d => d && ({ ...d, ...(typeof patch === 'function' ? patch(d) : patch) })), [setDraftState])
+  const d = useSettingsDraft('/settings')
+  const { q, draft, set, dirty } = d
 
-  const save = useMutation({
-    mutationFn: (d: Draft) => api.post('/api/settings', toBody(d)),
-    onSuccess: (_, d) => {
-      baseRef.current = d
-      setBase(d)
-      toast('Settings saved — the team reloads in the background')
-      qc.invalidateQueries(); refresh()
-    },
-    onError: e => toast(errText(e), 'bad'),
-  })
-  const discard = () => setDraftState(base)
-
-  /* ---- leaving with unsaved changes ---- */
-  const blocker = useBlocker(({ nextLocation }) => dirty && !nextLocation.pathname.startsWith('/settings'))
-  useEffect(() => {
-    if (!dirty) return
-    const h = (e: BeforeUnloadEvent) => { e.preventDefault() }
-    window.addEventListener('beforeunload', h)
-    return () => window.removeEventListener('beforeunload', h)
-  }, [dirty])
-
-  /* ---- tabs: visited tabs stay mounted (hidden) so their own unsaved inputs survive; Secrets is never kept ---- */
+  /* ---- tabs: visited tabs stay mounted (hidden) so their own unsaved inputs survive ---- */
   const [visited, setVisited] = useState<Set<TabId>>(() => new Set([tab]))
-  if (!visited.has(tab) || (tab !== 'secrets' && visited.has('secrets'))) {
-    const n = new Set(visited); n.add(tab)
-    if (tab !== 'secrets') n.delete('secrets')
-    setVisited(n)
-  }
+  if (!visited.has(tab)) setVisited(new Set(visited).add(tab))
   const go = (id: TabId) => nav(`/settings/${id}`, { replace: true })
   const navRef = useRef<HTMLDivElement>(null)
   const onKey = (e: KeyboardEvent, i: number) => {
@@ -120,17 +73,13 @@ function Settings() {
     switch (id) {
       case 'company': return <CompanyTab draft={draft!} set={set} customCommand={q.data?.executor?.command ?? []} />
       case 'permissions': return <PermissionsTab draft={draft!} set={set} />
-      case 'channels': return <ChannelsTab draft={draft!} set={set} />
-      case 'models': return <ModelsTab />
-      case 'github': return <GithubTab />
-      case 'secrets': return <SecretsTab />
       case 'access': return <AccessTab />
     }
   }
 
   return (
     <div className="mx-auto max-w-[1180px] px-4 py-7 sm:px-8">
-      <PageHeader title="Settings" sub="Company-wide settings. Projects and people have their own settings on their pages." />
+      <PageHeader title="Settings" sub="Company-wide settings. Models, integrations and the vault have their own pages; projects and people have their own settings." />
       <div className="flex flex-col gap-6 xl:flex-row xl:items-start">
         <nav ref={navRef} role="tablist" aria-label="Settings sections" aria-orientation="vertical"
           className="-mx-4 flex shrink-0 gap-1 overflow-x-auto border-b border-line px-4 xl:sticky xl:top-6 xl:mx-0 xl:w-52 xl:flex-col xl:overflow-visible xl:border-b-0 xl:px-0">
@@ -141,7 +90,7 @@ function Settings() {
               <button key={t.id} id={`settings-tab-${t.id}`} role="tab" aria-selected={on} aria-controls="settings-panel" tabIndex={on ? 0 : -1}
                 onClick={() => go(t.id)} onKeyDown={e => onKey(e, i)}
                 className={cx('flex shrink-0 items-center gap-2.5 text-[13.5px] whitespace-nowrap transition',
-                  '-mb-px h-10 border-b-2 px-2.5 xl:mb-0 xl:h-9 xl:rounded-lg xl:border-b-0',
+                  '-mb-px h-10 border-b-2 px-2.5 xl:mb-0 xl:h-9 xl:border-b-0',
                   on ? 'border-accent font-medium text-ink xl:bg-sunken' : 'border-transparent text-muted hover:text-ink xl:hover:bg-sunken/60')}>
                 <Icon className={cx('size-4', on ? 'text-accent' : 'text-faint')} />
                 {t.label}
@@ -163,29 +112,7 @@ function Settings() {
         </div>
       </div>
 
-      {dirty && (
-        <div role="region" aria-label="Unsaved changes" className="fixed inset-x-0 bottom-4 z-30 flex justify-center px-4">
-          <div className="flex w-full max-w-xl flex-wrap items-center gap-3 rounded-2xl border border-line bg-raised px-4 py-3 shadow-pop">
-            <span className="size-2 shrink-0 rounded-full bg-warn" aria-hidden />
-            <div className="min-w-0 flex-1">
-              <div className="text-[13.5px] font-medium">Unsaved changes</div>
-              <div className="text-xs text-muted">Saving reloads the team in the background — work in progress keeps going.</div>
-            </div>
-            <div className="flex gap-2">
-              <Button variant="ghost" onClick={discard} disabled={save.isPending}>Discard</Button>
-              <Button variant="primary" loading={save.isPending} onClick={() => draft && save.mutate(draft)}>Save</Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <Dialog open={blocker.state === 'blocked'} onClose={() => blocker.reset?.()} title="Leave without saving?"
-        footer={<>
-          <Button variant="ghost" onClick={() => blocker.reset?.()}>Stay</Button>
-          <Button variant="danger" onClick={() => { setDraftState(base); blocker.proceed?.() }}>Discard and leave</Button>
-        </>}>
-        <p className="text-[13.5px]">You have settings changes that aren’t saved yet. Leaving now throws them away.</p>
-      </Dialog>
+      <DraftBar d={d} />
     </div>
   )
 }

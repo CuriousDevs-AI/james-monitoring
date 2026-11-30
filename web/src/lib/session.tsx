@@ -92,7 +92,7 @@ export function SessionProvider({ children, onSignedOut, fallback }:
   const signOut = useCallback(() => { clearKey(); qc.clear(); onSignedOut() }, [qc, onSignedOut])
 
   useEffect(() => {
-    if (state) document.title = `${pulse?.needs_you ? `(${pulse.needs_you}) ` : ''}${state.company || 'Company'} · Console`
+    if (state) document.title = `${pulse?.needs_you ? `(${pulse.needs_you}) ` : ''}${state.company || 'Company'} · Foundry`
   }, [state, pulse?.needs_you])
 
   if (stateQ.isPending) return <>{fallback}</>
@@ -106,12 +106,12 @@ export function SessionProvider({ children, onSignedOut, fallback }:
 function BootError({ error, retry, signOut }: { error: unknown; retry: () => void; signOut: () => void }) {
   return (
     <div className="flex min-h-full items-center justify-center p-6">
-      <div className="max-w-sm rounded-2xl border border-line bg-surface p-6 text-center shadow-card">
-        <p className="font-semibold">The console can't reach your company</p>
+      <div className="max-w-sm border border-line bg-surface p-6 text-center">
+        <p className="font-semibold">Foundry can't reach your company</p>
         <p className="mt-1 text-[13px] text-muted">{String((error as Error)?.message)} — is <code className="font-mono">jm run</code> still running?</p>
         <div className="mt-4 flex justify-center gap-2">
-          <button className="h-9 rounded-lg bg-accent px-4 text-sm font-medium text-accent-ink" onClick={retry}>Try again</button>
-          <button className="h-9 rounded-lg px-4 text-sm text-muted hover:bg-sunken" onClick={signOut}>Sign out</button>
+          <button className="h-8 bg-accent px-3 text-sm font-medium text-accent-ink" onClick={retry}>Try again</button>
+          <button className="h-8 px-3 text-sm text-muted hover:bg-sunken" onClick={signOut}>Sign out</button>
         </div>
       </div>
     </div>

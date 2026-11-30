@@ -24,6 +24,11 @@ export function openLink(l: Link | null | undefined, openTask: (id: string) => v
   if (l.task) return openTask(l.task)
   if (l.room) return go(roomPath(l.room, l.i))
   if (l.view) {
+    // Settings tabs that became their own pages.
+    if (l.view === 'settings' && l.tab === 'models') return go('/models')
+    if (l.view === 'settings' && (l.tab === 'channels' || l.tab === 'github')) return go(`/integrations/${l.tab}`)
+    if (l.view === 'settings' && l.tab === 'secrets') return go('/vault')
+    if (l.view === 'overview') return go('/home')
     const v = VIEW_ROUTE[l.view] ?? l.view
     go(l.tab ? `/${v}/${encodeURIComponent(l.tab)}` : `/${v}`)
   }

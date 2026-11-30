@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Check } from 'lucide-react'
 import { useId, type ReactNode } from 'react'
 import { api, type Project } from '@/lib/api'
-import { Input, Select, cx } from '@/components/ui'
+import { Badge, Input, Select, cx, type Tone } from '@/components/ui'
 
 /** Shared bits for People and Agent Studio (same list the old console used). */
 export const PROVIDERS: [string, string][] = [
@@ -114,5 +114,29 @@ export function DangerGhost({ icon, children, onClick }: { icon?: ReactNode; chi
       className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium whitespace-nowrap text-bad transition hover:bg-bad-soft focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-accent-soft">
       {icon}{children}
     </button>
+  )
+}
+
+/* ---------- Live state (PRODUCT.md §11.1: one fixed set everywhere, derived from runs/tasks/asks) ---------- */
+export type LiveStateName = 'working' | 'idle' | 'waiting_for_you' | 'waiting_for_approval' | 'blocked' | 'error' | 'paused'
+export interface Live { state: LiveStateName | string; detail?: string; task?: string; room?: string; since?: string | number | null; ask?: string }
+
+export const LIVE_LABEL: Record<string, string> = {
+  working: 'Working now', idle: 'Idle', waiting_for_you: 'Waiting on you', waiting_for_approval: 'Needs approval',
+  blocked: 'Blocked', error: 'Model error', paused: 'Paused',
+}
+export const LIVE_TONE: Record<string, Tone> = {
+  working: 'accent', idle: 'neutral', waiting_for_you: 'warn', waiting_for_approval: 'warn',
+  blocked: 'bad', error: 'bad', paused: 'neutral',
+}
+
+export function LiveBadge({ live }: { live?: Live | null }) {
+  if (!live?.state) return null
+  const working = live.state === 'working'
+  return (
+    <Badge tone={LIVE_TONE[live.state] ?? 'neutral'}>
+      <span className={cx('size-1.5 rounded-full bg-current', working && 'animate-pulse')} aria-hidden />
+      {LIVE_LABEL[live.state] ?? live.state}
+    </Badge>
   )
 }

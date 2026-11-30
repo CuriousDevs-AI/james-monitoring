@@ -116,6 +116,9 @@ class LLMConfig:
         return os.environ.get(self.api_key_env, "") if self.api_key_env else ""
 
 
+# Model roles (purposes). planning: plans and team proposals · work: task execution · review: the judge that checks
+# outputs against Done-means before a human · research: web research with sources. Chat uses the company default.
+ROUTE_KEYS = ("planning", "work", "review", "research")
 CLI_PROVIDERS = ("claude-code", "claude_code", "claude-cli", "subscription", "codex-cli", "codex_cli", "opencode",
                  "open-code", "fake")
 KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "claude": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY",
@@ -414,8 +417,8 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         raise ConfigError(str(e)) from None
     llm_raw = raw.get("llm") or {}
     routes = raw.get("model_routes") or {}
-    if not isinstance(routes, dict) or set(routes) - {"planning", "work"}:
-        raise ConfigError("model_routes supports only planning and work.")
+    if not isinstance(routes, dict) or set(routes) - set(ROUTE_KEYS):
+        raise ConfigError(f"model_routes supports only {', '.join(ROUTE_KEYS)}.")
     if any(not isinstance(v, dict) or not v.get("provider") for v in routes.values()):
         raise ConfigError("Each model route needs an explicit provider.")
     team_raw = raw.get("team") or []

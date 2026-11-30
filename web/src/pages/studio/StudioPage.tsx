@@ -116,7 +116,7 @@ function Studio() {
       ...form, department_name: newDept ? titleCase(F.department) : '', persona, llm,
     }),
     onSuccess: r => {
-      ui.toast(`${r.name} joined the team`)
+      ui.toast(`Hired ${r.name} — logged in Activity`)
       draft = null
       qc.invalidateQueries()
       nav(`/people?id=${encodeURIComponent(r.id)}`)
@@ -136,7 +136,7 @@ function Studio() {
   return (
     <div className="mx-auto max-w-[1180px] px-4 py-7 sm:px-8">
       <PageHeader title="Agent Studio"
-        sub="Design a teammate: start from a role, shape who they are, try them out, then hire. You can change everything later in their profile."
+        sub="Design an AI teammate for your Foundry company: start from a role, shape who they are, try them out, then hire. You can change everything later in their profile."
         actions={<>
           <Button variant="ghost" icon={<RotateCcw className="size-4" />} onClick={reset}>Start over</Button>
           <Button variant="primary" icon={<Check className="size-4" />} loading={hire.isPending} onClick={submit}>Hire {F.name.trim() || ''}</Button>

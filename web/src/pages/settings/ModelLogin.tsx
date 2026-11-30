@@ -16,7 +16,7 @@ const LABELS: Record<string, string> = {
   'claude-code': 'Claude subscription', 'codex-cli': 'ChatGPT / Codex subscription', opencode: 'OpenCode',
 }
 
-/** CLI sign-in (Claude, Codex, OpenCode…) streamed from /api/model_login. Used by Settings → Models and first-run setup. */
+/** CLI sign-in (Claude, Codex, OpenCode…) streamed from /api/model_login. Used by Models, Integrations → Channels and first-run setup. */
 export function ModelLoginDialog({ provider, target, onClose }: { provider: string | null; target?: string; onClose: (ok: boolean) => void }) {
   const open = !!provider
   const label = provider ? (LABELS[provider] ?? provider) + (target ? ` · ${target}` : '') : ''
@@ -136,7 +136,7 @@ function LoginBody({ provider, target, onClose, dismissRef }:
 
         {st?.url && (
           <a href={st.url} target="_blank" rel="noopener noreferrer"
-            className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-accent px-5 text-[15px] font-medium text-accent-ink shadow-card transition hover:brightness-110">
+            className="flex h-11 w-full items-center justify-center gap-2 bg-accent px-5 text-[15px] font-medium text-accent-ink shadow-card transition hover:brightness-110">
             Open the sign-in page <ExternalLink className="size-4" />
           </a>
         )}
@@ -179,7 +179,7 @@ function LoginBody({ provider, target, onClose, dismissRef }:
 
         <div>
           <div className="mb-1.5 flex items-center gap-1.5 text-xs text-muted"><TerminalSquare className="size-3.5" /> What the sign-in shows (live)</div>
-          <pre ref={screen} className="max-h-60 overflow-auto rounded-lg border border-line bg-sunken p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-ink">
+          <pre ref={screen} className="max-h-60 overflow-auto border border-line bg-sunken p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-ink">
             {st?.output || '…'}
           </pre>
         </div>

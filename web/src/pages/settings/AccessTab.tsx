@@ -133,7 +133,7 @@ function LinkDialog({ link, onClose }: { link: { name: string; key: string } | n
   return (
     <Dialog open={!!link} onClose={onClose} title={`Link for ${link?.name ?? ''}`} footer={<Button variant="primary" onClick={onClose}>Done</Button>}>
       <div className="space-y-3">
-        <div className="flex gap-2.5 rounded-lg border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-[13px] text-warn">
+        <div className="flex gap-2.5 border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-[13px] text-warn">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
           <span>This link is shown <b>only now</b> — it won’t be shown again. If it’s lost, make a new one.</span>
         </div>

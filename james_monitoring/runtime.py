@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
@@ -16,7 +17,7 @@ from typing import Protocol
 from .asks import Ask, AskError, AskStore
 from .assistant import REMIND_SPEC
 from .chat import BACKCHANNEL, PROJECT_ROOM, TEAM_ROOM, ChatStore
-from .config import ACTION_TYPES, Config, Member
+from .config import ACTION_TYPES, ROUTE_KEYS, Config, Member
 from .executor import Executor, ExecutorError
 from .fileio import atomic_write
 from .llm import LLM, LLMError, is_transient, make_llm
@@ -231,6 +232,10 @@ class Runtime:
         self.ws.ensure()
         self.owner_id = cfg.owner_key
         self.tasks = TaskStore(self.ws.root, cfg.timezone, owner_id=self.owner_id)
+        self.tasks.on_change = lambda t: self.schedule_repo_sync(t.project)
+        self._repo_sync_timers: dict[str, threading.Timer] = {}
+        self._repo_sync_lock = threading.Lock()
+        self._locks_sync: dict[str, threading.Lock] = {}
         self.asks = AskStore(self.ws.root, cfg.timezone, cfg.ask_default_hours)
         self.executor = Executor(cfg)
         self.executor.title_of = lambda tid: self.tasks.get(tid).title
@@ -353,7 +358,7 @@ class Runtime:
     def models_of(self, m: Member) -> set[str]:
         """Every model this person uses now: their own, and any a project gives them."""
         return {self.model_name(m, p, purpose) for p in ("", *m.projects)
-                for purpose in ("", "planning", "work")}
+                for purpose in ("", *ROUTE_KEYS)}
 
     def model_name(self, m: Member, project: str = "", purpose: str = "") -> str:
         c = self.cfg.llm_for(m, project, purpose)
@@ -369,7 +374,7 @@ class Runtime:
 
     def project_schedulable(self, pid: str) -> bool:
         p = self.cfg.projects.get(pid) if pid else None
-        return not p or p.status not in ("paused", "done")
+        return not p or p.status not in ("proposed", "paused", "done")
 
     def action_project(self, a: dict, ev: "Event") -> str:
         """The project an action touches — the one it names, its task's, or the conversation's — whose rules apply."""
@@ -397,6 +402,56 @@ class Runtime:
             except TaskError:
                 return ""
         return ""
+
+    def schedule_repo_sync(self, pid: str, delay: float = 3.0) -> None:
+        """Debounced: many task edits in a burst become one commit in the project's repo (.foundry/)."""
+        if not pid or not (self.cfg.projects.get(pid) and self.cfg.projects[pid].repo):
+            return
+        with self._repo_sync_lock:
+            old = self._repo_sync_timers.pop(pid, None)
+            if old:
+                old.cancel()
+            timer = threading.Timer(delay, self.sync_project_repo, args=(pid,))
+            timer.daemon = True
+            self._repo_sync_timers[pid] = timer
+            timer.start()
+
+    def sync_project_repo(self, pid: str) -> bool:
+        from .project_setup import sync_repo
+        with self._locks_sync.setdefault(pid, threading.Lock()):
+            try:
+                return sync_repo(self, pid)
+            except Exception as e:  # noqa: BLE001 — recorded, never breaks the team's work
+                log.warning("repo sync for %s failed: %s", pid, e)
+                self._audit("system", "foundry", "repo sync failed", pid, str(e)[:300])
+                return False
+
+    def member_state(self, m: Member) -> dict:
+        """What this person is doing right now, from recorded state only (runs, asks, tasks, heartbeat) — never
+        from model text. One of: working · paused · error · waiting_for_approval · blocked · waiting_for_you · idle."""
+        mine = [t for t in self.tasks.all() if t.owner == m.id and t.is_open]
+        turn = self.turns.get(m.id)
+        coding = [t for t in mine if t.id in self._coding]
+        if turn or coding:
+            return {"state": "working", "room": (turn or {}).get("room", ""), "since": (turn or {}).get("since"),
+                    "task": coding[0].id if coding else "", "detail": "writing code" if coding else "answering"}
+        if self.paused(m.id):
+            return {"state": "paused", "detail": "paused by the owner"}
+        hb = (self.ws.state().get("heartbeat") or {}).get(m.id) or {}
+        if hb.get("error"):
+            return {"state": "error", "detail": hb["error"][:200], "since": hb.get("last")}
+        asks = [a for a in self.asks.pending() if a.requester == m.id]
+        if asks:
+            return {"state": "waiting_for_approval", "detail": asks[0].summary[:200], "ask": asks[0].id}
+        blocked = [t for t in mine if t.status == "blocked"]
+        if blocked:
+            return {"state": "blocked", "task": blocked[0].id, "detail": blocked[0].blocked_on or "blocked"}
+        review = [t for t in mine if t.status == "review"]
+        if review:
+            return {"state": "waiting_for_you", "task": review[0].id, "detail": f"{review[0].id} is ready for review"}
+        doing = [t for t in mine if t.status in ("doing", "todo")]
+        return {"state": "idle", "task": doing[0].id if doing else "",
+                "detail": f"next: {doing[0].id}" if doing else "no open tasks"}
 
     def paused(self, member_id: str) -> bool:
         s = self.ws.state()
@@ -854,7 +909,8 @@ class Runtime:
                 self._enqueue(m, ev, "over today's budget")
                 return f"💸 I've used today's budget ({cap:,} tokens) — your message is queued."
             room = self.room_of(m, ev)
-            self.turns[m.id] = {"room": room, "since": time.time(), "source": ev.source}
+            started = time.time()
+            self.turns[m.id] = {"room": room, "since": started, "source": ev.source, "task": ev.task or ""}
             try:     # watchdog — counted from when they start, not while they wait for their previous turn
                 return await asyncio.wait_for(self._turn(m, ev), WATCHDOG_SECONDS)
             except asyncio.TimeoutError:
@@ -864,6 +920,8 @@ class Runtime:
                         f"it again (if it keeps happening, check my model in Settings → AI models).")
             finally:
                 self.turns.pop(m.id, None)
+                if ev.task:
+                    self.tasks.add_spent(ev.task, time.time() - started)
 
     async def _turn(self, m: Member, ev: Event) -> str:
         cap = self.cfg.daily_tokens_per_agent
@@ -1443,6 +1501,7 @@ class Runtime:
             self._heartbeat(to, error=str(e)[:200])
 
     async def _run_code(self, m: Member, task_id: str, project_id: str, instructions: str) -> None:
+        started = time.time()
         try:
             await self._run_code_inner(m, task_id, project_id, instructions)
         except BaseException as error:
@@ -1450,6 +1509,7 @@ class Runtime:
             raise
         finally:
             self._coding.discard(task_id)
+            self.tasks.add_spent(task_id, time.time() - started)
 
     async def _record_code_interruption(self, m: Member, task_id: str, project_id: str, error: BaseException) -> None:
         """Durable recovery hold after a caught interruption; not a pre-start code-run ledger."""
@@ -1582,6 +1642,8 @@ class Runtime:
             raise AskError(f"{pre.id} already has an execution record; inspect it and reconcile if needed. No retry.")
         if pre.status != "pending":
             raise AskError(f"{pre.id} is already {pre.status}")
+        if pre.kind == "start_project":
+            raise AskError(f"{pre.id} starts a project — review and decide it on the console's Inbox.")
         merged = ""
         github_result = ""
         if pre.kind == "action" and decision == "approved":

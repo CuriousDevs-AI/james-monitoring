@@ -6,10 +6,10 @@ import { useNavigate } from 'react-router-dom'
 import { api } from '@/lib/api'
 import { useSession } from '@/lib/session'
 import { Badge, Button, Card, CardHeader, cx, ErrorNote, Field, Input, Select, Spinner } from '@/components/ui'
-import { Checkbox, Dot, KeyBox, ResultLine, type Result } from './bits'
-import { errText, roomName } from './text'
-import type { Draft, SetDraft } from './draft'
-import { ModelLoginDialog } from './ModelLogin'
+import { Checkbox, Dot, KeyBox, ResultLine, type Result } from '@/pages/settings/bits'
+import { errText, roomName } from '@/pages/settings/text'
+import type { Draft, SetDraft } from '@/pages/settings/draft'
+import { ModelLoginDialog } from '@/pages/settings/ModelLogin'
 
 interface Conn {
   models: {
@@ -75,7 +75,7 @@ function ConnectionsCard() {
     <Card>
       <CardHeader icon={<Zap />} title="Connections" sub="Every model the team uses, plus git, GitHub, Telegram and Slack."
         action={<Button size="sm" variant="ghost" icon={<RefreshCw className={cx('size-3.5', q.isFetching && 'animate-spin')} />} onClick={() => q.refetch()}>Check again</Button>} />
-      <div className="border-t border-line">
+      <div>
         {q.isPending ? <div className="flex items-center justify-center gap-2 py-8 text-[13px] text-muted"><Spinner /> Checking connections…</div>
           : q.isError ? <div className="p-4"><ErrorNote error={q.error} /></div>
           : c && <ul className="divide-y divide-line">
@@ -105,7 +105,7 @@ function ConnectionsCard() {
               {c.git.name} &lt;{c.git.email}&gt; — every team commit and PR is yours
               {c.git.fix && <div className="mt-0.5 text-warn">{c.git.fix}</div>}
             </Row>
-            <Row ok={c.github.enabled ? !c.github.error : null} title="GitHub" actions={<Button size="sm" variant="ghost" onClick={() => nav('/settings/github')}>Set up</Button>}>
+            <Row ok={c.github.enabled ? !c.github.error : null} title="GitHub" actions={<Button size="sm" variant="ghost" onClick={() => nav('/integrations/github')}>Set up</Button>}>
               {c.github.enabled ? (c.github.error || `Board mirror on${c.github.last_sync ? ` · synced ${time(c.github.last_sync)}` : ''}`) : 'Optional — not connected'}
             </Row>
             <Row ok={c.telegram.on ? !Object.keys(c.telegram.health ?? {}).length : c.telegram.configured ? false : null} title="Telegram"
@@ -131,7 +131,7 @@ function WhereCard({ draft, set }: { draft: Draft; set: SetDraft }) {
   return (
     <Card>
       <CardHeader icon={<MessagesSquare />} title="Where conversations live" />
-      <div className="space-y-3 border-t border-line px-5 py-4">
+      <div className="space-y-3 px-4 py-4">
         <Field label="All hands and 1:1s live on" hint="Each room lives on one channel — Telegram or Slack, never both — so a conversation is never split. Projects can pick their own. The console always shows everything.">
           <Select value={draft.channel} onChange={e => set({ channel: e.target.value })} className="sm:max-w-md">
             <option value="">Automatic — whatever is connected (now: {home || 'console only'})</option>
@@ -182,7 +182,7 @@ function TelegramCard({ draft, set }: { draft: Draft; set: SetDraft }) {
   return (
     <Card id="set-telegram" className="scroll-mt-20">
       <CardHeader icon={<Send />} title="Telegram" sub="Optional — phone access: a group plus 1:1 bots. Bots for teammates are added on each person’s profile." />
-      <div className="space-y-5 border-t border-line px-5 py-4">
+      <div className="space-y-5 px-4 py-4">
         <div className="flex flex-wrap gap-1.5">
           <Badge dot tone={tg.connected ? 'ok' : 'neutral'}>{tg.connected ? 'Running' : 'Not running'}</Badge>
           <Badge dot tone={tg.manager_token ? 'ok' : 'neutral'}>{tg.manager_token ? 'Manager bot set' : 'No manager bot'}</Badge>
@@ -272,7 +272,7 @@ function SlackCard({ draft, set }: { draft: Draft; set: SetDraft }) {
   return (
     <Card id="set-slack" className="scroll-mt-20">
       <CardHeader icon={<Hash />} title="Slack" sub="Optional. One Slack app for the whole team — everyone posts under their own name." />
-      <div className="space-y-5 border-t border-line px-5 py-4">
+      <div className="space-y-5 px-4 py-4">
         <p className="text-[13px] text-muted">
           Setup takes about 3 minutes:{' '}
           <a className="inline-flex items-center gap-1 text-accent hover:underline" href="https://api.slack.com/apps?new_app=1" target="_blank" rel="noopener noreferrer">

@@ -14,8 +14,8 @@ export interface ProjectDetail extends ProjectRow {
 export const EMPTY_COUNTS: Counts = { total: 0, done: 0, open: 0, blocked: 0, review: 0, overdue: 0 }
 export const pctOf = (c?: Counts) => (c && c.total ? Math.round((100 * c.done) / c.total) : 0)
 
-export const P_STATUS_LABEL: Record<string, string> = { active: 'Active', paused: 'Paused', done: 'Done' }
-export const P_STATUS_TONE: Record<string, Tone> = { active: 'ok', paused: 'warn', done: 'neutral' }
+export const P_STATUS_LABEL: Record<string, string> = { proposed: 'Waiting to start', active: 'Active', paused: 'Paused', done: 'Done' }
+export const P_STATUS_TONE: Record<string, Tone> = { proposed: 'info', active: 'ok', paused: 'warn', done: 'neutral' }
 export const PERSON_TONE: Record<string, Tone> = { 'on track': 'ok', 'at risk': 'warn', blocked: 'bad', 'not started': 'neutral' }
 
 export const LEVEL_TXT: Record<string, string> = { green: 'Just do it', yellow: 'Do it, tell me', red: 'Ask me first' }

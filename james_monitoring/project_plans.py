@@ -54,6 +54,11 @@ class ProjectPlan:
         owner, priority = str(row.get('owner', '')), str(row.get('priority', 'P1'))
         done, deps = row.get('done_means', []), row.get('depends_on', [])
         due = str(row.get('due') or '')
+        try:
+            estimate = int(row.get('estimate_min') or 0)
+        except (TypeError, ValueError):
+            estimate = 0
+        estimate = max(0, min(estimate, 7 * 24 * 60))
         if not title or len(title) > 180 or len(description) > 3000 or owner not in {m.id for m in self.members()}:
             raise ValueError('Drafts need a short title, description up to 3,000 characters and an assigned project owner.')
         if priority not in ('P0', 'P1', 'P2') or not isinstance(done, list) or not 1 <= len(done) <= 8 \
@@ -64,7 +69,8 @@ class ProjectPlan:
         if not isinstance(deps, list) or any(not isinstance(d, str) or d not in previous for d in deps):
             raise ValueError('Draft dependencies must refer to earlier drafts in this plan.')
         return dict(draft_id=f'D{index + 1}', title=title, description=description, owner=owner,
-                    priority=priority, due=due, done_means=[s.strip() for s in done], depends_on=list(dict.fromkeys(deps)))
+                    priority=priority, due=due, done_means=[s.strip() for s in done], depends_on=list(dict.fromkeys(deps)),
+                    estimate_min=estimate)
 
     async def generate(self, instructions: str, expected_signature: str):
         if len(instructions) > 2000:
@@ -97,7 +103,9 @@ class ProjectPlan:
                       'information as a verification task, never invent facts. Return ONLY JSON: '
                       '{"tasks":[{"title":"...","owner":"assigned member id","priority":"P1",'
                       '"description":"scope and relevant resource references","done_means":["verifiable check"],'
-                      '"due":"","depends_on":[]}]}. Produce 1–12 tasks ordered by dependencies. '
+                      '"due":"","depends_on":[],"estimate_min":30}]}. Produce 1–12 tasks ordered by dependencies. '
+                      'estimate_min is AGENT run time in minutes (how long an AI agent working continuously '
+                      'needs), not human days — a page of copy is ~10, a small feature ~45. '
                       'Tasks have implicit ids D1,D2,...; depends_on may contain earlier draft ids only. '
                       'No deadline unless supplied. Keep descriptions short. No Markdown fences.')
             try:
@@ -146,6 +154,6 @@ class ProjectPlan:
                 project=self.pid, priority=row['priority'], due=row['due'] or None,
                 description=row['description'], done_means=row['done_means'],
                 depends_on=[created[d] for d in row['depends_on']],
-                source_key=f"plan:{plan['id']}:{original['draft_id']}")
+                source_key=f"plan:{plan['id']}:{original['draft_id']}", estimate_min=row.get('estimate_min', 0))
             self.rt.ws.commit(f'{task.id}: human accepted project task draft', self.rt.cfg.owner_name)
             return task
