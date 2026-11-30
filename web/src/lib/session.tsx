@@ -10,9 +10,20 @@ const ROLE_PERMS: Record<Me['role'], Perm[]> = {
   viewer: ['read'],
 }
 
+export type PulseArea = 'tasks' | 'asks' | 'chat' | 'docs' | 'config'
+
 export interface Pulse {
-  version?: number | string; rooms?: Record<string, number>; last_who?: Record<string, string>
+  version?: number | string; versions?: Partial<Record<PulseArea, string>>
+  rooms?: Record<string, number>; last_who?: Record<string, string>
   asks?: string[]; red?: number; needs_you?: number; paused_all?: boolean
+}
+
+/** What each pulse area invalidates: only the views that show it (config changes refetch everything). */
+const AREA_KEYS: Record<Exclude<PulseArea, 'config'>, string[]> = {
+  tasks: ['tasks', 'task', 'dashboard', 'project', 'project-live', 'live', 'member'],
+  asks: ['asks', 'dashboard', 'notifications', 'executions'],
+  chat: ['rooms', 'notifications'],
+  docs: ['dashboard', 'decisions', 'reports', 'report', 'doc'],
 }
 
 interface SessionValue {
@@ -53,6 +64,7 @@ export function SessionProvider({ children, onSignedOut, fallback }:
   const [offline, setOffline] = useState(false)
   const fails = useRef(0)
   const lastVersion = useRef<unknown>(undefined)
+  const lastAreas = useRef<Pulse['versions']>(undefined)
 
   // One cheap poll drives every live surface: counts, "needs you", and invalidation when the server changes.
   useEffect(() => {
@@ -66,10 +78,20 @@ export function SessionProvider({ children, onSignedOut, fallback }:
         fails.current = 0
         setOffline(false)
         setPulse(p)
-        if (lastVersion.current !== undefined && p.version !== lastVersion.current) {
-          qc.invalidateQueries({ predicate: q => q.queryKey[0] !== 'chat' })
+        const prev = lastAreas.current
+        if (p.versions && prev) {
+          const changed = (Object.keys(p.versions) as PulseArea[]).filter(a => p.versions![a] !== prev[a])
+          if (changed.includes('config')) {
+            qc.invalidateQueries({ predicate: q => q.queryKey[0] !== 'chat' })
+          } else if (changed.length) {
+            const keys = new Set(changed.flatMap(a => AREA_KEYS[a as Exclude<PulseArea, 'config'>] ?? []))
+            qc.invalidateQueries({ predicate: q => keys.has(String(q.queryKey[0])) })
+          }
+        } else if (!p.versions && lastVersion.current !== undefined && p.version !== lastVersion.current) {
+          qc.invalidateQueries({ predicate: q => q.queryKey[0] !== 'chat' })     // an older server: one version
         }
         lastVersion.current = p.version
+        lastAreas.current = p.versions
       } catch {
         if (++fails.current >= 2) setOffline(true)
       }

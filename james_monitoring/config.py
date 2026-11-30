@@ -245,6 +245,7 @@ class Config:
     opportunities: "Any" = None     # opportunities.Profile (what the founder sells, where to hunt)
     flow_minutes: int = 0          # the autonomy engine's tick (0 = off): reviews, replenish, keep people working
     working_hours: str = ""        # "" / "24x7" = always, or "Mon-Sat 09:00-21:00"
+    max_parallel: int = 3          # people working at once in a work session (monitor.max_parallel)
 
     @property
     def assistants(self) -> list[Member]:
@@ -611,6 +612,7 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         stale_days=int(_get(raw, "monitor.stale_days", 7)),
         flow_minutes=_flow_minutes(_get(raw, "monitor.flow_minutes", 0)),
         working_hours=_working_hours(_get(raw, "monitor.working_hours", "")),
+        max_parallel=max(1, int(_get(raw, "monitor.max_parallel", 3) or 3)),
         blocked_escalate_days=int(_get(raw, "monitor.blocked_escalate_days", 2)),
         ask_default_hours=int(_get(raw, "monitor.ask_default_hours", 24)),
         daily_tokens_per_agent=int(_get(raw, "budget.daily_tokens_per_agent", 300000)),

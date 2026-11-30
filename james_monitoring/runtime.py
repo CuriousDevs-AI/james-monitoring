@@ -97,6 +97,15 @@ _STR_FIELDS = ("title", "owner", "text", "summary", "details", "note", "path", "
 
 
 @dataclass
+class Snapshot:
+    """One read of the board for a whole request (Runtime.snapshot): tasks, pending asks, heartbeat, state."""
+    tasks: list
+    pending: list
+    heartbeat: dict
+    state: dict
+
+
+@dataclass
 class Parsed:
     reply: str
     actions: list[dict]
@@ -302,6 +311,7 @@ class Runtime:
         self._llms: dict[str, LLM] = {}
         self._coding: set[str] = set()                    # tasks with a coding run in progress
         self._gh_lock = asyncio.Lock()
+        self._work_lock = asyncio.Lock()                  # one work session at a time
         self._ask_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.turns: dict[str, dict] = {}                  # who is thinking right now (System health)
         # One browser manager per workspace: a reload keeps it (and its open browser processes).
@@ -313,6 +323,7 @@ class Runtime:
         if shared is not None:
             self._locks, self._bg, self.turns = shared._locks, shared._bg, shared.turns
             self._coding, self._ask_locks, self._gh_lock = shared._coding, shared._ask_locks, shared._gh_lock
+            self._work_lock = getattr(shared, "_work_lock", self._work_lock)
 
     def llm_for(self, m: Member, project: str = "", purpose: str = "") -> LLM:
         """Each person can run on their own model (Claude, Codex, a local model…) — and on a project, on that
@@ -567,21 +578,29 @@ class Runtime:
                                                            "access": "act" if write else "read"})
         return value
 
-    def member_state(self, m: Member) -> dict:
+    def snapshot(self) -> "Snapshot":
+        """Everything member_state reads, read once: one view of many members costs one pass over the files."""
+        st = self.ws.state()
+        return Snapshot(tasks=self.tasks.all(), pending=self.asks.pending(),
+                        heartbeat=st.get("heartbeat") or {}, state=st)
+
+    def member_state(self, m: Member, snap: "Snapshot | None" = None) -> dict:
         """What this person is doing right now, from recorded state only (runs, asks, tasks, heartbeat) — never
-        from model text. One of: working · paused · error · waiting_for_approval · blocked · waiting_for_you · idle."""
-        mine = [t for t in self.tasks.all() if t.owner == m.id and t.is_open]
+        from model text. One of: working · paused · error · waiting_for_approval · blocked · waiting_for_you · idle.
+        Pass `snap` (Runtime.snapshot()) when computing it for several members."""
+        snap = snap or self.snapshot()
+        mine = [t for t in snap.tasks if t.owner == m.id and t.is_open]
         turn = self.turns.get(m.id)
         coding = [t for t in mine if t.id in self._coding]
         if turn or coding:
             return {"state": "working", "room": (turn or {}).get("room", ""), "since": (turn or {}).get("since"),
                     "task": coding[0].id if coding else "", "detail": "writing code" if coding else "answering"}
-        if self.paused(m.id):
+        if bool(snap.state.get("paused_all")) or m.id in (snap.state.get("paused") or []):
             return {"state": "paused", "detail": "paused by the owner"}
-        hb = (self.ws.state().get("heartbeat") or {}).get(m.id) or {}
+        hb = snap.heartbeat.get(m.id) or {}
         if hb.get("error"):
             return {"state": "error", "detail": hb["error"][:200], "since": hb.get("last")}
-        asks = [a for a in self.asks.pending() if a.requester == m.id]
+        asks = [a for a in snap.pending if a.requester == m.id]
         if asks:
             return {"state": "waiting_for_approval", "detail": asks[0].summary[:200], "ask": asks[0].id}
         blocked = [t for t in mine if t.status == "blocked"]
@@ -2400,7 +2419,22 @@ class Runtime:
         await self.bus.send_owner(self.cfg.monitor.id, f"📊 Today's report is in All hands ({rel}).\n{head}")
         return rel
 
+    def housekeeping(self) -> list[str]:
+        """Once a day (from the hourly checks): decided asks older than 30 days move to asks/archive/YYYY-MM/."""
+        day = today(self.cfg.timezone).isoformat()
+        if self.ws.state().get("housekeeping") == day:
+            return []
+        moved = self.asks.archive_decided(30)
+        self.ws.update_state(lambda s: s.__setitem__("housekeeping", day))
+        if moved:
+            self._audit("system", "foundry", "archived decided approvals", "", ", ".join(moved)[:1500])
+        return moved
+
     async def run_checks(self) -> None:
+        try:
+            self.housekeeping()
+        except Exception:  # noqa: BLE001 — housekeeping never blocks the checks
+            log.exception("housekeeping failed")
         for line in await self.apply_ask_defaults():
             await self.bus.send_owner(self.cfg.monitor.id, f"⏱ {line}")
         await self.drain_queue()                      # e.g. yesterday's over-budget messages
@@ -2417,19 +2451,24 @@ class Runtime:
                              f"or tell me exactly what you need.", sender=mgr.id, task=alert.task,
                     meta={"reply_to": mgr.id})))
 
-    def blocked_on_member(self, m: Member) -> list:
-        return [t for t in self.tasks.all() if t.is_open and t.status == "blocked" and t.owner != m.id
+    def blocked_on_member(self, m: Member, tasks: list | None = None) -> list:
+        return [t for t in (tasks if tasks is not None else self.tasks.all())
+                if t.is_open and t.status == "blocked" and t.owner != m.id
                 and self.cfg.agent_can_access(t.owner, m.id)
                 and self.project_schedulable(t.project) and any(x.id == m.id for x in self.people_in(t.blocked_on))]
 
     def next_work(self, m: Member) -> tuple[str, object] | None:
-        """What a person does first: unblock others → rework asked for by the owner → their top task."""
+        """What a person does first: unblock others → rework asked for by the owner → their top task.
+        The board is read once (id → task map) — not once per candidate task."""
         held = self.asks.execution_tasks()
-        waiting = [t for t in self.blocked_on_member(m) if t.id not in held]
+        everything = self.tasks.all()
+        known = {t.id: t for t in everything}
+        waiting = [t for t in self.blocked_on_member(m, everything) if t.id not in held]
         if waiting:
             return "unblock", waiting[0]
-        mine = [t for t in self.tasks.for_owner(m.id) if t.status in ("todo", "doing")
-                and t.id not in held and self.project_schedulable(t.project) and not self.tasks.unmet_dependencies(t)]
+        mine = [t for t in everything if t.owner == m.id and t.status in ("todo", "doing")
+                and t.id not in held and self.project_schedulable(t.project)
+                and not self.tasks.unmet_dependencies(t, known)]
         rework = [t for t in mine if t.doc.meta.get("rework")]
         if rework:
             return "rework", rework[0]
@@ -2454,9 +2493,21 @@ class Runtime:
         """Each member with open work gets a work session — the team moves without being asked; then the manager
         does a round of the board. Returns a one-line-per-person digest (for the owner, sent silently).
         Coding runs started here keep going in the background: the session doesn't wait for them."""
+        if self._work_lock.locked():               # sessions never overlap: the next one starts after this one
+            log.info("a work session is already running; skipping this one")
+            return ""
+        async with self._work_lock:
+            return await self._run_work_session(skip, manager_round)
+
+    async def _run_work_session(self, skip: set | None, manager_round: bool) -> str:
         lines = []
+        gate = asyncio.Semaphore(max(1, int(getattr(self.cfg, "max_parallel", 3) or 3)))
 
         async def one(m: Member) -> None:
+            async with gate:                       # at most `monitor.max_parallel` people at once
+                await one_(m)
+
+        async def one_(m: Member) -> None:
             if m.monitor or self.paused(m.id) or (skip and m.id in skip):
                 return
             nxt = self.next_work(m)

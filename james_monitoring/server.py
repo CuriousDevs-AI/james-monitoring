@@ -435,8 +435,9 @@ class App:
             out["members"] = [m for m in out["members"] if not m["assistant"]]
         return out
 
-    def _project_json(self, p) -> dict:
-        tasks = [t for t in self.rt.tasks.all() if t.project == p.id and t.status != "cut"]   # cut ≠ progress
+    def _project_json(self, p, all_tasks: list | None = None) -> dict:
+        all_tasks = all_tasks if all_tasks is not None else self.rt.tasks.all()
+        tasks = [t for t in all_tasks if t.project == p.id and t.status != "cut"]   # cut ≠ progress
         tz = self.rt.cfg.timezone
         return {"id": p.id, "name": p.name or p.id, "description": p.description, "lead": p.lead,
                 "status": p.status, "repo": p.repo, "members": [m.id for m in self.rt.cfg.project_members(p.id)],
@@ -467,12 +468,13 @@ class App:
         p = cfg.projects.get(pid)
         if not p:
             raise ValueError(f"no project {pid}")
-        tasks = [t for t in rt.tasks.all() if t.project == pid and t.status != "cut"]
-        usage = rt.ws.state().get("usage", {}).get(today(cfg.timezone).isoformat(), {})
+        snap = rt.snapshot()                                  # one read of the board for every agent below
+        tasks = [t for t in snap.tasks if t.project == pid and t.status != "cut"]
+        usage = snap.state.get("usage", {}).get(today(cfg.timezone).isoformat(), {})
         agents = []
         for m in cfg.project_members(pid):
             mine = [t for t in tasks if t.owner == m.id and t.is_open]
-            live = rt.member_state(m)
+            live = rt.member_state(m, snap)
             if live.get("state") == "working" and not live.get("task"):
                 live["task"] = (rt.turns.get(m.id) or {}).get("task", "")
             agents.append({"id": m.id, "name": m.name, "role": (p.agents[m.id].role if m.id in p.agents and
@@ -724,13 +726,13 @@ class App:
         user = user or self.owner_user()
         rt, cfg = self.rt, self.rt.cfg
         tz = cfg.timezone
-        everything = rt.tasks.all()
+        snap = rt.snapshot()                                  # one read of tasks/asks/state for the whole view
+        everything = snap.tasks
         tasks = [t for t in everything if not self.is_personal(t)]      # company numbers: the company's work
         open_ = [t for t in tasks if t.is_open]
-        rows = team_status_lines(cfg, rt.tasks)
+        rows = team_status_lines(cfg, rt.tasks, everything)
         counts = {k: sum(1 for r in rows if r[1] == k) for k in ["on track", "at risk", "blocked", "not started"]}
-        usage = rt.ws.state().get("usage", {}).get(today(tz).isoformat(), {})
-        hb = rt.ws.state().get("heartbeat", {})
+        usage = snap.state.get("usage", {}).get(today(tz).isoformat(), {})
         return {
             "counts": counts,
             "tasks": {"open": len(open_), "done": sum(1 for t in tasks if t.status == "done"),
@@ -741,19 +743,20 @@ class App:
                         "id": next((m.id for m in cfg.team if m.name == n), ""),
                         "tokens": usage.get(next((m.id for m in cfg.team if m.name == n), ""), 0),
                         "error": rt.model_error(next((m.id for m in cfg.team if m.name == n), "")),
-                        "live": self._live_of(next((m.id for m in cfg.team if m.name == n), ""))}
+                        "live": self._live_of(next((m.id for m in cfg.team if m.name == n), ""), snap)}
                        for n, st, line in rows],
-            "asks": [self._ask_json(a) for a in rt.asks.pending() if self.can_see_ask(user, a)],
+            "asks": [self._ask_json(a) for a in snap.pending if self.can_see_ask(user, a)],
             "decisions": open_decisions(rt.ws),
             "review": [self._task_json(t) for t in tasks if t.status == "review" and self._owner_review(t)],
-            "blocked_on_you": [self._task_json(t) for t in self._blocked_on_owner()] if user["role"] == "owner" else [],
+            "blocked_on_you": [self._task_json(t) for t in self._blocked_on_owner(everything)]
+            if user["role"] == "owner" else [],
             "queued": len(rt.queued()),
             "attention": [self._task_json(t) for t in open_ if t.status == "blocked" or t.overdue(tz)],
             "critical": [self._task_json(t) for t in sorted(open_, key=lambda t: str(t.doc.meta.get("due") or "9999"))
                          if t.priority == "P0"][:5],
             "commits": rt.ws.git_log(12).splitlines(),
-            "projects": [self._project_json(p) for p in cfg.projects.values()],
-            "budget": cfg.daily_tokens_per_agent, "push_error": rt.ws.state().get("push_error", ""),
+            "projects": [self._project_json(p, everything) for p in cfg.projects.values()],
+            "budget": cfg.daily_tokens_per_agent, "push_error": snap.state.get("push_error", ""),
             "departments": [{"id": d.id, "name": d.name, "head": d.head,
                              "people": [m.id for m in cfg.workers if m.department == d.id],
                              "open": sum(1 for t in open_ if cfg.member(t.owner) and cfg.member(t.owner).department == d.id),
@@ -778,37 +781,73 @@ class App:
         from .users import can
         user = user or self.owner_user()
         rt = self.rt
-        import hashlib
-        h = hashlib.sha1()
-        for d in ("tasks", "asks", "reports", "decisions"):
-            for f in sorted((rt.ws.root / d).glob("*.md")):
-                st = f.stat()
-                h.update(f"{f.name}:{st.st_mtime_ns}:{st.st_size};".encode())
-        h.update(json.dumps(rt.ws.state().get("paused", [])).encode())
+        snap = rt.snapshot()
         rooms = {r: self.chat.last_index(r) for r in self.hub.rooms() if self.can_see_room(user, r)}
+        versions = self._pulse_versions(snap, rooms)
         last_who = {}
         for r, i in rooms.items():
             if i >= 0:
                 m = self.chat.since(r, i - 1)[-1:]
                 last_who[r] = m[0]["who"] if m else ""
-        pend = [a for a in rt.asks.pending() if self.can_see_ask(user, a)]
-        review = [t for t in rt.tasks.all() if t.status == "review" and self._owner_review(t)
+        pend = [a for a in snap.pending if self.can_see_ask(user, a)]
+        review = [t for t in snap.tasks if t.status == "review" and self._owner_review(t)
                   and self.can_see_task(user, t)]
         approver = can(user, "approve")
-        return {"version": h.hexdigest()[:16], "rooms": rooms, "last_who": last_who,
+        return {"version": versions["all"], "versions": {k: v for k, v in versions.items() if k != "all"},
+                "rooms": rooms, "last_who": last_who,
                 "thinking": {k: v for k, v in self.pending.items() if k in rooms},
                 "asks": [a.id for a in pend] if approver else [], "red": sum(1 for a in pend if a.level == "red") if approver else 0,
-                "needs_you": (len(pend) + len(review) + (len(self._blocked_on_owner()) if user["role"] == "owner" else 0))
+                "needs_you": (len(pend) + len(review) + (len(self._blocked_on_owner(snap.tasks))
+                                                         if user["role"] == "owner" else 0))
                 if approver else 0,
-                "paused_all": bool(rt.ws.state().get("paused_all"))}
+                "paused_all": bool(snap.state.get("paused_all"))}
 
-    def _blocked_on_owner(self) -> list:
+    def _pulse_versions(self, snap, rooms: dict) -> dict:
+        """One version per area, so the console refetches only what changed. Bookkeeping writes — spent time,
+        `updated`, heartbeat, token usage — never change a version (they'd refetch every view every turn)."""
+        import hashlib
+
+        def digest(*parts) -> str:
+            h = hashlib.sha1()
+            for part in parts:
+                h.update(str(part).encode())
+                h.update(b"\0")
+            return h.hexdigest()[:16]
+
+        def files(*dirs) -> str:
+            out = []
+            for d in dirs:
+                for f in sorted((self.rt.ws.root / d).glob("*.md")):
+                    try:
+                        st = f.stat()
+                    except OSError:
+                        continue
+                    out.append(f"{d}/{f.name}:{st.st_mtime_ns}:{st.st_size}")
+            return ";".join(out)
+
+        try:
+            cst = self.cfg_path.stat()
+            cfg_key = f"{cst.st_mtime_ns}:{cst.st_size}"
+        except OSError:
+            cfg_key = ""
+        st = snap.state
+        v = {"tasks": self.rt.tasks.content_version(),
+             "asks": digest(files("asks")),
+             "docs": digest(files("reports", "decisions")),
+             "chat": digest(json.dumps(rooms, sort_keys=True)),
+             "config": digest(cfg_key, json.dumps([st.get("paused", []), bool(st.get("paused_all")),
+                                                   st.get("browser_paused", [])], sort_keys=True))}
+        v["all"] = digest(v["tasks"], v["asks"], v["docs"], v["config"])     # the old single version (no chat)
+        return v
+
+    def _blocked_on_owner(self, tasks: list | None = None) -> list:
         rt, cfg = self.rt, self.rt.cfg
         names = {cfg.owner_key, cfg.owner_name.lower()} | ({cfg.owner_name.split()[0].lower()}
                                                            if len(cfg.owner_name.split()[0]) >= 3 else set())
         pat = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True) if n) + r")\b",
                          re.I)                               # whole words only: "Al" never matches "approval"
-        return [t for t in rt.tasks.all() if t.status == "blocked" and pat.search(t.blocked_on)
+        return [t for t in (tasks if tasks is not None else rt.tasks.all()) if t.status == "blocked"
+                and pat.search(t.blocked_on)
                 and "approval ask-" not in t.blocked_on.lower()]
 
     # -- connections: every model, login and channel in one place ---------------------------------
@@ -1368,15 +1407,16 @@ class App:
     def github_sync(self) -> dict:
         return self.submit(self.rt.sync_github(), timeout=600)
 
-    def _live_of(self, mid: str) -> dict:
+    def _live_of(self, mid: str, snap=None) -> dict:
         m = self.rt.cfg.member(mid)
-        return self.rt.member_state(m) if m else {"state": "idle", "detail": ""}
+        return self.rt.member_state(m, snap) if m else {"state": "idle", "detail": ""}
 
     def live(self, user: dict | None = None) -> dict:
         """Who is doing what right now — the Mission control and project Live views."""
         private = self.private_rooms() if (user or {}).get("role", "owner") != "owner" else set()
+        snap = self.rt.snapshot()
         out = [{"id": m.id, "name": m.name, "role": m.role, "projects": m.projects, "manager": m.monitor,
-                "live": self.rt.member_state(m)} for m in self.rt.cfg.team if m.id not in private]
+                "live": self.rt.member_state(m, snap)} for m in self.rt.cfg.team if m.id not in private]
         counts: dict[str, int] = {}
         for x in out:
             counts[x["live"]["state"]] = counts.get(x["live"]["state"], 0) + 1
@@ -1384,8 +1424,9 @@ class App:
 
     def team_state(self, user: dict | None = None) -> dict:
         st = self.admin.state()
+        snap = self.rt.snapshot()
         for row in st.get("members", []):
-            row["live"] = self._live_of(row.get("id", ""))
+            row["live"] = self._live_of(row.get("id", ""), snap)
         if (user or {}).get("role", "owner") != "owner":
             private = self.private_rooms()
             st["members"] = [m for m in st.get("members", []) if m.get("id") not in private]

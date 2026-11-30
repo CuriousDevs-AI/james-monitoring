@@ -35,10 +35,11 @@ def on_owner(cfg: Config, text: str) -> bool:
     return bool(re.search(pat, text or "", re.I)) and "approval ask-" not in (text or "").lower()
 
 
-def team_status_lines(cfg: Config, tasks: TaskStore) -> list[tuple[str, str, str]]:
+def team_status_lines(cfg: Config, tasks: TaskStore, board: list | None = None) -> list[tuple[str, str, str]]:
     rows = []
+    board = board if board is not None else tasks.all()     # read once for everyone
     for m in cfg.workers:                              # the personal assistant's work is private
-        st, line = tasks.person_status(m.id)
+        st, line = tasks.person_status(m.id, board)
         rows.append((m.name, st, line))
     return rows
 
