@@ -514,7 +514,8 @@ class App:
         tasks = [t for t in snap.tasks if t.project == pid and t.status != "cut"]
         usage = snap.state.get("usage", {}).get(today(cfg.timezone).isoformat(), {})
         agents = []
-        browsing = [x for x in rt.browser.live_sessions() if x["mode"] == "agent" and x["open"]] if show_log else []
+        browsing = ([x for x in rt.browser.live_sessions() if x["mode"] == "agent" and x["open"]
+                     and x.get("project") == pid] if show_log else [])
         for m in cfg.project_members(pid):
             mine = [t for t in tasks if t.owner == m.id and t.is_open]
             live = rt.member_state(m, snap)
@@ -672,6 +673,7 @@ class App:
             put(p, "instructions", str(b.get("instructions") or "").strip())
         if isinstance(b.get("agents"), dict):
             agents = {}
+            before = p.get("agents") or {}
             for mid, a in b["agents"].items():
                 if str(mid) not in team:
                     raise ValueError(f"{mid} isn't on the team.")
@@ -681,8 +683,11 @@ class App:
                 put(entry, "llm", clean_llm(a.get("llm")))
                 put(entry, "permissions", clean_perms(a.get("permissions")))
                 put(entry, "instructions", str(a.get("instructions") or "").strip())
-                if a.get("tools") is not None:                       # [] is a real grant: no outside tools here
-                    entry["tools"] = _clean_tools(a.get("tools"))
+                if "tools" in a:                                     # [] is a real grant; null clears it
+                    if a["tools"] is not None:
+                        entry["tools"] = _clean_tools(a["tools"])
+                elif isinstance(before.get(str(mid)), dict) and before[str(mid)].get("tools") is not None:
+                    entry["tools"] = list(before[str(mid)]["tools"])  # a form without tools keeps the grant
                 if entry:
                     agents[str(mid)] = entry
             put(p, "agents", agents)

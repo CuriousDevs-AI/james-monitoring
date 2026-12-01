@@ -176,3 +176,45 @@ def test_member_api_tools(app):
 def test_research_needs_the_fetch_grant_and_searches_only_with_web_search():
     from james_monitoring.config import tool_of
     assert tool_of("research") == "fetch_url" and tool_of("browser_open") == "browser" and tool_of("remember") == ""
+
+
+async def test_naming_another_project_never_escapes_a_project_grant(tmp_path):
+    """Audit 4.2: the stricter of the conversation's project and the action's project applies."""
+    raw = make_raw(tmp_path, tools=SEARCH, browser=BROWSER)
+    raw["projects"]["site"]["agents"] = {"sofia": {"tools": []}}
+    raw["projects"]["blog"] = {"repo": ""}
+    raw["team"][1]["projects"] = ["site", "blog"]
+    rt = Runtime(parse_config(raw, base_dir=tmp_path), FakeLLM(), bus=ConsoleBus(quiet=True))
+    sofia, other = rt.cfg.member("sofia"), "blog"
+    assert rt.cfg.tool_granted(sofia, "fetch_url", other)            # allowed on blog …
+    t = rt.tasks.create(title="Blog post", owner="sofia", created_by="pankaj", project="blog")
+    ev = Event("dm", "x", sender="pankaj", project="site")           # … but this turn is on site
+    for a in ({"type": "fetch_url", "url": "https://example.com/"},
+              {"type": "fetch_url", "url": "https://example.com/", "project": other},
+              {"type": "fetch_url", "url": "https://example.com/", "task": t.id}):
+        with pytest.raises(ToolError, match="hasn't been given"):
+            await rt._apply(sofia, a, ev)
+
+
+def test_research_is_never_looser_than_fetch_policy(tmp_path):
+    """Audit 4.3: a founder who made fetch_url red gets research red too."""
+    rt = runtime(tmp_path)
+    sofia = rt.cfg.member("sofia")
+    ev = Event("dm", "x", sender="pankaj")
+    a = {"type": "research", "question": "q"}
+    assert rt._action_level(sofia, a, ev) == "green"
+    rt.cfg.permissions["fetch_url"] = "red"
+    assert rt._action_level(sofia, a, ev) == "red"
+    rt.cfg.permissions["fetch_url"] = "green"
+    rt.cfg.permissions["web_search"] = "yellow"                  # it searches too (a provider is configured)
+    assert rt._action_level(sofia, a, ev) == "yellow"
+
+
+def test_project_settings_form_without_tools_keeps_the_grant(app):
+    """Audit 4.1: saving the project form (which doesn't send tools) must not widen a project grant."""
+    app.project_settings_save({"id": "shop", "agents": {"riya": {"role": "Engineer", "tools": []}}})
+    assert app.rt.cfg.projects["shop"].agents["riya"].tools == []
+    app.project_settings_save({"id": "shop", "instructions": "Ship it", "agents": {"riya": {"role": "Engineer"}}})
+    assert app.rt.cfg.projects["shop"].agents["riya"].tools == []
+    app.project_settings_save({"id": "shop", "agents": {"riya": {"role": "Engineer", "tools": None}}})
+    assert app.rt.cfg.projects["shop"].agents["riya"].tools is None                # null clears it

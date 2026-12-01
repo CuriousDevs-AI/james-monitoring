@@ -96,3 +96,13 @@ def test_respects_the_managers_daily_budget_and_counts_tokens(app):
     with pytest.raises(ValueError, match="budget"):
         app.project_interview({"consent": True, "brief": DRAFT, "message": "hi"})
     assert len(app.fake.calls) == calls
+
+
+def test_suggestions_with_invented_numbers_or_links_are_dropped():
+    from james_monitoring.project_setup import validate_interview
+    data = {"reply": "What should change?", "brief_patch": {
+        "outcome": "Increase traffic by 25% and get 50 subscribers", "deadlines": "Live by 2026-12-20",
+        "constraints": "Budget 300 EUR, see https://example.com/spec"}}
+    out = validate_interview(data, {}, "landing page for my bakery, live by 2026-12-20, budget 300 EUR")
+    assert set(out["brief_patch"]) == {"deadlines"}
+    assert validate_interview(data, {})["brief_patch"].keys() == {"outcome", "deadlines", "constraints"}

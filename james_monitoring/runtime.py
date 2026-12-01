@@ -1489,6 +1489,12 @@ class Runtime:
             level = "red"
         if t == "deploy" and not ev.meta.get("approved"):
             level = "red"  # publishing a site always waits for the owner, whatever the policy says
+        if t == "research" and not ev.meta.get("approved"):
+            # research reads pages (and searches): never looser than the founder's fetch/search policy
+            pid, rank = self.action_project(a, ev), ("green", "yellow", "red")
+            for tool in ("fetch_url", *(("web_search",) if self.cfg.tools.search_provider != "none" else ())):
+                lv = self.cfg.permission(m, tool, pid)
+                level = lv if rank.index(lv) > rank.index(level) else level
         if t == "browser_click" and _truthy(a.get("consequential")) and not ev.meta.get("approved"):
             level = "red"  # the agent says this click applies/sends/buys/changes something: the owner decides
         if ev.meta.get("tainted") and not ev.meta.get("approved") and self._taint_sensitive(a):
@@ -1607,8 +1613,11 @@ class Runtime:
         tool = tool_of(str(a.get("type") or ""))
         if not tool:
             return
-        pid = self.action_project(a, ev)
-        if not self.cfg.tool_granted(m, tool, pid):
+        # the stricter of the action's project and the conversation's: naming another project or its task
+        # never escapes a project-scoped grant
+        pid = next((p for p in dict.fromkeys((self.action_project(a, ev), self.project_of(ev)))
+                    if not self.cfg.tool_granted(m, tool, p)), None)
+        if pid is not None:
             grant = self.cfg.tool_grant(m, pid) or []
             raise ToolError(f"{m.name} hasn't been given the `{tool}` tool"
                             + (f" on {pid}" if pid else "")
@@ -1746,6 +1755,8 @@ class Runtime:
         spent: list = []
 
         def complete(system, messages):
+            if cap and self._usage_today(m.id) + sum(r.billable_tokens for r in spent) >= cap:
+                raise ToolError(f"{m.name} reached today's token budget during research")
             try:
                 res = llm.complete(system, messages)
             except LLMError as e:

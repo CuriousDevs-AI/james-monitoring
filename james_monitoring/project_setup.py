@@ -256,7 +256,17 @@ def _one_question(text) -> str:
     return text[:q + 1] if q >= 0 else text
 
 
-def validate_interview(data: dict, brief: dict) -> dict:
+_FACT_RE = re.compile(r"https?://\S+|[\w.+-]+@[\w-]+\.[\w.]+|\d+(?:[.,]\d+)*")
+
+
+def _invented(text: str, source: str) -> bool:
+    """True when the suggestion carries a number, link or email the founder never wrote — small models like to
+    make up targets ("+25% traffic"). Such a suggestion is dropped; the question still goes out."""
+    src = re.sub(r"\s+", " ", source.lower())
+    return any(f.lower().rstrip(".,") not in src for f in _FACT_RE.findall(text))
+
+
+def validate_interview(data: dict, brief: dict, source: str | None = None) -> dict:
     if not isinstance(data, dict):
         raise ValueError("not an object")
     reply = _one_question(data.get("reply"))
@@ -269,7 +279,7 @@ def validate_interview(data: dict, brief: dict) -> dict:
             continue                                    # unknown fields and odd shapes are dropped, never saved
         text = str(v).strip()
         text = " ".join(text.split())[:120] if k == "name" else text[:MAX_FIELD]
-        if text and text != brief.get(k, ""):
+        if text and text != brief.get(k, "") and (source is None or not _invented(text, source)):
             patch[k] = text
     merged = {**brief, **patch}
     missing = brief_gaps(merged)
@@ -297,6 +307,8 @@ async def interview(rt, brief, history, message: str) -> dict:
     payload = {"brief": brief, "gaps": brief_gaps(brief), "conversation": turns,
                "founder_says": message or "(start: ask your first question)"}
     messages = [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+    # what the founder actually wrote: suggestions may only carry numbers/links/emails found here
+    source = " \n ".join([*brief.values(), *(t["content"] for t in turns if t["role"] == "founder"), message])
     llm = rt.llm_for(m, "", "planning")
     model = rt.model_name(m, "", "planning")
     for _ in range(2):
@@ -307,7 +319,7 @@ async def interview(rt, brief, history, message: str) -> dict:
         model = result.model or model
         rt._add_usage(m.id, result.billable_tokens, model)
         try:
-            return {**validate_interview(_json_object(result.text), brief), "model": model}
+            return {**validate_interview(_json_object(result.text), brief, source), "model": model}
         except (ValueError, TypeError, json.JSONDecodeError):
             messages = messages + [{"role": "assistant", "content": result.text[:3000]},
                                    {"role": "user", "content": "That was not usable. Reply again with ONLY the JSON "

@@ -286,9 +286,10 @@ function BrowserCard({ b }: { b: BrowserSession }) {
   const qc = useQueryClient()
   const [ref, visible] = useVisible<HTMLDivElement>()
   const shot = useQuery({
-    queryKey: ['browser-shot', b.integration],
-    queryFn: () => api.blob('/api/browser/shot', { integration: b.integration, n: 'latest' }),
-    enabled: visible, refetchInterval: visible ? 5000 : false, retry: false,
+    // this session's own last screenshot (not just the integration's newest file); the live view refreshes it
+    queryKey: ['browser-shot', b.integration, b.last_shot],
+    queryFn: () => api.blob('/api/browser/shot', { integration: b.integration, n: b.last_shot }),
+    enabled: visible && !!b.last_shot, retry: false,
   })
   const [src, setSrc] = useState('')
   useEffect(() => {
