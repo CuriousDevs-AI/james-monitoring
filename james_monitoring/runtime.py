@@ -1109,14 +1109,68 @@ class Runtime:
             ("conversation", self.conversation_context(m, ev), 2),
             ("charter", self.ws.charter(), 3),
             ("board", self.context_for(m), 4),
+            ("recall", self._relevant_memory(m, ev, room), 5),
         ]
         kept, cut = mem.fit([s for s in sections if s[1]], budget)
         got = dict(kept)
         if cut:
             log.info("prompt for %s trimmed to fit %s tokens: %s", m.id, budget, ", ".join(cut))
-        context = "\n\n".join(got[n] for n in ("brief", "project_memory", "summary", "board", "conversation")
-                                if got.get(n))
+        context = "\n\n".join(got[n] for n in ("brief", "project_memory", "summary", "board", "conversation",
+                                                "recall") if got.get(n))
         return context, got.get("charter", ""), got.get("memory", "")
+
+    def _relevant_memory(self, m: Member, ev: Event, room: str, k: int = 4) -> str:
+        """Automatic retrieval: the top few memory-index hits for this message/task, from what `m` may see only
+        (memory_index.scopes_for). The lowest-priority section: the first thing trimmed when the prompt is full."""
+        from .memory_index import format_hits, recall
+        query = ev.text or ""
+        if ev.task:
+            try:
+                query = f"{self.tasks.get(ev.task).title} {query}"
+            except TaskError:
+                pass
+        if len(query.strip()) < 3:
+            return ""
+        recent = {f"msg {room}#{x.get('i')}" for x in self.chat.recent(room, ROOM_CONTEXT + 1)}
+        try:
+            hits = recall(self.ws.root, self.cfg, m, query[:1000], ev.project or "", k=k, exclude_refs=recent,
+                          tasks=self.tasks)
+        except Exception:  # noqa: BLE001 — retrieval is a nice-to-have; it never breaks a turn
+            log.exception("memory recall for %s failed", m.id)
+            return ""
+        if not hits:
+            return ""
+        return ("## Relevant memory (search hits from your notes, decisions, tasks and rooms — may be outdated; "
+                "use the recall action for more)\n" + format_hits(hits))
+
+    def _recall_for_model(self, m: Member, actions: list[dict], ev: Event) -> str:
+        """recall actions run inside the turn (green, internal — not untrusted web content)."""
+        from .memory_index import format_hits, member_projects, recall
+        out = []
+        for a in actions[:3]:
+            q = str(a.get("query") or "").strip()
+            pid = str(a.get("project") or "").strip().lower()
+            if not q:
+                out.append("recall: give a query")
+                continue
+            if ev.project and pid and pid != ev.project:
+                out.append(f"recall “{q[:80]}”: this turn is about {ev.project} — other projects' memory is not "
+                           f"available here")
+                continue
+            pid = pid or ev.project or ""
+            if pid and pid not in member_projects(self.cfg, m):
+                out.append(f"recall “{q[:80]}”: you are not on project {pid}")
+                continue
+            try:
+                hits = recall(self.ws.root, self.cfg, m, q[:500], pid, k=6, tasks=self.tasks)
+            except Exception as e:  # noqa: BLE001
+                log.exception("recall for %s failed", m.id)
+                out.append(f"recall “{q[:80]}”: search failed ({type(e).__name__})")
+                continue
+            self._audit("agent", m.id, "recall", pid, q[:200])
+            out.append(f"=== recall “{q[:120]}”{' on ' + pid if pid else ''} ===\n"
+                       + (format_hits(hits) if hits else "(nothing found)"))
+        return "Memory search results:\n\n" + "\n\n".join(out) + "\n\nNow give your final JSON answer."
 
     def conversation_context(self, m: Member, ev: Event) -> str:
         """The current room's recent messages (everyone's, from every channel) + a glance at the member's other rooms,
@@ -1347,17 +1401,22 @@ class Runtime:
                                                         f'{{"reply": ..., "actions": [...]}}.'}]
                 continue
             reads = [a for a in parsed.actions if a.get("type") == "read_file"] if reads_done < MAX_READ_ROUNDS else []
+            recalls = ([normalize_action(a) for a in parsed.actions if str(a.get("type", "")).lower() == "recall"]
+                       if reads_done < MAX_READ_ROUNDS else [])
             browse = ([a for a in parsed.actions if self._browser_inline(m, a, ev) or self._tool_inline(m, a, ev)]
                       if browse_done < MAX_BROWSER_ROUNDS else [])
-            if not reads and not browse:
-                parsed.actions = [a for a in parsed.actions if a.get("type") != "read_file"]
+            if not reads and not browse and not recalls:
+                parsed.actions = [a for a in parsed.actions if a.get("type") not in ("read_file", "recall")]
                 break
             # Give the model the files / pages it asked for, then let it answer for real. Other actions in this
             # reply are not run: the model answers again with the full set once it has seen the results.
             feedback = []
-            if reads:
+            if reads or recalls:
                 reads_done += 1
+            if reads:
                 feedback.append(self._read_files(reads, m))
+            if recalls:
+                feedback.append(self._recall_for_model(m, recalls, ev))
             if browse:
                 browse_done += 1
                 feedback.append(await self._browse_for_model(m, browse, ev))
@@ -1380,7 +1439,7 @@ class Runtime:
             if res is not None:
                 fixed = parse_reply(res.text)
                 if fixed.ok:
-                    fixed_actions = [a for a in fixed.actions if a.get("type") != "read_file"]
+                    fixed_actions = [a for a in fixed.actions if a.get("type") not in ("read_file", "recall")]
                     more, _ = await self._apply_all(m, fixed_actions, ev)
                     notes += more
                     actions += fixed_actions

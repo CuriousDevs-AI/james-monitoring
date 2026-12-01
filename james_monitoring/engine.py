@@ -489,6 +489,11 @@ async def run_flow(rt) -> str:
             if line:
                 lines.append(line)
     lines += await fold_summaries(rt)
+    try:
+        from .memory import consolidate_memories
+        lines += await consolidate_memories(rt)                # weekly per memory file; budget-capped
+    except Exception:  # noqa: BLE001
+        log.exception("memory consolidation failed")
     busy = set(rt.turns)
     digest = await rt.run_work_session(skip=busy, manager_round=False, backoff=True)
     if digest:

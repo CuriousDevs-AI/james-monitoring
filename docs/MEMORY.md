@@ -47,6 +47,51 @@ Claude Code / Codex sessions are keyed per person, room and purpose, and reset a
 policy). Foundry's files remain the source of truth; a reset never loses state because the next prompt is rebuilt
 from them.
 
+## Memory search (`memory_index.py`)
+
+One SQLite index at `.jm/memory.db` (stdlib `sqlite3`, FTS5 with bm25 ranking; a plain table and a token scan when
+the SQLite build has no FTS5). It covers agent memory (`team/<id>/memory.md`), per-project memory
+(`team/<id>/projects/<pid>.md`), the charter and `decisions/`, project briefs (the project's description and
+instructions, `projects/<pid>/`, `docs/<pid>/`), task titles/goals/outputs, rolling room summaries and chat
+messages. It is only an index: files stay the source of truth.
+
+- **Incremental.** Files are re-read only when their mtime/size changed, chat logs from the byte offset reached
+  last time; deleted files drop out. A missing, corrupt or outdated database (schema version, or a change to the
+  team, projects or assistants — scopes depend on them) is deleted and rebuilt.
+- **Scoped.** Every row has a scope and a reader queries only its own (`scopes_for`): its own memory (never a
+  teammate's), the company (charter, decisions, tasks without a project), the projects it is on, and the
+  non-project rooms it sees (its 1:1, All hands; the manager also the backchannel and workers' 1:1s). On a
+  project turn only that project is open — client A's memory, room and tasks never come up on client B. The
+  personal assistant's memory, 1:1 room and personal tasks are retrievable by the assistant alone (not even the
+  manager).
+- **`recall` action** — `{"type":"recall","query":"…","project":"<optional>"}`. Green and inline like `read_file`:
+  the model gets the top hits with source refs (`memory team/riya/memory.md`, `msg p-shop#12`, `task T-007`,
+  `decision decisions/…`, `summary of team`) and answers again. Internal content, so it does not taint the turn.
+  A project other than the turn's own is refused; recalls are audited.
+- **Automatic retrieval.** `_budgeted_context` adds "Relevant memory" (top 4 hits for the message + task title,
+  excluding the room messages already in the prompt) as the lowest-priority section, so `memory.fit` cuts it
+  first when the prompt is full.
+- The console's `/api/search` is unchanged (plain file scan, live).
+
+## Weekly consolidation (`memory.consolidate_memories`)
+
+Runs in the engine's flow tick. Each memory file (an agent's `## Notes` — owner corrections are never touched — and
+each per-project file) is tidied once a week (a failed pass retries the next day), at most two model calls per
+tick, never once the model's owner is over the daily token cap. Files with fewer than 6 notes are skipped.
+
+- The manager's planning model proposes merges of duplicates and flags contradictions (the personal assistant's
+  memory is tidied by its own model — it never goes to the manager).
+- **Verified like `verify_summary`:** a merged note may only use words, numbers and ids from the notes it replaces;
+  anything else is rejected and the originals stay. Already-flagged conflicts are not merged.
+- **Contradictions are not auto-resolved.** The newest wins (the older line is dropped) only when the model cites
+  both lines and the one it calls newer carries a later date; otherwise both are kept, marked `[conflict]`, and
+  the owner gets a note in the manager's (or assistant's) 1:1 to resolve it.
+- Before writing, the file is backed up to `.jm/memory-backup/<id>-<date>.md` (`<id>-<project>-<date>.md` for
+  project files); if the file changed while the model was thinking, nothing is written. Every pass is audited
+  ("memory consolidated", with counts and the backup path).
+
 ## Not built yet
 
-SQLite FTS retrieval over all memory, embeddings, and weekly consolidation of duplicate/contradictory memories.
+Embeddings / semantic search. No embedding endpoint is configured anywhere in Foundry today (the Ollama provider
+is used for chat only), so retrieval is keyword-based (FTS5 bm25). Adding an optional Ollama `/api/embed`
+re-ranker over the FTS hits would be the next step.
