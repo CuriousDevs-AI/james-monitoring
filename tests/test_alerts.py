@@ -468,3 +468,148 @@ def test_settings_save_alerts_card(app):
     assert app.rt.cfg.alerts.stuck_hours == 12 and "alert_channels" in s
     with pytest.raises(ValueError):
         app.settings_save({"alerts": {"stuck_hours": "later"}})
+
+
+# -- audit fixes ----------------------------------------------------------------------------------------------------
+def test_members_and_viewers_see_only_what_they_may(app, http):
+    import asyncio
+    rt = app.rt
+    mgr = rt.cfg.monitor.id
+    bid = rt.asks.create(requester=mgr, summary="Bid $4,000 to Acme Corp", kind="proposal")
+    plain = rt.asks.create(requester=mgr, summary="Rename the doc", kind="general")
+    rt.ws.update_state(lambda s: s.update(commit_error="secret-path/disk full"))
+    asyncio.run(run_alerts(rt, at=T(rt, 9)))
+    member = http("/api/users", {"action": "add", "name": "Mo", "role": "member"})[1]["key"]
+    viewer = http("/api/users", {"action": "add", "name": "Vik", "role": "viewer"})[1]["key"]
+    admin = http("/api/users", {"action": "add", "name": "Ada Admin", "role": "admin"})[1]["key"]
+    for key in (member, viewer):
+        st, d = http("/api/alerts", key=key)
+        rows = {a["id"]: a for a in d["open"]}
+        assert st == 200 and f"approval:{bid.id}" not in rows and f"approval:{plain.id}" in rows
+        assert rows["repo:commit"]["detail"] == "" and rows["repo:commit"]["redacted"]
+        assert rows["repo:commit"]["title"] == "Team repo commits are failing" and d["critical"] == 1
+        assert "Acme" not in json.dumps(d) and "secret-path" not in json.dumps(d)
+    for key in (admin, KEY):
+        rows = {a["id"]: a for a in http("/api/alerts", key=key)[1]["open"]}
+        assert f"approval:{bid.id}" in rows and "secret-path" in rows["repo:commit"]["detail"]
+
+
+def test_overlapping_runs_push_once_and_failed_push_is_retried(rt):
+    import asyncio
+    pushes = []
+    fail = {"n": 1}
+
+    async def send_alert(from_id, text, urgent=False, channels=()):
+        await asyncio.sleep(0.01)
+        if fail["n"]:
+            fail["n"] -= 1
+            raise RuntimeError("telegram down")
+        pushes.append(text)
+    rt.bus.send_alert = send_alert
+    rt.ws.update_state(lambda s: s.__setitem__("commit_error", "disk full"))
+
+    async def both():
+        return await asyncio.gather(run_alerts(rt), run_alerts(rt))
+    asyncio.run(both())                                     # first push fails → rolled back, second run retries
+    assert len(pushes) == 1
+    a = opened(rt)["repo:commit"]
+    assert a["notified"] and a["notify_count"] == 1
+    asyncio.run(both())
+    assert len(pushes) == 1                                 # claimed: never twice
+
+    pushes.clear()
+    fail["n"] = 1
+    rt.ws.update_state(lambda s: s.__setitem__("push_error", "rejected"))
+    run(rt)
+    assert not pushes and not opened(rt)["repo:push"]["notified"]
+    run(rt)
+    assert len(pushes) == 1 and opened(rt)["repo:push"]["notified"]
+
+
+def test_model_failing_on_a_route_model_alerts(tmp_path):
+    from james_monitoring.llm.fake import FakeLLM
+    from james_monitoring.runtime import ConsoleBus, Runtime
+    raw = make_raw(tmp_path, model_routes={"work": {"provider": "openai", "model": "gpt-x"}})
+    rt = Runtime(parse_config(raw, base_dir=tmp_path), FakeLLM(), bus=ConsoleBus(quiet=True))
+    for _ in range(3):
+        rt._heartbeat("marcus", error="upstream 500", purpose="work")
+    assert rt.ws.state()["heartbeat"]["marcus"]["model"] == "openai/gpt-x"
+    run(rt)
+    assert "model:marcus" in opened(rt)
+    rt.ws.update_state(lambda s: s["heartbeat"]["marcus"].update(model="retired/old"))
+    run(rt, T(rt, 1))
+    assert "model:marcus" not in opened(rt)                 # a model nobody uses any more
+
+
+def test_manually_resolved_alert_is_not_pruned_while_still_failing(rt):
+    rt.ws.update_state(lambda s: s.__setitem__("push_error", "remote rejected"))
+    run(rt)
+    A.act(rt, "resolve", "repo:push", "Pankaj")
+    run(rt, T(rt, 24 * (A.RESOLVED_KEEP_DAYS + 1)))
+    stored = {a["id"]: a for a in AlertStore(rt.ws.root).all()}
+    assert "repo:push" in stored and not A.is_open(stored["repo:push"])
+    assert sum("can't push" in m for m in owner_msgs(rt)) == 1   # never re-fires
+
+
+def test_digest_waits_for_quiet_hours_and_for_a_successful_push(rt, monkeypatch):
+    import asyncio
+    rt.ws.update_state(lambda s: s.update(push_error="remote rejected"))
+    run(rt)
+    monkeypatch.setattr(A, "quiet_now", lambda cfg: True)
+    assert asyncio.run(send_digest(rt)) == ""
+    data = AlertStore(rt.ws.root).read()
+    assert data.get("digest_pending") and not data.get("digest_day")
+    assert not any("Daily alert digest" in m for m in owner_msgs(rt))
+    monkeypatch.setattr(A, "quiet_now", lambda cfg: False)
+    real_push, calls = A.push, {"n": 0}
+
+    async def flaky(rt_, text, urgent, s):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("down")
+        await real_push(rt_, text, urgent, s)
+    monkeypatch.setattr(A, "push", flaky)
+    run(rt, T(rt, 1))                                       # quiet over: tries, fails → still pending
+    data = AlertStore(rt.ws.root).read()
+    assert data.get("digest_pending") and not data.get("digest_day")
+    run(rt, T(rt, 2))
+    data = AlertStore(rt.ws.root).read()
+    assert data.get("digest_day") and not data.get("digest_pending")
+    assert sum("Daily alert digest" in m for m in owner_msgs(rt)) == 1
+    run(rt, T(rt, 3))
+    assert sum("Daily alert digest" in m for m in owner_msgs(rt)) == 1
+
+
+def test_hub_warnings_follow_room_routing_critical_rings_everywhere(tmp_path):
+    import asyncio
+
+    from james_monitoring.hub import Hub
+    from james_monitoring.llm.fake import FakeLLM
+    from james_monitoring.runtime import Runtime
+    hub = Hub()
+    rt = Runtime(parse_config(make_raw(tmp_path), base_dir=tmp_path), FakeLLM(), bus=hub)
+    hub.attach(rt)
+    got = []
+
+    class T_:
+        def __init__(self, name):
+            self.name = name
+
+        async def deliver(self, room, msg, ask=None):
+            got.append(self.name)
+    hub.add(T_("telegram"))
+    hub.add(T_("slack"))
+    home = hub.home(rt.cfg.monitor.id)
+    assert home in ("telegram", "slack")
+    asyncio.run(hub.send_alert(rt.cfg.monitor.id, "warn", urgent=False))
+    assert got == [home]
+    got.clear()
+    asyncio.run(hub.send_alert(rt.cfg.monitor.id, "crit", urgent=True))
+    assert sorted(got) == ["slack", "telegram"]
+
+
+def test_models_health_records_probe_only_for_admins(app):
+    app.models_health({"id": "vik", "name": "Vik", "role": "viewer"})
+    assert "models_probe" not in app.rt.ws.state()
+    app.models_health({"id": "ada", "name": "Ada", "role": "admin"})
+    assert "models_probe" in app.rt.ws.state()

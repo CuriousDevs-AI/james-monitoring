@@ -10,6 +10,7 @@ export interface Alert {
   first_seen?: string; last_seen?: string; resolved_at?: string | null; resolved_by?: string | null
   acked_at?: string | null; acked_by?: string | null; snoozed_until?: string | null
   open: boolean; acked: boolean; snoozed: boolean; notify_count?: number
+  redacted?: boolean   // members/viewers: detail withheld by the server
 }
 export interface AlertList {
   open: Alert[]; resolved: Alert[]; critical: number; quiet?: boolean

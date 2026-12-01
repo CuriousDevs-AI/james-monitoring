@@ -16,6 +16,7 @@ Settings live under `alerts:` in config.yaml (see `parse_alert_settings`).
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -220,16 +221,40 @@ def collect(rt, s: AlertSettings, at: datetime, track: dict) -> tuple[list[dict]
     return uniq, ran
 
 
+def _label(c) -> str:
+    """The model name heartbeats record (Runtime.model_name)."""
+    if not c:
+        return ""
+    if c.provider in ("opencode", "open-code"):
+        return f"opencode:{c.model}"
+    return c.provider + (f"/{c.model}" if c.model else "")
+
+
+def member_models(cfg, m) -> set[str]:
+    """Every model this person can run on: each purpose route, on each of their projects, with fallbacks."""
+    from .config import ROUTE_KEYS, model_chain
+    out: set[str] = set()
+    for pid in ["", *(getattr(m, "projects", None) or [])]:
+        for purpose in ("", *ROUTE_KEYS):
+            try:
+                c = cfg.llm_for(m, pid, purpose)
+            except Exception:  # noqa: BLE001 - a half-configured project never hides an alert
+                continue
+            for x in model_chain(c) if c else []:
+                out.add(_label(x))
+    out.discard("")
+    return out
+
+
 def _team_heartbeats(rt):
     cfg = rt.cfg
     for mid, hb in (rt.ws.state().get("heartbeat") or {}).items():
         m = cfg.member(mid)
         if not m or m.assistant or not hb.get("error"):      # the personal assistant's problems stay private
             continue
-        c = cfg.llm_for(m)
-        current = (c.provider + (f"/{c.model}" if c.model else "")) if c else ""
-        if hb.get("model") and current and hb["model"] != current:
-            continue                                          # an old model they no longer use
+        models = member_models(cfg, m)
+        if hb.get("model") and models and hb["model"] not in models:
+            continue                                          # an old model they no longer use anywhere
         yield m, hb
 
 
@@ -578,7 +603,8 @@ def sync(data: dict, conds: list[dict], ran: set[str], at: datetime, s: AlertSet
             a["resolved_at"] = stamp
             a["resolved_by"] = "auto" if s.on(rule) else "rule turned off"
     cut = at - timedelta(days=RESOLVED_KEEP_DAYS)
-    for aid in [k for k, a in alerts.items() if a.get("resolved_at") and (_ts(a["resolved_at"]) or at) < cut]:
+    for aid in [k for k, a in alerts.items() if a.get("resolved_at") and not a.get("hold")    # held: still failing
+                and (_ts(a["resolved_at"]) or at) < cut]:
         del alerts[aid]
 
 
@@ -622,19 +648,41 @@ def plan_delivery(a: dict, at: datetime, s: AlertSettings, quiet: bool) -> str:
     return "push"
 
 
+_CLAIM_KEYS = ("notified", "notified_at", "notified_severity", "held_quiet", "notify_count")
+
+
+def _lock(rt) -> asyncio.Lock:
+    """One alert run at a time per runtime (the scheduled checks and the engine tick both call run_alerts)."""
+    loop = asyncio.get_running_loop()
+    held = getattr(rt, "_alerts_lock", None)
+    if held is None or held[0] is not loop:                   # a lock belongs to one event loop
+        held = (loop, asyncio.Lock())
+        setattr(rt, "_alerts_lock", held)
+    return held[1]
+
+
 async def run_alerts(rt, at: datetime | None = None) -> list[dict]:
     """Evaluate every rule, update the store, notify what's due. Returns the alerts that were pushed."""
+    async with _lock(rt):
+        sent = await _run_alerts(rt, at)
+    if not quiet_now(rt.cfg) and AlertStore(rt.ws.root).read().get("digest_pending"):
+        try:
+            await send_digest(rt, at, pending=True)           # held through quiet hours (or failed): send it now
+        except Exception:  # noqa: BLE001 - stays pending for the next run
+            log.exception("alert digest could not be delivered")
+    return sent
+
+
+async def _run_alerts(rt, at: datetime | None) -> list[dict]:
     cfg = rt.cfg
     s = settings_of(cfg)
     at = at or now(cfg.timezone)
     store = AlertStore(rt.ws.root)
-    track = store.read()["track"]
-    conds, ran = collect(rt, s, at, track)
     quiet = quiet_now(cfg)
     stamp = at.isoformat(timespec="seconds")
 
     def apply(data):
-        data["track"] = track
+        conds, ran = collect(rt, s, at, data["track"])        # rule bookkeeping is read and written under the lock
         sync(data, conds, ran, at, s)
         plans = {}
         for aid, a in data["alerts"].items():
@@ -643,25 +691,26 @@ async def run_alerts(rt, at: datetime | None = None) -> list[dict]:
                 a.update(notified=True, notified_at=stamp, notified_severity=a["severity"])
             elif p == "hold":
                 a["held_quiet"] = True
-            elif p == "push":
-                plans[aid] = dict(a)
+            elif p == "push":                                 # claim it now so an overlapping run can't push it too
+                plans[aid] = (dict(a), {k: a.get(k) for k in _CLAIM_KEYS})
+                a.update(notified=True, notified_at=stamp, notified_severity=a["severity"], held_quiet=False,
+                         notify_count=int(a.get("notify_count") or 0) + 1)
         return plans
     plans = store.update(apply)
     sent = []
-    for aid, a in plans.items():
+    for aid, (a, before) in plans.items():
         try:
             await push(rt, message(a), urgent=a["severity"] == "critical", s=s)
-        except Exception:  # noqa: BLE001 - try again on the next check
+        except Exception:  # noqa: BLE001 - roll the claim back and try again on the next check
             log.exception("alert %s could not be delivered", aid)
+
+            def rollback(data, aid=aid, before=before):
+                x = data["alerts"].get(aid)
+                if x and x.get("notified_at") == stamp:
+                    x.update(before)
+            store.update(rollback)
             continue
         sent.append(a)
-
-        def mark(data, aid=aid, sev=a["severity"]):
-            x = data["alerts"].get(aid)
-            if x:
-                x.update(notified=True, notified_at=stamp, notified_severity=sev, held_quiet=False,
-                         notify_count=int(x.get("notify_count", 0)) + 1)
-        store.update(mark)
     return sent
 
 
@@ -678,22 +727,37 @@ def digest_text(alerts: list[dict], at: datetime) -> str:
     return "\n".join(lines)
 
 
-async def send_digest(rt, at: datetime | None = None) -> str:
-    """Once a day at the daily report time: one message with the open warning/info alerts (if any)."""
+async def send_digest(rt, at: datetime | None = None, pending: bool = False) -> str:
+    """Once a day at the daily report time: one message with the open warning/info alerts (if any). During quiet
+    hours it waits (`digest_pending`) and goes out from the first alert run after quiet hours end. The day counts as
+    sent only after the push succeeded."""
     s = settings_of(rt.cfg)
+    store = AlertStore(rt.ws.root)
     if not s.digest:
+        if pending:
+            store.update(lambda d: d.pop("digest_pending", None))
         return ""
     at = at or now(rt.cfg.timezone)
-    store = AlertStore(rt.ws.root)
-    day = at.date().isoformat()
-    data = store.read()
-    if data.get("digest_day") == day:
-        return ""
-    text = digest_text(list(data["alerts"].values()), at)
-    store.update(lambda d: d.__setitem__("digest_day", day))
-    if text:
-        await push(rt, text, urgent=False, s=s)
-    return text
+    async with _lock(rt):
+        data = store.read()
+        day = (data.get("digest_pending") if pending else None) or at.date().isoformat()
+        if data.get("digest_day") == day:
+            if data.get("digest_pending"):
+                store.update(lambda d: d.pop("digest_pending", None))
+            return ""
+        if quiet_now(rt.cfg):
+            store.update(lambda d: d.__setitem__("digest_pending", day))
+            return ""
+        text = digest_text(list(data["alerts"].values()), at)
+        if text:
+            store.update(lambda d: d.__setitem__("digest_pending", day))
+            await push(rt, text, urgent=False, s=s)          # raises → stays pending, the next alert run retries
+
+        def done(d):
+            d["digest_day"] = day
+            d.pop("digest_pending", None)
+        store.update(done)
+        return text
 
 
 # -- what the console reads and does ------------------------------------------------------------------------------
@@ -706,9 +770,21 @@ def public(a: dict, at: datetime) -> dict:
     return out
 
 
-def listing(rt, at: datetime | None = None) -> dict:
+# Rules whose detail names credentials, Vault entries, repo/GitHub or model error text: owner and admins only.
+PRIVATE_DETAIL_RULES = frozenset({"vault", "push", "model", "signin", "engine"})
+
+
+def redacted(a: dict) -> dict:
+    return {**a, "detail": "", "redacted": True}
+
+
+def listing(rt, at: datetime | None = None, view=None) -> dict:
+    """Open and recent alerts. `view(alert) -> alert | None` filters/redacts them for the person asking (the
+    server passes one for members and viewers)."""
     at = at or now(rt.cfg.timezone)
     rows = [public(a, at) for a in AlertStore(rt.ws.root).all()]
+    if view is not None:
+        rows = [r for r in map(view, rows) if r is not None]
     key = lambda a: (-RANK.get(a["severity"], 0), a.get("first_seen") or "")   # noqa: E731
     open_ = sorted([a for a in rows if a["open"]], key=key)
     resolved = sorted([a for a in rows if not a["open"]], key=lambda a: a.get("resolved_at") or "", reverse=True)

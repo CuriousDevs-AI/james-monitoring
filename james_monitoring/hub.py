@@ -156,14 +156,16 @@ class Hub:
 
     async def send_alert(self, from_id: str, text: str, urgent: bool = False,
                          channels: tuple[str, ...] = ("telegram", "slack")) -> None:
-        """An alert for the founder (alerts.py): written to the manager's 1:1 (the console) and pushed to each
-        enabled outside channel that is connected — a one-way notice, so it may reach both Telegram and Slack."""
+        """An alert for the founder (alerts.py): written to the manager's 1:1 (the console) and pushed outside.
+        Warnings follow the manager room's routing (its one home channel, like any message there); a critical
+        (`urgent`) alert is a one-way notice that may ring every enabled, connected channel."""
         if self.successor is not None:
             return await self.successor.send_alert(from_id, text, urgent=urgent, channels=channels)
         room = self.owner_room_for(from_id)
         msg = self.chat.append(room, from_id, text, kind="notice" if urgent else "msg")
         for t in list(self.transports):
-            if t.name in ("telegram", "slack") and t.name not in channels:
+            if t.name in ("telegram", "slack") and (t.name not in channels
+                                                   or (not urgent and not self.delivers_to(room, t.name))):
                 continue
             try:
                 await t.deliver(room, msg)

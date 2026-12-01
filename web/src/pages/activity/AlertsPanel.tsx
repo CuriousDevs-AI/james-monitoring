@@ -84,6 +84,7 @@ function AlertRow({ a }: { a: Alert }) {
           {a.snoozed && <Badge><BellOff className="size-3" />snoozed until {stamp(a.snoozed_until)}</Badge>}
         </div>
         {a.detail && <p className="mt-0.5 text-[12.5px] break-words text-muted">{a.detail}</p>}
+        {!a.detail && a.redacted && <p className="mt-0.5 text-[12.5px] text-faint">Details are visible to the owner and admins.</p>}
         <p className="mt-0.5 flex flex-wrap gap-x-3 font-mono text-[11px] text-faint">
           <span>{a.rule_label || a.rule}</span>
           <span><Clock className="mr-0.5 inline size-3" />since {stamp(a.first_seen)}</span>

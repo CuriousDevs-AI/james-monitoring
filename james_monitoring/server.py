@@ -24,6 +24,7 @@ from pathlib import Path
 
 import yaml
 
+from .alerts import RULES as ALERT_RULES
 from .alerts import parse_alert_settings
 from .alerts import settings_of as alert_settings_of
 from .alerts import settings_raw as alert_settings_raw
@@ -1067,7 +1068,7 @@ class App:
         self.load()
         return {"ok": True}
 
-    def models_health(self) -> dict:
+    def models_health(self, user: dict | None = None) -> dict:
         """What the console checks when it opens: every model in use, and OpenCode."""
         from . import connections as cx
         team = self.models_team()
@@ -1103,8 +1104,10 @@ class App:
         found = [{"label": k[0], "model": k[1], "detail": k[2], "fix": k[3], "who": v} for k, v in problems.items()]
         from .util import now as _now
         stamp = _now(cfg.timezone).isoformat(timespec="seconds")
-        try:                                    # the alert rules read the last Models check (alerts.py)
-            self.rt.ws.update_state(lambda s: s.__setitem__("models_probe", {"at": stamp, "problems": found}))
+        record = user is None or user.get("role") in ("owner", "admin")
+        try:                                    # the alert rules read the last Models check (alerts.py) — only an
+            if record:                          # owner/admin check opens or closes alerts, not any reader's poll
+                self.rt.ws.update_state(lambda s: s.__setitem__("models_probe", {"at": stamp, "problems": found}))
         except Exception:  # noqa: BLE001
             log.exception("could not record the models check")
         return {"ok": not problems, "problems": found,
@@ -2376,7 +2379,7 @@ class App:
                         add(id=f"sys:{key}:{hashlib.sha1(str(st[key]).encode()).hexdigest()[:8]}", kind="system",
                             tone="danger", title=label, detail=str(st[key])[:160], ts=_t.time(), link={"view": "activity"})
             try:
-                open_alerts = alert_listing(rt)["open"]
+                open_alerts = alert_listing(rt, view=self.alert_view(user))["open"]
             except Exception:  # noqa: BLE001 - a damaged alert file never breaks the bell
                 log.exception("alerts unreadable")
                 open_alerts = []
@@ -2417,14 +2420,34 @@ class App:
         return self.notifications(user)
 
     # -- alerts (alerts.py) ---------------------------------------------------------------------
-    def alerts_list(self) -> dict:
+    def alert_view(self, user: dict | None):
+        """How alerts look to this person: owner/admin see everything; members and viewers don't see approvals
+        they can't see (client text, prices, credentials, starts, deliveries) nor the detail of Vault, repo, model
+        and engine alerts (entry names, error text)."""
+        from .alerts import PRIVATE_DETAIL_RULES, redacted
+        if user is None or user.get("role") in ("owner", "admin"):
+            return None
+        asks = {a.id: a for a in self.rt.asks.pending()}
+
+        def view(a: dict) -> dict | None:
+            if a.get("rule") == "approvals":
+                ask = asks.get(str(a.get("id", "")).split(":", 1)[-1])
+                if ask is None or ask.kind in OWNER_ONLY_ASKS or ask.kind in CLIENT_ASK_KINDS \
+                        or not self.can_see_ask(user, ask):
+                    return None
+            if a.get("rule") in PRIVATE_DETAIL_RULES or a.get("rule") not in ALERT_RULES:
+                return redacted(a)
+            return a
+        return view
+
+    def alerts_list(self, user: dict | None = None) -> dict:
         from .alerts import listing
-        return listing(self.rt)
+        return listing(self.rt, view=self.alert_view(user))
 
     def alerts_post(self, b: dict, user: dict) -> dict:
         from .alerts import act
         alert = act(self.rt, str(b.get("action", "")), str(b.get("id", "")), user["name"], b.get("hours"))
-        return {"alert": alert, **self.alerts_list()}
+        return {"alert": alert, **self.alerts_list(user)}
 
     def schedule_runs(self) -> dict:
         history = ScheduleHistory(self.rt.ws.root)
@@ -3729,7 +3752,7 @@ def make_handler(app: App, key: str):
                     "/api/models/catalog": lambda: app.models_catalog(q.get("refresh") == "1"),
                     "/api/models/routes": app.models_routes,
                     "/api/models/team": lambda: app.models_team(),
-                    "/api/models/health": lambda: app.models_health(),
+                    "/api/models/health": lambda: app.models_health(user),
                     "/api/browser": lambda: app.browser_status(),
                     "/api/browser/sessions": lambda: app.browser_sessions(),
                     "/api/connections": lambda: app.connections(),
@@ -3755,7 +3778,7 @@ def make_handler(app: App, key: str):
                     "/api/studio/templates": lambda: app.studio_templates(),
                     "/api/reminders": lambda: app.reminders(),
                     "/api/users": lambda: app.users_list(),
-                    "/api/alerts": lambda: app.alerts_list(),
+                    "/api/alerts": lambda: app.alerts_list(user),
                 }
                 return self._json(200, routes[path]())
             except PermissionError as e:
