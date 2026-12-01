@@ -61,7 +61,7 @@ messages. It is only an index: files stay the source of truth.
 - **Scoped.** Every row has a scope and a reader queries only its own (`scopes_for`): its own memory (never a
   teammate's), the company (charter, decisions, tasks without a project), the projects it is on, and the
   non-project rooms it sees (its 1:1, All hands; the manager also the backchannel and workers' 1:1s). On a
-  project turn only that project is open — client A's memory, room and tasks never come up on client B. The
+  project turn only that project is open (general rooms are left out too, as they may mention other clients) — client A's memory, room and tasks never come up on client B. The
   personal assistant's memory, 1:1 room and personal tasks are retrievable by the assistant alone (not even the
   manager).
 - **`recall` action** — `{"type":"recall","query":"…","project":"<optional>"}`. Green and inline like `read_file`:

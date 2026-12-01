@@ -102,7 +102,8 @@ def scopes_for(cfg, m, project: str = "") -> set[str]:
     mine = member_projects(cfg, m)
     projects = ([project] if project in mine else []) if project else mine
     out = {f"agent:{m.id}", "company"}
-    out |= {f"room:{r}" for r in visible_rooms(cfg, m)}
+    if not project:   # on a project turn, general rooms (All hands, 1:1s) may discuss other clients: left out
+        out |= {f"room:{r}" for r in visible_rooms(cfg, m)}
     for p in projects:
         out |= {f"project:{p}", f"agentproj:{m.id}:{p}"}
     return out

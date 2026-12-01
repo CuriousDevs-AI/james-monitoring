@@ -292,3 +292,16 @@ def test_consolidation_respects_budget_changes_and_project_files(tmp_path, monke
         assert r["ok"] is False and "Omar note 0" in rt.ws.read("team/omar/memory.md")
     finally:
         app.close()
+
+
+def test_project_turn_leaves_out_general_rooms():
+    """On a project turn, All hands / 1:1s (which may mention other clients) aren't retrievable."""
+    from types import SimpleNamespace as N
+
+    from james_monitoring.memory_index import scopes_for
+    m = N(id="riya", monitor=False, assistant=False, projects=["shop", "blog"])
+    cfg = N(assistants=[], workers=[m], projects={"shop": None, "blog": None})
+    assert "room:team" in scopes_for(cfg, m) and "project:blog" in scopes_for(cfg, m)
+    on_shop = scopes_for(cfg, m, "shop")
+    assert "project:shop" in on_shop and "project:blog" not in on_shop
+    assert not any(s.startswith("room:") for s in on_shop)
