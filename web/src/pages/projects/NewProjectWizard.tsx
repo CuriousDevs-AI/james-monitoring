@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, ArrowRight, Check, Inbox, Send } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, Inbox, MessageSquareText, Send } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useBlocker } from 'react-router-dom'
 import { api } from '@/lib/api'
@@ -8,6 +8,7 @@ import { useUI } from '@/layout/ui-state'
 import { Avatar, Badge, Button, Card, CardHeader, cx, Dialog, ErrorNote, Field, Input, PageHeader, Spinner, Textarea } from '@/components/ui'
 import { errMsg, type ProjectDetail } from './shared'
 import { TeamStep } from './TeamStep'
+import { BriefInterview } from './wizard/BriefInterview'
 import { RepoStep, repoStepProblem, useGithubOwner, useGithubStatus } from './wizard/RepoStep'
 import {
   BRIEF_FIELDS, briefPayload, briefProblems, clearStored, emptyDraft, hasContent, loadStored, parseAskDetails, parseBriefDoc,
@@ -93,6 +94,7 @@ function Wizard({ initial, onExit, onSent }: { initial: WizardDraft; onExit: () 
   const [d, setD] = useState<WizardDraft>(initial)
   const [showErrors, setShowErrors] = useState(false)
   const [sendError, setSendError] = useState('')
+  const [helpOpen, setHelpOpen] = useState(false)
   const gh = useGithubStatus()
   const leaving = useRef(false)
   const top = useRef<HTMLDivElement>(null)
@@ -181,6 +183,11 @@ function Wizard({ initial, onExit, onSent }: { initial: WizardDraft; onExit: () 
 
       {d.step === 0 && (
         <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-3 border border-line bg-sunken/50 px-3.5 py-2.5">
+            <p className="min-w-0 flex-1 text-[13px] text-muted">Not sure what to write? James can interview you and suggest text for each field.</p>
+            <Button size="sm" icon={<MessageSquareText className="size-4" />} onClick={() => setHelpOpen(true)}>Help me write it</Button>
+          </div>
+          <BriefInterview open={helpOpen} onClose={() => setHelpOpen(false)} brief={d.brief} setBrief={setBrief} />
           <Field label="Project name *" error={showErrors && !d.brief.name.trim() ? 'Give the project a name.' : undefined}>
             <Input autoFocus value={d.brief.name} maxLength={120} onChange={e => setBrief('name', e.target.value)} placeholder="e.g. Beta landing page" />
           </Field>

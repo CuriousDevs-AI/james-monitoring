@@ -7,6 +7,7 @@ What Foundry agents can do beyond chat, tasks and files. Every tool is an *actio
 |---|---|---|---|
 | `web_search` | 🟢 | Top results (title, link, snippet). Agents must cite links they use. | Integrations → Web tools: Brave (`BRAVE_API_KEY`), Tavily (`TAVILY_API_KEY`) or your own SearXNG URL |
 | `fetch_url` | 🟢 | Reads a public web page as plain text (≤ 20k chars). | On by default; only globally routable addresses are reached (private, loopback, link-local, CGNAT `100.64/10`, reserved, documentation and multicast ranges are refused), on every hop of a redirect. Extra blocked sites in Integrations |
+| `research` | 🟢 | `{question, depth: quick\|thorough, urls?}` → searches, reads up to 3 pages (thorough: 8; ≤ 18k / 40k chars of page text in all; 90 s / 240 s), then the **research** model (else work, else default) writes claims that each cite a page it read — `[n]` plus the source list. Citations to pages that weren't fetched are dropped, and so is any claim left uncited. Runs inside the turn like `web_search`; the agent saves it with `write_file` if the task needs a report. Audited with the question and source count; tokens count toward the agent's daily budget | A search provider (as `web_search`); without one, only the `urls` the agent passes are read. `fetch_url` must be on |
 | `call_api` | 🟡 | Calls a platform's API with a Vault credential: `{entry, method, path, body}`. GET results go back to the agent inside its turn. Redirects are never followed: the agent gets the 3xx status and `Location` | Vault → an API key/token entry with an **API base URL** (https only) and how the key is sent (Bearer, a header, or a query parameter). Paths are relative to that base URL |
 | `deploy` | 🔴 | Deploys a folder of the project repo to Vercel or Netlify. The folder can't be the repo root and can't contain `.foundry`; the token is passed as `VERCEL_TOKEN` / `NETLIFY_AUTH_TOKEN` in the environment, never on the command line | The platform's CLI installed (`npm i -g vercel` / `npm i -g netlify-cli`) and a Vault token for it |
 | `browser_*` | 🟢/🟡/🔴 | Isolated browser per integration — see [BROWSER.md](BROWSER.md). | `browser.integrations` in config.yaml; you log in yourself once |
@@ -29,7 +30,7 @@ local network. Environment proxies are not used for agent fetches.
 
 ## Untrusted content in a turn
 
-Once a turn has read untrusted content (`web_search`, `fetch_url`, `call_api`, any browser step), these actions wait
+Once a turn has read untrusted content (`web_search`, `fetch_url`, `research`, `call_api`, any browser step), these actions wait
 for the owner in that turn whatever the policy says: `call_api` writes (non-GET), `deploy`, `message_agent`,
 `post_group`, `post_room`. `remember` is refused in that turn. The approval card says why it waits.
 

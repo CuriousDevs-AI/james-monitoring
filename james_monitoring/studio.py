@@ -86,7 +86,8 @@ SKILLS = {
     "code": {"label": "Code (branches and PRs)", "text": "Can run the coding agent on a project's repo — on a branch, "
                                                         "never main; the founder approves the merge."},
     "docs": {"label": "Documents and specs", "text": "Writes real documents into docs/ (specs, notes, plans)."},
-    "research": {"label": "Research", "text": "Researches with sources and writes findings down."},
+    "research": {"label": "Research", "text": "Researches with sources (the research action: cited answers from "
+                                              "pages it actually read) and writes findings down."},
     "writing": {"label": "Writing and copy", "text": "Writes clear copy: posts, emails, pages."},
     "planning": {"label": "Planning", "text": "Breaks goals into tasks with owners, dates and done-means."},
     "data": {"label": "Data analysis", "text": "Analyses data and writes down the method and the result."},

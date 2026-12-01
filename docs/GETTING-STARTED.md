@@ -20,6 +20,11 @@ Give each role a model: **Default** (chat), **Planner** (plans, team proposals, 
 **Reviewer** (QA — ideally a different model than the worker), **Researcher**. Press **Test** on each: a green badge
 only means "configured". Local models must pass a test before they can do tool-using work.
 
+The **Researcher** model runs the agents' `research` tool: it searches (Integrations → Web tools: Brave, Tavily or
+SearXNG — without one, agents can only research the pages they're given), reads up to 3 pages (8 when thorough) and
+returns an answer where every claim cites a page it actually read. With no Researcher model set it uses the Worker
+model, else the default. Research counts toward the agent's daily token budget.
+
 ## 3. Turn on the engine (Settings → Company → Autonomy)
 
 Pick an interval (e.g. 15 min) and working hours (or 24×7). Each tick: QA → manager → you reviews; empty boards are
@@ -38,6 +43,15 @@ refilled from the planner; idle teammates pick their next task. It respects each
    it for Freelancer.com). A daily cap stops spam.
 4. Client replied? Paste it → **Draft reply** → approve → send.
 5. **Mark won** → Foundry writes a brief, proposes a team and files a **project start** request in your Inbox.
+
+### Or start a project yourself (Projects → New project)
+
+The wizard walks you through **Brief → Repository → Team → Review & send**. Stuck on the brief? **Help me write it**
+opens a side chat where James (the manager's Planner model) asks one question at a time — a measurable outcome,
+deliverables with acceptance criteria, access and approvals, constraints, deadlines — and suggests text for each
+field. Every suggestion waits for **Accept**, **Edit** or **Skip**: nothing you typed is overwritten without your
+click, and nothing is saved on the server until you send the project for approval. Tick the consent box first: the
+Planner model reads the brief and your answers, and the chat uses James's daily token budget.
 
 ## 5. Deliver
 

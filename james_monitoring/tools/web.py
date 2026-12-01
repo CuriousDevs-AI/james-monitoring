@@ -24,8 +24,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-TOOL_ACTIONS = ["web_search", "fetch_url", "call_api", "deploy"]
-DEFAULT_LEVELS = {"web_search": "green", "fetch_url": "green", "call_api": "yellow", "deploy": "red"}
+TOOL_ACTIONS = ["web_search", "fetch_url", "research", "call_api", "deploy"]
+DEFAULT_LEVELS = {"web_search": "green", "fetch_url": "green", "research": "green", "call_api": "yellow",
+                  "deploy": "red"}
 SEARCH_PROVIDERS = ("none", "brave", "tavily", "searxng")
 SEARCH_KEY_ENV = {"brave": "BRAVE_API_KEY", "tavily": "TAVILY_API_KEY"}
 DEPLOY_TARGETS = ("vercel", "netlify")
@@ -73,6 +74,11 @@ def spec_for(settings: ToolSettings, has_api: bool) -> str:
         lines.append('- {"type":"web_search","query":"..."} → top results (title, url, snippet). Cite urls you use.')
     if settings.fetch:
         lines.append('- {"type":"fetch_url","url":"https://..."} → the page as plain text (public web only).')
+        lines.append('- {"type":"research","question":"...","depth":"quick|thorough"'
+                     + (',"urls":["optional pages to read"]' if settings.search_enabled else ',"urls":["https://..."]')
+                     + '} → reads ' + ("search results and " if settings.search_enabled else "the given ")
+                     + 'pages (quick 3 / thorough 8) and returns a cited answer: claims with [n] and the source '
+                     'list. Save it with write_file if the task needs a report.')
     if has_api:
         lines.append('- {"type":"call_api","entry":"<vault entry id>","method":"GET|POST|PUT|PATCH|DELETE",'
                      '"path":"/v1/...","body":{...}} → calls that platform\'s API with its stored credential '
@@ -231,6 +237,16 @@ def fetch_url(url: str, settings: ToolSettings) -> str:
 
 def web_search(query: str, settings: ToolSettings, secret_get, limit: int = 6) -> str:
     query = " ".join(str(query).split())[:300]
+    rows = search_rows(query, settings, secret_get, limit)
+    if not rows:
+        return f"No results for “{query}”."
+    return f"Results for “{query}”:\n" + "\n".join(
+        f"{i}. {t[:160]}\n   {u}\n   {s[:300]}" for i, (t, u, s) in enumerate(rows, 1))
+
+
+def search_rows(query: str, settings: ToolSettings, secret_get, limit: int = 6) -> list[tuple[str, str, str]]:
+    """(title, url, snippet) from the configured provider, tags stripped."""
+    query = " ".join(str(query).split())[:300]
     if not query:
         raise ToolError("empty search")
     p = settings.search_provider
@@ -265,12 +281,8 @@ def web_search(query: str, settings: ToolSettings, secret_get, limit: int = 6) -
         raise ToolError(f"search provider answered {e.code}") from None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
         raise ToolError(f"search failed: {getattr(e, 'reason', e)}") from None
-    rows = rows[:limit]
-    if not rows:
-        return f"No results for “{query}”."
-    return f"Results for “{query}”:\n" + "\n".join(
-        f"{i}. {re.sub(r'<[^>]+>', '', t)[:160]}\n   {u}\n   {re.sub(r'<[^>]+>', '', s)[:300]}"
-        for i, (t, u, s) in enumerate(rows, 1))
+    return [(re.sub(r"<[^>]+>", "", str(t or "")), str(u or ""), re.sub(r"<[^>]+>", "", str(s or "")))
+            for t, u, s in rows[:limit]]
 
 
 def api_request(entry: dict, secret: str, method: str, path: str, body=None, blocked: list[str] | None = None) -> str:

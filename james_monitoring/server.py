@@ -2760,6 +2760,14 @@ class App:
         return self.submit(propose_team(self.rt, clean_brief(b.get("brief") or {}), str(b.get("instructions") or "")),
                            timeout=300)
 
+    def project_interview(self, b: dict) -> dict:
+        """"Help me write it": one question from the planner plus suggested brief text. Nothing is saved."""
+        from .project_setup import interview
+        if b.get("consent") is not True:
+            raise ValueError("Confirm the planner model may read this brief.")
+        return self.submit(interview(self.rt, b.get("brief") or {}, b.get("history") or [],
+                                     str(b.get("message") or "")), timeout=180)
+
     @config_txn
     def project_draft(self, b: dict) -> dict:
         """Save a proposed project and ask the owner to approve its start. Nothing outward happens yet."""
@@ -3418,6 +3426,7 @@ GET_PERMS = {
 POST_PERMS = {
     "/api/project/resources": "admin",
     "/api/project/plan/generate": "admin", "/api/project/propose_team": "admin", "/api/project/draft": "admin",
+    "/api/project/interview": "admin",
     "/api/project/plan/accept": "admin",
     "/api/schedule/acknowledge": "owner",
     "/api/ask/reconcile": "owner",
@@ -3761,6 +3770,7 @@ def make_handler(app: App, key: str):
                 "/api/project/resources": lambda: app.project_resource_save(b, user),
                 "/api/project/plan/generate": lambda: app.project_plan_generate(b),
                 "/api/project/propose_team": lambda: app.project_propose_team(b),
+                "/api/project/interview": lambda: app.project_interview(b),
                 "/api/project/draft": lambda: app.project_draft(b),
                 "/api/project/plan/accept": lambda: app.project_plan_accept(b, user),
                 "/api/schedule/acknowledge": lambda: app.schedule_acknowledge(b, user),
