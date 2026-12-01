@@ -621,7 +621,20 @@ class Runtime:
         except Exception as err:
             self._audit("vault", member_id, "use refused", entry_id, {"project": project, "why": str(err)[:200]})
             raise
-        value = self.cfg.secret_store.get(self.vault.secret_name(entry_id))
+        if e.get("oauth"):
+            # A connected account (e.g. "Connect Google"): the access token comes from the system-managed token
+            # entry, refreshed first when it has expired.
+            from .tools import oauth
+            try:
+                value = oauth.access_token(self.cfg.secret_store, self.vault, str(e["oauth"]),
+                                           self.cfg.tools.blocked_hosts)
+            except oauth.OAuthError as err:
+                self._audit("vault", member_id, "use failed: oauth", entry_id, {"project": project,
+                                                                                 "why": str(err)[:200]})
+                from .vault import VaultError
+                raise VaultError(str(err)) from None
+        else:
+            value = self.cfg.secret_store.get(self.vault.secret_name(entry_id))
         if not value and e["kind"] != "browser_session":
             self._audit("vault", member_id, "use failed: no value stored", entry_id, {"project": project})
             from .vault import VaultError
@@ -724,6 +737,44 @@ class Runtime:
                 bm.setdefault(day, {})
                 bm[day][model] = int(bm[day].get(model, 0)) + tokens
         return int(self.ws.update_state(fn)["usage"][day][member_id])
+
+    # -- per-tool daily caps (tools.caps, team[].tool_caps) --------------------------------------
+    def tool_uses_today(self, member_id: str) -> dict[str, int]:
+        day = today(self.cfg.timezone).isoformat()
+        return {k: int(v) for k, v in
+                ((self.ws.state().get("tool_uses") or {}).get(day, {}).get(member_id) or {}).items()}
+
+    def _tool_cap_error(self, m: Member, tool: str, cap: int) -> ToolError:
+        where = f"team.{m.id}.tool_caps.{tool}" if tool in (m.tool_caps or {}) else f"tools.caps.{tool}"
+        what = ("browser steps" if tool == "browser_steps"
+                else f"{tool.replace('_', ' ')} use{'s' if cap != 1 else ''}")
+        return ToolError(f"{m.name} has used today's cap of {cap} {what} ({where}) — "
+                         f"no more until tomorrow, unless {self.cfg.owner_name} raises it in Integrations → Web tools")
+
+    def _spend_tool(self, m: Member, tool: str, peek: bool = False) -> None:
+        """Count one use of a capped tool for today (per agent), refusing once the cap is reached. `peek` only
+        checks. The check and the count are one state update, so two turns can't both take the last use."""
+        cap = self.cfg.tool_caps(m).get(tool, 0)
+        day = today(self.cfg.timezone).isoformat()
+        if peek:
+            if cap and self.tool_uses_today(m.id).get(tool, 0) >= cap:
+                self._audit("agent", m.id, "tool cap reached", tool, f"{cap}/day")
+                raise self._tool_cap_error(m, tool, cap)
+            return
+
+        def fn(s):
+            u = s.setdefault("tool_uses", {})
+            for k in sorted(u)[:-31]:
+                del u[k]
+            mine = u.setdefault(day, {}).setdefault(m.id, {})
+            if cap and int(mine.get(tool, 0)) >= cap:
+                raise self._tool_cap_error(m, tool, cap)
+            mine[tool] = int(mine.get(tool, 0)) + 1
+        try:
+            self.ws.update_state(fn)
+        except ToolError:
+            self._audit("agent", m.id, "tool cap reached", tool, f"{cap}/day")
+            raise
 
     def _heartbeat(self, member_id: str, error: str = "", project: str = "", purpose: str = "") -> None:
         """Last contact per person; `fails` counts consecutive model failures (one timeout isn't an incident)."""
@@ -1754,6 +1805,10 @@ class Runtime:
         self._check_tool_grant(m, a, ev)
         if self.paused(m.id) or (pid and self.project_paused(pid)):
             raise ToolError("paused — no tool use until resumed")
+        if t in ("call_api", "deploy"):
+            self._spend_tool(m, t, peek=True)          # counted once the credential is in hand (below)
+        else:
+            self._spend_tool(m, t)
         if t in UNTRUSTED_SOURCES:
             ev.meta["tainted"] = t          # outside text is about to enter this turn's context
         if t == "web_search":
@@ -1775,6 +1830,7 @@ class Runtime:
                 secret = self.vault_use(m.id, pid, eid, f"{method} {a.get('path', '')}", write=write)
             except NeedsApproval as e:
                 return self._vault_wait(e, ev, a)
+            self._spend_tool(m, "call_api")
             body = a.get("body")
             if isinstance(body, str):
                 try:
@@ -1794,13 +1850,18 @@ class Runtime:
             if not p or not p.repo:
                 raise ToolError("deploy needs a project with a repo")
             from .vault import NeedsApproval
-            try:
-                token = self.vault_use(m.id, pid, eid, f"deploy to {a.get('target')}", write=True)
-            except NeedsApproval as e:
-                return self._vault_wait(e, ev, a)
+            target = str(a.get("target") or "")
+            token = ""
+            if eid or target != "github-pages":        # GitHub Pages can use the owner's gh login instead
+                try:
+                    token = self.vault_use(m.id, pid, eid, f"deploy to {target}", write=True)
+                except NeedsApproval as e:
+                    return self._vault_wait(e, ev, a)
+            self._spend_tool(m, "deploy")
             from pathlib import Path as _P
-            out = await _a.to_thread(webtools.run_deploy, str(a.get("target") or ""), _P(p.repo).expanduser(),
-                                     str(a.get("dir") or "."), token, str(a.get("site") or ""))
+            out = await _a.to_thread(webtools.run_deploy, target, _P(p.repo).expanduser(),
+                                     str(a.get("dir") or "."), token, str(a.get("site") or ""),
+                                     str(a.get("repo") or ""))
             self._audit("agent", m.id, "deploy", pid, out[:300])
             return out
         raise ToolError(f"unknown tool {t}")
@@ -1891,6 +1952,7 @@ class Runtime:
             here = self.browser.current_url(self.browser.integration(str(a.get("integration") or "")).name)
             if here != a["page_url"]:
                 raise BrowserError("the page changed since this was approved; nothing was done")
+        self._spend_tool(m, "browser_steps")
         if a["type"] in UNTRUSTED_SOURCES:
             ev.meta["tainted"] = a["type"]  # page text/titles are about to enter this turn's context
         integ = str(a.get("integration") or "")

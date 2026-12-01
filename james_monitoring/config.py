@@ -37,6 +37,7 @@ class Member:
     department: str = ""           # department id (optional)
     assistant: bool = False        # the founder's personal assistant: private 1:1, personal tasks, reminders
     tools: list[str] | None = None  # outside tools granted (AGENT_TOOLS); None = all the company enabled, [] = none
+    tool_caps: dict[str, int] = field(default_factory=dict)   # per-day tool caps overriding tools.caps (0 = no cap)
     secret_store: SecretStore | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -344,6 +345,11 @@ class Config:
         grant = self.tool_grant(member, project)
         return grant is None or tool in grant
 
+    def tool_caps(self, member: Member) -> dict[str, int]:
+        """Uses per day of each capped tool for this person: tools.caps, then their own tool_caps (0 lifts a cap)."""
+        caps = {**self.tools.caps, **(member.tool_caps or {})}
+        return {k: v for k, v in caps.items() if v}
+
     def llm_for(self, member: Member, project: str = "", purpose: str = "") -> "LLMConfig":
         """The model for this person — on a project: their project model → the project's → theirs → the company's."""
         p = self.projects.get(project) if project else None
@@ -457,6 +463,14 @@ def _tools(raw: Any) -> ToolSettings:
         raise ConfigError(f"config: {e}") from None
 
 
+def _member_caps(raw: Any, where: str) -> dict[str, int]:
+    from .tools.web import parse_caps
+    try:
+        return parse_caps(raw, where, keep_zero=True)
+    except (ValueError, TypeError) as e:
+        raise ConfigError(f"config: {e}") from None
+
+
 def _levels(d: Any, where: str) -> dict[str, str]:
     out = {}
     for k, v in (d or {}).items():
@@ -554,6 +568,7 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
             department=str(t.get("department") or ""),
             assistant=bool(t.get("assistant", False)),
             tools=parse_tool_grant(t.get("tools"), f"team.{mid}.tools"),
+            tool_caps=_member_caps(t.get("tool_caps"), f"team.{mid}.tool_caps"),
         ))
     if sum(1 for m in team if m.monitor) > 1:
         raise ConfigError("config: only one member can have `monitor: true`")

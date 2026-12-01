@@ -2015,7 +2015,7 @@ class App:
 
     # -- web tools ----------------------------------------------------------------------------
     def tools_state(self) -> dict:
-        from .tools.web import DEPLOY_TARGETS, SEARCH_KEY_ENV, SEARCH_PROVIDERS
+        from .tools.web import CAP_KEYS, DEPLOY_TARGETS, SEARCH_KEY_ENV, SEARCH_PROVIDERS
         import shutil as _sh
         t = self.rt.cfg.tools
         store = store_for(self.base)
@@ -2023,7 +2023,11 @@ class App:
                            "providers": list(SEARCH_PROVIDERS),
                            "keys": {p: {"env": env, "status": store.status(env)} for p, env in SEARCH_KEY_ENV.items()}},
                 "fetch": t.fetch, "deploy": t.deploy, "blocked_hosts": t.blocked_hosts,
-                "deploy_clis": {d: bool(_sh.which(d)) for d in DEPLOY_TARGETS},
+                "deploy_clis": {d: bool(_sh.which("git" if d == "github-pages" else d)) for d in DEPLOY_TARGETS},
+                "gh": bool(_sh.which("gh")),
+                "caps": dict(t.caps), "cap_keys": list(CAP_KEYS),
+                "usage_today": {m.id: self.rt.tool_uses_today(m.id) for m in self.rt.cfg.workers},
+                "member_caps": {m.id: dict(m.tool_caps) for m in self.rt.cfg.workers if m.tool_caps},
                 "api_entries": [{"id": e["id"], "platform": e["platform"], "base_url": e.get("base_url", "")}
                                 for e in self.rt.vault.entries() if e.get("base_url")]}
 
@@ -2043,7 +2047,13 @@ class App:
                 new[k] = bool(b[k])
         if "blocked_hosts" in b:
             new["blocked_hosts"] = [str(h).strip().lower() for h in b["blocked_hosts"] or [] if str(h).strip()][:100]
-        parse_settings(new)                                     # validate before writing
+        if "caps" in b:                                         # {tool: uses per agent per day}; 0/empty = no cap
+            caps = b["caps"] if isinstance(b["caps"], dict) else None
+            if caps is None:
+                raise ValueError("caps must map tools to uses per day")
+            new["caps"] = {k: (0 if v in (None, "") else v) for k, v in caps.items()}
+            new["caps"] = {k: int(v) for k, v in parse_settings({"caps": new["caps"]}).caps.items()}
+        parse_settings(new)                                   # validate before writing
         raw["tools"] = new
         self.save_raw(raw)
         self.load()
@@ -2058,6 +2068,7 @@ class App:
             rows.append({**{k: v for k, v in e.items() if k not in ("approved", "once")},
                          "approved": list(e.get("approved", [])),
                          "secret": "not needed" if e["kind"] == "browser_session"
+                         else "connected account" if e.get("oauth")
                          else store.status(self.rt.vault.secret_name(e["id"]))})
         return {"entries": rows, "kinds": KIND_TEXT, "modes": list(MODES), "approvals": list(APPROVALS),
                 "backend": store.backend}
@@ -2076,6 +2087,9 @@ class App:
                 e = v.get(str(b.get("id") or ""))
                 if e["kind"] == "browser_session":
                     raise VaultError("A browser session has no secret — log in through its isolated browser.")
+                if e.get("managed"):
+                    raise VaultError(f"{e['platform']} is managed by Connect Google — reconnect it in Integrations "
+                                     "→ Web tools instead of pasting a value.")
                 if not str(b.get("secret") or "").strip():
                     raise VaultError("Paste the new value.")
                 save_secrets(self.base, {v.secret_name(e["id"]): str(b["secret"])})
@@ -2093,6 +2107,62 @@ class App:
         except VaultError as err:
             raise ValueError(str(err)) from None
         raise ValueError("Unknown vault action.")
+
+    # -- Connect Google (owner) ------------------------------------------------------------------
+    def google_oauth_state(self) -> dict:
+        from .tools import oauth
+        st = oauth.status(store_for(self.base), self.rt.vault)
+        return {**st, "apis_available": {k: {"label": v["label"], "base_url": v["base_url"],
+                                             "read": v["read"], "write": v["write"]} for k, v in oauth.APIS.items()},
+                "client_id_env": oauth.CLIENT_ID_ENV, "client_secret_env": oauth.CLIENT_SECRET_ENV,
+                "callback_path": oauth.CALLBACK_PATH, "verified_live": False}
+
+    def google_oauth_post(self, b: dict, host: str = "", by: str = "") -> dict:
+        """client: store the Desktop-app client id/secret · start: a consent URL for a new tab of the founder's own
+        browser · disconnect: revoke at Google and remove the token and its entries."""
+        from .tools import oauth
+        store = store_for(self.base)
+        action = str(b.get("action") or "")
+        try:
+            if action == "client":
+                cid, sec = str(b.get("client_id") or "").strip(), str(b.get("client_secret") or "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9._-]{8,200}", cid):
+                    raise oauth.OAuthError("Paste the client id (…apps.googleusercontent.com).")
+                if not re.fullmatch(r"[A-Za-z0-9._~-]{8,200}", sec):
+                    raise oauth.OAuthError("Paste the client secret.")
+                save_secrets(self.base, {oauth.CLIENT_ID_ENV: cid, oauth.CLIENT_SECRET_ENV: sec})
+                return self.google_oauth_state()
+            if action == "start":
+                projects = [str(p) for p in b.get("projects") or []]
+                if bad := [p for p in projects if p not in self.rt.cfg.projects]:
+                    raise oauth.OAuthError(f"No project {', '.join(bad)}.")
+                out = oauth.start(store, [str(a) for a in b.get("apis") or []], bool(b.get("write")), projects,
+                                  oauth.loopback_redirect(host), by=by)
+                return {"url": out["url"], "expires_in": out["expires_in"], "scopes": out["scopes"]}
+            if action == "disconnect":
+                out = oauth.disconnect(store, self.rt.vault, self.rt.cfg.tools.blocked_hosts)
+                self.rt._audit("vault", by or "owner", "google disconnected", oauth.TOKEN_ENTRY,
+                               {"revoked": out["revoked"], "removed": out["removed"]})
+                return {**out, "state": self.google_oauth_state()}
+        except oauth.OAuthError as err:
+            raise ValueError(str(err)) from None
+        raise ValueError("Unknown action (client, start or disconnect).")
+
+    def google_oauth_callback(self, q: dict) -> tuple[int, str]:
+        """GET /oauth/google/callback — reached by the founder's browser coming back from Google. Needs no console
+        key: only a state this process issued in the last 10 minutes (single use) is accepted, and the code is
+        only useful with the PKCE verifier kept here."""
+        from .tools import oauth
+        try:
+            out = oauth.finish(store_for(self.base), self.rt.vault, q.get("state", ""), q.get("code", ""),
+                               q.get("error", ""), self.rt.cfg.tools.blocked_hosts)
+        except oauth.OAuthError as err:
+            self.rt._audit("vault", "owner", "google connect failed", oauth.TOKEN_ENTRY, str(err)[:200])
+            return 400, f"Google wasn't connected: {err}"
+        self.rt._audit("vault", "owner", "google connected", oauth.TOKEN_ENTRY,
+                       {"apis": out["apis"], "write": out["write"], "projects": out["projects"]})
+        return 200, ("Google is connected (" + ", ".join(oauth.APIS[a]["label"] for a in out["apis"])
+                     + "). You can close this tab and go back to Foundry.")
 
     def secrets_status(self) -> dict:
         store = store_for(self.base)
@@ -2279,7 +2349,8 @@ class App:
         avail = self.tools_available()
         grant = None if m.tools is None else list(m.tools)
         eff = [] if m.assistant else [t for t in AGENT_TOOLS if avail[t] and (grant is None or t in grant)]
-        return {"tools": grant, "tools_effective": eff, "tools_available": avail, "tool_names": list(AGENT_TOOLS)}
+        return {"tools": grant, "tools_effective": eff, "tools_available": avail, "tool_names": list(AGENT_TOOLS),
+                "tool_caps": self.rt.cfg.tool_caps(m), "tool_uses_today": self.rt.tool_uses_today(m.id)}
 
     # -- search, audit, memory ----------------------------------------------------------------
     def search(self, q: str, user: dict | None = None) -> dict:
@@ -3549,6 +3620,7 @@ GET_PERMS = {
     "/api/schedule/runs": "owner",
     "/api/executions": "owner",
     "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin", "/api/opportunities": "admin",
+    "/api/oauth/google": "owner",
     "/api/money": "owner", "/api/money/invoice": "owner",
     "/api/state": "any", "/api/dashboard": "read", "/api/live": "read", "/api/project/live": "read", "/api/tasks": "read", "/api/task": "read", "/api/asks": "read",
     "/api/chat": "read", "/api/rooms": "read", "/api/pulse": "read", "/api/thread": "read", "/api/member": "read",
@@ -3571,6 +3643,7 @@ POST_PERMS = {
     "/api/schedule/acknowledge": "owner",
     "/api/ask/reconcile": "owner",
     "/api/secrets": "owner", "/api/vault": "owner", "/api/tools": "admin", "/api/opportunities": "admin",
+    "/api/oauth/google": "owner",
     "/api/money": "owner",
     "/api/chat": "chat", "/api/tasks": "task", "/api/task": "task", "/api/ask": "approve", "/api/project/settings": "admin",
     "/api/project/pause": "admin",
@@ -3600,7 +3673,7 @@ NO_AUDIT = {"/api/chat", "/api/ask", "/api/ask/reconcile", "/api/token", "/api/l
             "/api/telegram/detect", "/api/slack/detect",
             "/api/alerts"}                      # acks/snoozes are audited by alerts.act with their own labels
 AUDIT_LABEL = {"/api/money": "money", "/api/tasks": "create task", "/api/task": "task", "/api/projects": "save project",
-               "/api/secrets": "save credential", "/api/vault": "vault",
+               "/api/secrets": "save credential", "/api/vault": "vault", "/api/oauth/google": "connect google",
                "/api/project/members": "project team", "/api/project/settings": "project settings",
                "/api/project/pause": "pause/resume project", "/api/member": "edit profile", "/api/decisions": "edit decisions",
                "/api/settings": "change settings", "/api/add": "add person", "/api/remove": "remove person",
@@ -3705,6 +3778,16 @@ def make_handler(app: App, key: str):
             static = _static_file(web, path)
             if static:
                 return self._send(200, static[0], static[1])
+            if path == "/oauth/google/callback":        # the founder's browser back from Google: state-checked
+                import html as _html
+                if not app.ready:
+                    return self._send(409, b"Foundry isn't set up yet.", "text/plain; charset=utf-8")
+                code, text = app.google_oauth_callback(self._q())
+                body = ("<!doctype html><meta charset=utf-8><title>Foundry - Google</title>"
+                        "<body style='font:15px system-ui;margin:3rem'><p>" + _html.escape(text)
+                        + "</p><p><a href='/'>Back to Foundry</a></p>")
+                return self._send(code, body.encode(), "text/html; charset=utf-8",
+                                  {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
             user = self._user()
             if not user:
                 return self._json(403, {"error": "forbidden"})
@@ -3758,6 +3841,7 @@ def make_handler(app: App, key: str):
                     "/api/secrets": lambda: app.secrets_status(),
                     "/api/vault": lambda: app.vault_state(),
                     "/api/tools": lambda: app.tools_state(),
+                    "/api/oauth/google": lambda: app.google_oauth_state(),
                     "/api/opportunities": lambda: app.opportunities_state(),
                     "/api/money": lambda: app.money_state(all_rows=q.get("all") == "1"),
                     "/api/dashboard": lambda: app.dashboard(user),
@@ -3845,6 +3929,8 @@ def make_handler(app: App, key: str):
                         target = str(b.get("id") or (out.get("id") if isinstance(out, dict) else "") or "")
                     detail = {"action": b.get("action", ""), "id": target} if path == "/api/money" else \
                         {"name": b.get("name", "")} if path == "/api/secrets" else \
+                        {"action": b.get("action", ""), "apis": b.get("apis"), "projects": b.get("projects")} \
+                        if path == "/api/oauth/google" else \
                         {k: v for k, v in b.items() if k != "secret"} if path == "/api/vault" else (
                         {k: b.get(k) for k in ("id", "resource_id", "plan_id", "draft_id")}
                         if path.startswith(("/api/project/resources", "/api/project/plan/")) else b)
@@ -3870,6 +3956,8 @@ def make_handler(app: App, key: str):
                 return app.vault_post(b)
             if path == "/api/tools":
                 return app.tools_save(b)
+            if path == "/api/oauth/google":
+                return app.google_oauth_post(b, self.headers.get("Host", ""), by=user.get("name", ""))
             if path == "/api/opportunities":
                 return app.opportunities_post(b, user)
             if path == "/api/money":

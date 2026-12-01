@@ -124,6 +124,25 @@ class Vault:
             self._write(data)
             return dict(e)
 
+    def put_managed(self, eid: str, fields: dict) -> dict:
+        """Create or replace an entry that Foundry manages itself (e.g. the Connect Google entries) — not through
+        the owner's form. Approvals given so far survive only while the access and the approval rule are the same
+        and the project/agent scope still covers them."""
+        with self._lock, path_lock(self.path):
+            data = self._read()
+            e = data["entries"].get(eid) or {"id": eid, "created": int(time.time()), "uses": 0, "last_used": 0,
+                                             "approved": []}
+            if e.get("mode", fields.get("mode")) != fields.get("mode") or \
+                    e.get("approval", fields.get("approval")) != fields.get("approval"):
+                e["approved"], e["once"] = [], []
+            projects, agents = list(fields.get("projects") or []), list(fields.get("agents") or [])
+            e["approved"] = [g for g in e.get("approved", [])
+                             if g.split(":")[0] in projects and (not agents or g.split(":")[1] in agents)]
+            e.update(fields, id=eid, updated=int(time.time()))
+            data["entries"][eid] = e
+            self._write(data)
+            return dict(e)
+
     def remove(self, eid: str) -> dict:
         with self._lock, path_lock(self.path):
             data = self._read()
@@ -180,7 +199,9 @@ class Vault:
         Foundry's own code paths; agent actions can't use a system entry."""
         e = self.get(eid)
         if e.get("system") and not system:
-            raise VaultError(f"{e['platform']} is reserved for Foundry itself (Opportunities) — teammates can't "
+            what = {"opportunities": "Opportunities", "google_oauth": "the Google connection"}.get(
+                str(e.get("system")), "Opportunities")
+            raise VaultError(f"{e['platform']} is reserved for Foundry itself ({what}) — teammates can't "
                              "use it.")
         if not self.allowed(e, member, project):
             raise VaultError(f"{e['platform']} isn't available to {member} on {project or 'this work'}.")

@@ -1,7 +1,7 @@
 // Integrations (admin): Channels (Telegram, Slack, where conversations live), GitHub, Web tools, and what's coming next.
 // The channel fields are part of the shared settings draft (POST /api/settings), so this page has its own Save bar
 // built on the same draft helpers as Settings.
-import { FileSpreadsheet, Lock, MonitorSmartphone, Rocket } from 'lucide-react'
+import { Lock, MonitorSmartphone } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useSession } from '@/lib/session'
@@ -69,16 +69,10 @@ function ComingNext() {
     <div className="space-y-4">
       <p className="text-[13px] text-muted">
         These are planned and <b className="text-ink">not available yet</b>. Nothing on this tab connects anything. Web search, reading
-        pages, platform APIs, Vercel/Netlify deploys and the isolated browser are on the <b className="text-ink">Web tools</b> tab.
+        pages and files, platform APIs, Connect Google, deploys (Vercel, Netlify, GitHub Pages), daily caps and the isolated browser are on the
+        {' '}<b className="text-ink">Web tools</b> tab.
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
-        <Soon icon={<FileSpreadsheet />} title="Sign in with Google">
-          A one-click Google sign-in for Sheets and Docs. Today they work through a Google access token you get yourself and store in
-          the Vault with an API base URL (see Web tools → Platform APIs).
-        </Soon>
-        <Soon icon={<Rocket />} title="GitHub Pages deploys">
-          Publishing to GitHub Pages. Vercel and Netlify deploys already work (Web tools → Deploy).
-        </Soon>
         <Soon icon={<MonitorSmartphone />} title="Watch the isolated browser live">
           A live view of what an agent's browser is doing. Today every step is recorded with a screenshot.
         </Soon>

@@ -18,6 +18,7 @@ interface MemberDetail {
   llm: { own: boolean; provider: string; model: string; allow_free: boolean }; permissions: Record<string, string>
   department: string; assistant: boolean; skill_files: string[]; tasks: MemberTask[]; log: string; live?: Live
   tools?: string[] | null; tools_effective?: string[]; tools_available?: Record<string, boolean>
+  tool_caps?: Record<string, number>; tool_uses_today?: Record<string, number>
 }
 interface MemberStatus { ok: boolean; username?: string; in_group?: boolean; manager?: boolean; reads_groups?: boolean; error?: string }
 interface MemoryEntry { id: string; text: string; pinned: boolean; date?: string }
@@ -281,6 +282,7 @@ function ToolGrants({ m, ro }: { m: MemberDetail; ro: boolean }) {
         ))}
       </div>
       <p className="text-xs text-muted">Can use now: {(m.tools_effective ?? []).map(t => TOOL_TXT[t] ?? t).join(', ') || 'no outside tools'}</p>
+      <ToolUsage caps={m.tool_caps ?? {}} uses={m.tool_uses_today ?? {}} />
       {!ro && (
         <div className="flex justify-end">
           <Button size="sm" variant="primary" icon={<Check className="size-3.5" />} disabled={!dirty} loading={save.isPending} onClick={() => save.mutate()}>Save tools</Button>
@@ -426,4 +428,13 @@ function TelegramStatus({ id }: { id: string }) {
     <Badge tone={s.in_group ? 'ok' : 'bad'} dot>{s.in_group ? 'In the group' : 'Not in the group'}</Badge>
     {s.manager && <Badge tone={s.reads_groups ? 'ok' : 'warn'}>{s.reads_groups ? 'Reads the group' : 'Privacy on — send /setprivacy → Disable to @BotFather'}</Badge>}
   </>
+}
+
+/** Today's tool uses against the daily caps (Integrations → Web tools → Daily caps). */
+function ToolUsage({ caps, uses }: { caps: Record<string, number>; uses: Record<string, number> }) {
+  const keys = Array.from(new Set([...Object.keys(caps), ...Object.keys(uses)])).sort()
+  if (!keys.length) return <p className="text-xs text-muted">No tool uses today. No daily caps set.</p>
+  return (
+    <p className="text-xs text-muted">Today: {keys.map(k => `${k.replace(/_/g, ' ')} ${uses[k] ?? 0}${caps[k] ? ` / ${caps[k]}` : ''}`).join(' · ')}</p>
+  )
 }
