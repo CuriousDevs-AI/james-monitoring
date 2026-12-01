@@ -36,6 +36,8 @@ class Member:
     permissions: dict[str, str] = field(default_factory=dict)   # per-person overrides of Config.permissions
     department: str = ""           # department id (optional)
     assistant: bool = False        # the founder's personal assistant: private 1:1, personal tasks, reminders
+    tools: list[str] | None = None  # outside tools granted (AGENT_TOOLS); None = all the company enabled, [] = none
+    tool_caps: dict[str, int] = field(default_factory=dict)   # per-day tool caps overriding tools.caps (0 = no cap)
     secret_store: SecretStore | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -59,6 +61,34 @@ class Department:
 
 USER_ROLES = ("admin", "member", "viewer")
 
+# Outside tools an agent can be granted (least privilege, docs/TOOLS.md). `browser` covers every browser_* action.
+AGENT_TOOLS = ("web_search", "fetch_url", "call_api", "deploy", "browser")
+
+
+def tool_of(action: str) -> str:
+    """The grantable tool an action uses ("" for actions that aren't outside tools)."""
+    if action.startswith("browser_"):
+        return "browser"
+    if action == "research":            # research reads pages: it needs the fetch grant (search only if granted)
+        return "fetch_url"
+    return action if action in AGENT_TOOLS else ""
+
+
+def parse_tool_grant(v, where: str) -> list[str] | None:
+    """A tools grant: missing/None → None (everything the company enabled); a list → exactly those tools."""
+    if v is None:
+        return None
+    if not isinstance(v, (list, tuple)):
+        raise ConfigError(f"config: {where} must be a list of tools ({', '.join(AGENT_TOOLS)})")
+    out: list[str] = []
+    for t in v:
+        t = str(t).strip()
+        if t not in AGENT_TOOLS:
+            raise ConfigError(f"config: {where}: unknown tool `{t}` (tools: {', '.join(AGENT_TOOLS)})")
+        if t not in out:
+            out.append(t)
+    return out
+
 
 @dataclass
 class User:
@@ -76,6 +106,7 @@ class ProjectAgent:
     llm: "LLMConfig | None" = None
     permissions: dict[str, str] = field(default_factory=dict)
     instructions: str = ""         # extra instructions for this person on this project
+    tools: list[str] | None = None  # this person's outside tools on this project (None = their own grant)
 
 
 @dataclass
@@ -94,6 +125,9 @@ class Project:
     permissions: dict[str, str] = field(default_factory=dict)   # the project's rules (override person and company)
     instructions: str = ""         # read by everyone working on this project
     agents: dict[str, ProjectAgent] = field(default_factory=dict)   # per person on this project
+    auto_tasks: bool = False       # the planner's drafts become tasks without a per-task review (approved starts)
+    draft_members: list[str] = field(default_factory=list)   # proposed only: who would join (nobody is on it yet)
+    draft_lead: str = ""           # proposed only: the lead-to-be (an existing member)
 
 
 @dataclass
@@ -241,6 +275,11 @@ class Config:
     secret_store: SecretStore | None = field(default=None, repr=False, compare=False)
     browser: BrowserSettings = field(default_factory=BrowserSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
+    opportunities: "Any" = None     # opportunities.Profile (what the founder sells, where to hunt)
+    flow_minutes: int = 0          # the autonomy engine's tick (0 = off): reviews, replenish, keep people working
+    working_hours: str = ""        # "" / "24x7" = always, or "Mon-Sat 09:00-21:00"
+    max_parallel: int = 3          # people working at once in a work session (monitor.max_parallel)
+    alerts: "Any" = None           # alerts.AlertSettings (which alerts, thresholds, channels, digest)
 
     @property
     def assistants(self) -> list[Member]:
@@ -286,11 +325,30 @@ class Config:
 
     def permission(self, member: Member, action: str, project: str = "") -> str:
         """green | yellow | red for this person and action — the most specific setting wins:
-        this person on this project → the project → the person → the company."""
+        this person on this project → the project → the person → the company. An action nobody configured is red
+        (it waits for the owner); never-gated actions (runtime NO_GATE) don't ask this at all."""
         p = self.projects.get(project) if project else None
         pa = p.agents.get(member.id) if p else None
         return ((pa.permissions.get(action) if pa else None) or (p.permissions.get(action) if p else None)
-                or member.permissions.get(action) or self.permissions.get(action) or "green")
+                or member.permissions.get(action) or self.permissions.get(action) or "red")
+
+    def tool_grant(self, member: Member, project: str = "") -> list[str] | None:
+        """The outside tools this person may use (on this project): their project grant → their own → None (all
+        the company enabled)."""
+        p = self.projects.get(project) if project else None
+        pa = p.agents.get(member.id) if p else None
+        if pa is not None and pa.tools is not None:
+            return list(pa.tools)
+        return None if member.tools is None else list(member.tools)
+
+    def tool_granted(self, member: Member, tool: str, project: str = "") -> bool:
+        grant = self.tool_grant(member, project)
+        return grant is None or tool in grant
+
+    def tool_caps(self, member: Member) -> dict[str, int]:
+        """Uses per day of each capped tool for this person: tools.caps, then their own tool_caps (0 lifts a cap)."""
+        caps = {**self.tools.caps, **(member.tool_caps or {})}
+        return {k: v for k, v in caps.items() if v}
 
     def llm_for(self, member: Member, project: str = "", purpose: str = "") -> "LLMConfig":
         """The model for this person — on a project: their project model → the project's → theirs → the company's."""
@@ -365,9 +423,50 @@ def _browser(raw: Any) -> BrowserSettings:
         raise ConfigError(f"config: {e}") from None
 
 
+def _flow_minutes(v: Any) -> int:
+    try:
+        n = int(v or 0)
+    except (TypeError, ValueError):
+        raise ConfigError("monitor.flow_minutes must be a number of minutes") from None
+    return 0 if n <= 0 else max(5, min(n, 24 * 60))
+
+
+def _working_hours(v: Any) -> str:
+    from .engine import parse_working_hours
+    try:
+        parse_working_hours(str(v or ""))
+    except ValueError as e:
+        raise ConfigError(f"monitor.working_hours: {e}") from None
+    return " ".join(str(v or "").split())
+
+
+def _opportunities(raw: Any):
+    from .opportunities import parse_profile
+    try:
+        return parse_profile(raw)
+    except (ValueError, TypeError) as e:
+        raise ConfigError(f"config: {e}") from None
+
+
+def _alerts(raw: Any):
+    from .alerts import parse_alert_settings
+    try:
+        return parse_alert_settings(raw)
+    except (ValueError, TypeError) as e:
+        raise ConfigError(f"config: {e}") from None
+
+
 def _tools(raw: Any) -> ToolSettings:
     try:
         return parse_tools(raw)
+    except (ValueError, TypeError) as e:
+        raise ConfigError(f"config: {e}") from None
+
+
+def _member_caps(raw: Any, where: str) -> dict[str, int]:
+    from .tools.web import parse_caps
+    try:
+        return parse_caps(raw, where, keep_zero=True)
     except (ValueError, TypeError) as e:
         raise ConfigError(f"config: {e}") from None
 
@@ -468,6 +567,8 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
             permissions=_levels(t.get("permissions"), f"team.{mid}.permissions"),
             department=str(t.get("department") or ""),
             assistant=bool(t.get("assistant", False)),
+            tools=parse_tool_grant(t.get("tools"), f"team.{mid}.tools"),
+            tool_caps=_member_caps(t.get("tool_caps"), f"team.{mid}.tool_caps"),
         ))
     if sum(1 for m in team if m.monitor) > 1:
         raise ConfigError("config: only one member can have `monitor: true`")
@@ -483,7 +584,8 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
                 raise ConfigError(f"config: projects.{pid}.agents.{aid} is not on the team")
             agents[str(aid)] = ProjectAgent(role=str(a.get("role") or ""), llm=llm_or_none(a.get("llm")),
                                             permissions=_levels(a.get("permissions"), f"projects.{pid}.agents.{aid}.permissions"),
-                                            instructions=str(a.get("instructions") or ""))
+                                            instructions=str(a.get("instructions") or ""),
+                                            tools=parse_tool_grant(a.get("tools"), f"projects.{pid}.agents.{aid}.tools"))
         projects[str(pid)] = Project(id=str(pid), repo=str(p.get("repo") or ""),
                                      main_branch=str(p.get("main_branch") or "main"),
                                      push=bool(p.get("push", False)), name=str(p.get("name") or pid),
@@ -493,7 +595,10 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
                                      channel=str(p.get("channel") or "").lower(),
                                      llm=llm_or_none(p.get("llm")),
                                      permissions=_levels(p.get("permissions"), f"projects.{pid}.permissions"),
-                                     instructions=str(p.get("instructions") or ""), agents=agents)
+                                     instructions=str(p.get("instructions") or ""), agents=agents,
+                                     auto_tasks=p.get("auto_tasks") is True,
+                                     draft_members=[str(x) for x in (p.get("draft_members") or [])],
+                                     draft_lead=str(p.get("draft_lead") or ""))
 
     sl = raw.get("slack") or {}
     slack = SlackConfig(bot_token_env=str(sl.get("bot_token_env") or "SLACK_BOT_TOKEN"),
@@ -579,6 +684,9 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         check_every_minutes=max(5, int(_get(raw, "monitor.check_every_minutes", 60))),
         work_sessions=work_sessions,
         stale_days=int(_get(raw, "monitor.stale_days", 7)),
+        flow_minutes=_flow_minutes(_get(raw, "monitor.flow_minutes", 0)),
+        working_hours=_working_hours(_get(raw, "monitor.working_hours", "")),
+        max_parallel=max(1, int(_get(raw, "monitor.max_parallel", 3) or 3)),
         blocked_escalate_days=int(_get(raw, "monitor.blocked_escalate_days", 2)),
         ask_default_hours=int(_get(raw, "monitor.ask_default_hours", 24)),
         daily_tokens_per_agent=int(_get(raw, "budget.daily_tokens_per_agent", 300000)),
@@ -604,6 +712,8 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         secret_store=secret_store,
         browser=_browser(raw.get("browser")),
         tools=_tools(raw.get("tools")),
+        opportunities=_opportunities(raw.get("opportunities")),
+        alerts=_alerts(raw.get("alerts")),
     )
     cfg.slack.secret_store = secret_store
     models = [cfg.llm, *cfg.model_routes.values()]

@@ -15,8 +15,9 @@ live account, a free provider, or a production deployment works.
 - [x] Opt-in native credential storage, owner-only metadata/save API and unavailable-store handling.
 - [x] Owner-facing Secrets Settings screen; no reveal, explicit status checks, restart guidance.
 - [ ] Full execution coverage. Action, merge and GitHub-proposal approval attempts now have owner reconciliation
-      with no blind replay; rejection-triggered PR closure, ungated actions and final background-code results
-      still need equivalent receipts. New merge approvals bind an immutable reviewed head and require a
+      with no blind replay; rejection-triggered PR closure and ungated outward effects (non-GET API calls,
+      browser click/type/submit, externally delivered posts) are journaled in `.jm/effects.json` with the same
+      reconciliation; final background-code results still need receipts. New merge approvals bind an immutable reviewed head and require a
       completed GitHub merge receipt; older unbound requests fail closed.
       Caught executor exceptions/timeouts and cancellations now create durable recovery holds; hard-crash
       coverage still needs a pre-start ledger and final code-run outcomes before unattended operation.

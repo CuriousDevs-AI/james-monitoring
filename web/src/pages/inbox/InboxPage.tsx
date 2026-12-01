@@ -85,8 +85,8 @@ export default function InboxPage() {
       if (i.ask.execution?.status) return <Button size="sm" onClick={() => nav('/approvals')}>Review recovery</Button>
       if (!can('approve')) return <span className="text-[12px] text-muted">Waiting for an approver</span>
       return <>
-        <Button size="sm" variant="ghost" icon={<X className="size-3.5" />} onClick={() => setDeciding({ ask: i.ask!, decision: 'rejected' })}>Reject</Button>
-        <Button size="sm" variant="ok" icon={<Check className="size-3.5" />} onClick={() => setDeciding({ ask: i.ask!, decision: 'approved' })}>Approve</Button>
+        <Button size="sm" variant="ghost" icon={<X className="size-3.5" />} onClick={() => setDeciding({ ask: i.ask!, decision: 'rejected' })}>{i.ask.kind === 'project_delivery' ? 'Send back' : 'Reject'}</Button>
+        <Button size="sm" variant="ok" icon={<Check className="size-3.5" />} onClick={() => setDeciding({ ask: i.ask!, decision: 'approved' })}>{i.ask.kind === 'project_delivery' ? 'Accept delivery' : 'Approve'}</Button>
       </>
     }
     if (i.kind === 'review' && i.task) {

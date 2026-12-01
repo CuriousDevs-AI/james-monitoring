@@ -107,21 +107,36 @@ class ProjectPlan:
                       'estimate_min is AGENT run time in minutes (how long an AI agent working continuously '
                       'needs), not human days — a page of copy is ~10, a small feature ~45. '
                       'Tasks have implicit ids D1,D2,...; depends_on may contain earlier draft ids only. '
-                      'No deadline unless supplied. Keep descriptions short. No Markdown fences.')
-            try:
-                llm = rt.llm_for(m, self.pid, 'planning')
-                result = await asyncio.to_thread(llm.complete, system, [{'role': 'user', 'content': json.dumps(context)}])
-            except LLMError:
-                raise ValueError('Planner model failed. Check its connection; no tasks were created.') from None
-            actual_model = result.model or rt.model_name(m, self.pid, 'planning')
-            rt._add_usage(m.id, result.billable_tokens, actual_model)
-            try:
-                rows = json.loads(result.text)['tasks']
-                if result.truncated or not isinstance(rows, list) or not 1 <= len(rows) <= 12:
-                    raise ValueError('Expected 1–12 complete tasks.')
-                tasks = [self.validate(row, i, {f'D{n + 1}' for n in range(i)}) for i, row in enumerate(rows)]
-            except (ValueError, KeyError, TypeError):
-                raise ValueError('The model returned an invalid task plan. No tasks were created; try a narrower brief.') from None
+                      'No deadline unless supplied. Keep descriptions short. No Markdown fences. Every done_means item must be '
+                      'checkable from the work itself (a file and what it contains, a passing test, a working link) — '
+                      'never "approved/verified/reviewed by the founder, client or stakeholders": the founder\'s review '
+                      'is a separate step that always happens.')
+            from .project_setup import _json_object
+            llm = rt.llm_for(m, self.pid, 'planning')
+            msgs = [{'role': 'user', 'content': json.dumps(context)}]
+            tasks, result = None, None
+            for attempt in range(2):            # one repair attempt: small local models often wrap or truncate JSON
+                try:
+                    result = await asyncio.to_thread(llm.complete, system, msgs)
+                except LLMError:
+                    raise ValueError('Planner model failed. Check its connection; no tasks were created.') from None
+                actual_model = result.model or rt.model_name(m, self.pid, 'planning')
+                rt._add_usage(m.id, result.billable_tokens, actual_model)
+                try:
+                    rows = _json_object(result.text)['tasks']
+                    if result.truncated or not isinstance(rows, list) or not 1 <= len(rows) <= 12:
+                        raise ValueError('Expected 1–12 complete tasks.')
+                    tasks = [self.validate(row, i, {f'D{n + 1}' for n in range(i)}) for i, row in enumerate(rows)]
+                    break
+                except (ValueError, KeyError, TypeError) as e:
+                    why = str(e)[:300] if not isinstance(e, json.JSONDecodeError) else 'not valid JSON'
+                    msgs = msgs + [{'role': 'assistant', 'content': result.text[:4000]},
+                                   {'role': 'user', 'content': f'That plan was not usable ({why}). Reply again with '
+                                    'ONLY the JSON object in the exact shape asked for: 1–12 tasks, each with a '
+                                    'title, an owner from the team, P0/P1/P2 and 1–8 done_means.'}]
+            if tasks is None:
+                raise ValueError('The model returned an invalid task plan (tried twice). No tasks were created; '
+                                 'try a narrower brief or a stronger planner model.')
             if signature != self.signature():
                 raise ValueError('Project context changed during planning. Generate a fresh draft.')
             plan = dict(id=uuid.uuid4().hex, project=self.pid, signature=signature, planner=m.id,

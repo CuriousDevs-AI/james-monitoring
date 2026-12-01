@@ -107,6 +107,12 @@ export function Section({ title, action, children }: { title: ReactNode; action?
 
 export const errText = (e: unknown) => String((e as Error)?.message ?? e)
 
+/** Outside tools an agent can be granted (docs/TOOLS.md). Least privilege: give each only what it needs. */
+export const TOOL_TXT: Record<string, string> = {
+  web_search: 'Web search', fetch_url: 'Read web pages', call_api: 'Call APIs (Vault)', deploy: 'Deploy sites', browser: 'Isolated browser',
+}
+export const TOOL_NAMES = Object.keys(TOOL_TXT)
+
 /** Quiet red text button for destructive entry points (the real action is confirmed in a Dialog). */
 export function DangerGhost({ icon, children, onClick }: { icon?: ReactNode; children: ReactNode; onClick: () => void }) {
   return (

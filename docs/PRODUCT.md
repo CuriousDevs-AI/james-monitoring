@@ -85,7 +85,15 @@ dot with the number of agents working. Collapsible to icons on narrow screens; d
    "Help me write it": James interviews you in a side chat and fills the fields. Required fields gate Next.
 2. **Repository** — one of: *Create a new GitHub repo* (private, under the configured owner/org, via `gh`),
    *Use an existing repo* (URL; cloned locally), *No repo* (docs-only work kept in the company workspace).
-   The project's brief, plan, rules and outputs are committed there under `.foundry/`.
+   The project's brief, plan and a redacted view of its tasks (id, title, status, owner, priority, dependencies,
+   estimate, Goal, Done means, Output — never feedback, work logs or private-assistant tasks) are committed under
+   `.foundry/` on a separate branch, `foundry/state`. Foundry writes it with git plumbing under the same git lock
+   the executor uses for merges, so the working tree, index, HEAD and main branch are never touched. Syncs are
+   batched: only changes to what is mirrored (or to feedback) count — not run time or edit dates — the first
+   change waits 60s, and a project gets at most one commit per 10 minutes unless a task just reached
+   done/review/blocked. The branch stays local unless the project's push setting is on; then each sync runs
+   `git push origin foundry/state`. For an existing repo, its default branch (origin/HEAD) becomes the
+   project's main branch instead of assuming `main`.
 3. **Models** — inherit company roles or override per project.
 4. **Team** — **AI proposes the team**: roles needed, why, which existing teammate fits, which must be hired, and
    the model per role. You edit: swap people, remove roles, add your own. New hires are drafted in Studio format.

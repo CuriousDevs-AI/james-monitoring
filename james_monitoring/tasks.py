@@ -1,6 +1,7 @@
 """Git-backed task board. One markdown file per task under tasks/."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import re
 import threading
@@ -8,9 +9,9 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from .fileio import atomic_write
+from .fileio import atomic_write, path_lock
 from .mdoc import MDoc
-from .util import parse_date, slugify, today
+from .util import now, parse_date, slugify, today
 
 STATUSES = ["todo", "doing", "review", "blocked", "done", "cut"]
 OPEN = {"todo", "doing", "review", "blocked"}
@@ -107,32 +108,80 @@ class TaskStore:
         self.owner_id = owner_id
         self._lock = threading.RLock()
         self._cache: dict[Path, tuple] = {}
+        self._index: dict[str, Path] = {}          # task id → file, filled by every parse
         self.on_change = None            # callback(task) after a task file changes (e.g. sync to the project repo)
 
     # -- read ----------------------------------------------------------------
+    # Volatile bookkeeping keys: a change to only these is not a change anyone needs to re-render for.
+    VOLATILE = ("spent_sec", "updated")
+
+    def _parsed(self, p: Path) -> tuple | None:
+        """(key, doc, digest) for one file, parsed at most once per (mtime, size)."""
+        st = p.stat()
+        key = (st.st_ino, st.st_mtime_ns, st.st_size)
+        hit = self._cache.get(p)
+        if not hit or hit[0] != key:
+            import hashlib
+            doc = MDoc.parse(p.read_text())
+            meta = {k: v for k, v in doc.meta.items() if k not in self.VOLATILE}
+            digest = hashlib.sha1(repr((sorted(meta.items(), key=lambda kv: kv[0]),
+                                        sorted(doc.sections.items()))).encode()).hexdigest()[:16]
+            hit = (key, doc, digest)
+            self._cache[p] = hit
+            tid = str(doc.meta.get("id", "")).upper()
+            if tid:
+                self._index[tid] = p
+        return hit
+
+    @staticmethod
+    def _copy(p: Path, d: MDoc) -> Task:                # a copy: callers change task docs before saving them
+        return Task(p, MDoc(meta=copy.deepcopy(d.meta), sections=dict(d.sections), preamble=d.preamble))
+
     def all(self) -> list[Task]:
         """Every task. Parsed files are cached by (mtime, size): a board of 1000 tasks costs a stat per file."""
         tasks = []
-        for p in sorted(self.dir.glob("T-*.md")):
+        paths = sorted(self.dir.glob("T-*.md"))
+        live = set(paths)
+        for gone in [p for p in self._cache if p not in live]:
+            self._cache.pop(gone, None)
+        for p in paths:
             try:
-                st = p.stat()
-                key = (st.st_mtime_ns, st.st_size)
-                hit = self._cache.get(p)
-                if not hit or hit[0] != key:
-                    hit = (key, MDoc.parse(p.read_text()))
-                    self._cache[p] = hit
-                d = hit[1]                    # a copy: callers change task docs before saving them
-                tasks.append(Task(p, MDoc(meta=copy.deepcopy(d.meta), sections=dict(d.sections), preamble=d.preamble)))
+                hit = self._parsed(p)
+                tasks.append(self._copy(p, hit[1]))
             except Exception:  # a broken file must not break the board
                 continue
         return tasks
 
+    def content_version(self) -> str:
+        """Changes when a task changes in a way people see — not on spent-time or `updated`-only writes."""
+        import hashlib
+        h = hashlib.sha1()
+        for p in sorted(self.dir.glob("T-*.md")):
+            try:
+                h.update(f"{p.name}:{self._parsed(p)[2]};".encode())
+            except Exception:  # noqa: BLE001
+                h.update(f"{p.name}:broken;".encode())
+        return h.hexdigest()[:16]
+
     def get(self, task_id: str) -> Task:
-        task_id = task_id.upper()
+        """One task by id: an id → file index (kept by every parse), falling back to a full scan."""
+        task_id = str(task_id).upper()
+        p = self._index.get(task_id)
+        if p is not None:
+            try:
+                hit = self._parsed(p)
+                if str(hit[1].meta.get("id", "")).upper() == task_id:
+                    return self._copy(p, hit[1])
+            except Exception:  # noqa: BLE001 — moved, deleted or broken: rescan
+                pass
+            self._index.pop(task_id, None)
         for t in self.all():
             if t.id == task_id:
                 return t
         raise TaskError(f"No task {task_id}")
+
+    def by_id(self) -> dict[str, Task]:
+        return {t.id: t for t in self.all()}
 
     def for_owner(self, owner: str, open_only: bool = True) -> list[Task]:
         return [t for t in self.all() if t.owner == owner and (t.is_open or not open_only)]
@@ -150,13 +199,16 @@ class TaskStore:
                 pending.extend(known[dep].depends_on)
         return ids
 
-    def unmet_dependencies(self, task: Task) -> list[str]:
-        """Missing, cut and unaccepted prerequisites are not successful completion."""
-        known = {t.id: t for t in self.all()}
+    def unmet_dependencies(self, task: Task, known: dict[str, Task] | None = None) -> list[str]:
+        """Missing, cut and unaccepted prerequisites are not successful completion. Pass `known` (id → task)
+        when checking many tasks so the board is read once."""
+        if not task.depends_on:
+            return []
+        known = known if known is not None else self.by_id()
         return [dep for dep in task.depends_on if dep not in known or known[dep].status != "done"]
 
-    def require_dependencies(self, task: Task) -> None:
-        pending = self.unmet_dependencies(task)
+    def require_dependencies(self, task: Task, known: dict[str, Task] | None = None) -> None:
+        pending = self.unmet_dependencies(task, known)
         if pending:
             raise TaskError(f"{task.id} has unfinished dependencies: {', '.join(pending)}. "
                             "Complete them or explicitly edit the dependency list first.")
@@ -167,21 +219,52 @@ class TaskStore:
         return f"T-{(max(nums) + 1) if nums else 1:03d}"
 
     # -- write ---------------------------------------------------------------
+    @contextlib.contextmanager
+    def _editing(self, task_id: str):
+        """Every task write: the store lock and the file lock (shared with other processes), then a fresh read —
+        so two writers (a status change and spent time, say) never undo each other."""
+        with self._lock:
+            t = self.get(task_id)
+            with path_lock(t.path):
+                yield self.get(task_id)
+
     def add_spent(self, task_id: str, seconds: float) -> None:
         """Measured agent run time on a task (model turns + coding runs). Replaces estimates as work happens."""
-        from .fileio import path_lock
         if seconds <= 0:
             return
         try:
-            t = self.get(task_id)
+            with self._editing(task_id) as t:
+                t.doc.meta["spent_sec"] = int(t.doc.meta.get("spent_sec") or 0) + int(round(seconds))
+                self._write(t)
         except TaskError:
             return
-        with path_lock(t.path):
-            t = self.get(task_id)
-            t.doc.meta["spent_sec"] = int(t.doc.meta.get("spent_sec") or 0) + int(round(seconds))
-            atomic_write(t.path, t.doc.render())
-            self._cache.pop(t.path, None)
         self._changed(t)
+
+    def mark_tainted(self, task_id: str, source: str, hours: float = 24) -> None:
+        """A turn that had read untrusted content wrote to this task (or a file for it): turns working on the task
+        in the next `hours` start tainted too (see Runtime._turn). Extends, never shortens, an existing mark."""
+        import time as _t
+        until = int(_t.time() + hours * 3600)
+        try:
+            with self._editing(task_id) as t:
+                if int(t.doc.meta.get("tainted_until") or 0) >= until:
+                    return
+                t.doc.meta["tainted_until"] = until
+                t.doc.meta["tainted_source"] = str(source)[:120]
+                self._write(t)
+        except TaskError:
+            return
+
+    def taint_of(self, task_id: str) -> str:
+        """The untrusted source a task carries, while its mark lasts ("" when clean)."""
+        import time as _t
+        try:
+            t = self.get(task_id)
+        except TaskError:
+            return ""
+        if int(t.doc.meta.get("tainted_until") or 0) > _t.time():
+            return str(t.doc.meta.get("tainted_source") or "untrusted content")
+        return ""
 
     def _changed(self, task: Task) -> None:
         if self.on_change:
@@ -190,10 +273,16 @@ class TaskStore:
             except Exception:  # noqa: BLE001 — a sync hook never breaks task writes
                 pass
 
-    def save(self, task: Task) -> None:
-        task.doc.meta["updated"] = today(self.tz).isoformat()
+    def _write(self, task: Task) -> None:
         atomic_write(task.path, task.doc.render())
         self._cache.pop(task.path, None)
+
+    def save(self, task: Task) -> None:
+        """Writes the caller's copy under the same locks as every other writer. Read-modify-write callers inside
+        this class re-read under `_editing` first."""
+        with self._lock, path_lock(task.path):
+            task.doc.meta["updated"] = today(self.tz).isoformat()
+            self._write(task)
         self._changed(task)
 
     def create(self, *, title: str, owner: str, created_by: str, priority: str = "P1",
@@ -242,11 +331,10 @@ class TaskStore:
     def set_status(self, task_id: str, status: str, by: str, note: str = "",
                    blocked_on: str = "") -> tuple[Task, str]:
         """Change status, enforcing team rules. Returns (task, message)."""
-        with self._lock:
-            status = status.lower().strip()
-            if status not in STATUSES:
-                raise TaskError(f"status must be one of {STATUSES}")
-            t = self.get(task_id)
+        status = status.lower().strip()
+        if status not in STATUSES:
+            raise TaskError(f"status must be one of {STATUSES}")
+        with self._editing(task_id) as t:
             is_owner = by == self.owner_id
             reviewer = str(t.doc.meta.get("reviewer") or self.owner_id)
             msg = ""
@@ -271,6 +359,9 @@ class TaskStore:
             t.doc.meta["blocked_on"] = blocked_on if status == "blocked" else ""
             if t.status != status:
                 t.doc.meta["status_since"] = today(self.tz).isoformat()
+                if status == "review":                      # a fresh review always starts at QA (engine.py)
+                    t.doc.meta.pop("review_stage", None)
+                    t.doc.meta["review_stage_since"] = now(self.tz).isoformat(timespec="seconds")
             t.doc.meta["status"] = status
             line = f"- {today(self.tz).isoformat()} — {by}: {status}" + (f" — {note}" if note else "")
             t.doc.add_line("Log", line, newest_first=True)
@@ -295,31 +386,32 @@ class TaskStore:
                     out.append(t2)
         return out
 
-    def mark_rework(self, task_id: str) -> Task:
-        with self._lock:
-            t = self.get(task_id)
+    def mark_rework(self, task_id: str, reset_review: bool = False) -> Task:
+        """`reset_review`: the founder asked for changes — the next review starts over (QA, round 0)."""
+        with self._editing(task_id) as t:
             t.doc.meta["rework"] = True
+            if reset_review:
+                t.doc.meta.pop("review_stage", None)
+                t.doc.meta.pop("review_stage_since", None)
+                t.doc.meta["review_rounds"] = 0
             self.save(t)
             return t
 
     def add_log(self, task_id: str, by: str, text: str) -> Task:
-        with self._lock:
-            t = self.get(task_id)
+        with self._editing(task_id) as t:
             body = re.sub(r"^\d{4}-\d{2}-\d{2}\s*[—-]\s*", "", " ".join(clean_text(text).split()))   # no double dates
             t.doc.add_line("Log", f"- {today(self.tz).isoformat()} — {by}: {body}", newest_first=True)
             self.save(t)
             return t
 
     def add_feedback(self, task_id: str, by: str, text: str) -> Task:
-        with self._lock:
-            t = self.get(task_id)
+        with self._editing(task_id) as t:
             t.doc.add_line("Feedback", f"- {today(self.tz).isoformat()} — {by}: {' '.join(clean_text(text).split())}")
             self.save(t)
             return t
 
     def set_done_means(self, task_id: str, by: str, checks: list[str]) -> Task:
-        with self._lock:
-            t = self.get(task_id)
+        with self._editing(task_id) as t:
             if isinstance(checks, str):
                 checks = checks.splitlines()
             t.doc.sections["Done means"] = "\n".join(f"- [ ] {clean_text(c)}" for c in checks if clean_text(c))
@@ -328,8 +420,7 @@ class TaskStore:
             return t
 
     def set_output(self, task_id: str, by: str, text: str) -> Task:
-        with self._lock:
-            t = self.get(task_id)
+        with self._editing(task_id) as t:
             body = " ".join(clean_text(text).split())
             if any(line.endswith(f"{by}: {body}") for line in t.doc.sections.get("Output", "").splitlines()):
                 return t                                  # the same output twice is one line
@@ -338,8 +429,7 @@ class TaskStore:
             return t
 
     def clear_due(self, task_id: str, by: str) -> Task:
-        with self._lock:
-            t = self.get(task_id)
+        with self._editing(task_id) as t:
             if t.doc.meta.get("due"):
                 t.doc.meta["due"] = ""
                 t.doc.add_line("Log", f"- {today(self.tz).isoformat()} — {by}: due date removed", newest_first=True)
@@ -348,8 +438,7 @@ class TaskStore:
 
     def update_fields(self, task_id: str, by: str, **fields) -> Task:
         allowed = {"priority", "due", "title", "project", "owner", "goal", "reviewer", "depends_on"}
-        with self._lock:
-            t = self.get(task_id)
+        with self._editing(task_id) as t:
             changes = []
             for k, v in fields.items():
                 if k not in allowed or v is None or (v == "" and k != "depends_on"):
@@ -403,9 +492,10 @@ class TaskStore:
             out += [f"  {t.id} {t.title} — {t.owner} — {t.doc.meta.get('done_on', '')}" for t in recent]
         return "\n".join(out) or "Board is empty. Assign the first task with /assign."
 
-    def person_status(self, member_id: str) -> tuple[str, str]:
-        """Derive (status, one-line) for a person from their tasks."""
-        mine = self.for_owner(member_id)
+    def person_status(self, member_id: str, tasks: list[Task] | None = None) -> tuple[str, str]:
+        """Derive (status, one-line) for a person from their tasks (`tasks`: an already-read board)."""
+        mine = [t for t in tasks if t.owner == member_id and t.is_open] if tasks is not None \
+            else self.for_owner(member_id)
         if not mine:
             return "not started", "no open tasks"
         blocked = [t for t in mine if t.status == "blocked"]

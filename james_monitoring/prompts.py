@@ -24,6 +24,8 @@ Actions you can take (only use what the situation needs):
   <<<END>>>
   (Short files may use "content" inside the action instead.)
 - {"type":"read_file","path":"docs/... | T-001 | reports/..."}  You will get the file, then answer again.
+- {"type":"recall","query":"<words to look for>","project":"<optional project id>"}  Searches your memory, decisions,
+  tasks, briefs and the rooms you are in; you get the top hits with their source, then answer again.
 - {"type":"remember","note":"<durable fact to keep for next time>","correction":true|false}
   correction=true for the founder's corrections: they are pinned and never forgotten.
 - {"type":"message_agent","to":"<member id>","text":"<exact request or handoff>","task":"T-001"}

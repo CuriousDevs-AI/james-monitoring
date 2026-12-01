@@ -118,6 +118,10 @@ class Hub:
             return True
         return self.home(room) == transport_name
 
+    def external(self, room: str) -> bool:
+        """Whether a post to this room leaves Foundry: a connected Telegram/Slack channel delivers it."""
+        return any(t.name in ("telegram", "slack") and self.delivers_to(room, t.name) for t in list(self.transports))
+
     def home(self, room: str) -> str:
         connected = tuple(t.name for t in self.transports if t.name in ("telegram", "slack"))
         return self.rt.cfg.channel_for(room, connected)
@@ -153,6 +157,24 @@ class Hub:
             await self.post(room, from_id, ask.card(self.rt.cfg.monitor.name), kind="ask", ask=ask)
         else:
             await self.post(room, from_id, text, kind="notice" if urgent else "msg")
+
+    async def send_alert(self, from_id: str, text: str, urgent: bool = False,
+                         channels: tuple[str, ...] = ("telegram", "slack")) -> None:
+        """An alert for the founder (alerts.py): written to the manager's 1:1 (the console) and pushed outside.
+        Warnings follow the manager room's routing (its one home channel, like any message there); a critical
+        (`urgent`) alert is a one-way notice that may ring every enabled, connected channel."""
+        if self.successor is not None:
+            return await self.successor.send_alert(from_id, text, urgent=urgent, channels=channels)
+        room = self.owner_room_for(from_id)
+        msg = self.chat.append(room, from_id, text, kind="notice" if urgent else "msg")
+        for t in list(self.transports):
+            if t.name in ("telegram", "slack") and (t.name not in channels
+                                                   or (not urgent and not self.delivers_to(room, t.name))):
+                continue
+            try:
+                await t.deliver(room, msg)
+            except Exception:  # noqa: BLE001 - one broken channel never blocks the others
+                log.exception("%s could not deliver an alert", t.name)
 
     async def post_group(self, from_id: str, text: str, reply_to: int | None = None) -> None:
         await self.post(TEAM_ROOM, from_id, text)

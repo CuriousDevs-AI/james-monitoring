@@ -8,7 +8,7 @@ import { dueText, STATUS_LABEL } from '@/lib/format'
 import { useUI } from '@/layout/ui-state'
 import { Avatar, Badge, Button, cx, Dialog, ErrorNote, Spinner } from '@/components/ui'
 import { TaskDrawer } from '@/features/TaskDrawer'
-import { filterTasks, humanize, priTone, type BoardFilters } from './lib'
+import { filterTasks, humanize, priTone, REVIEW_STAGE_LABEL, REVIEW_STAGE_TONE, reviewRounds, reviewStage, type BoardFilters } from './lib'
 
 const COLS = ['todo', 'doing', 'blocked', 'review', 'done', 'cut'] as const
 const COL_DOT: Record<string, string> = { todo: 'bg-faint', doing: 'bg-info', blocked: 'bg-bad', review: 'bg-warn', done: 'bg-ok', cut: 'bg-faint' }
@@ -131,6 +131,8 @@ function TaskCard({ t, cols, writable, showProject, projectName, ownerName, drag
   onOpen: () => void; onProject: () => void; onMove: (to: string) => void; onDragStart: () => void; onDragEnd: () => void
 }) {
   const due = t.due && t.status !== 'done' && t.status !== 'cut' ? dueText(t.due, t.overdue) : ''
+  const stage = reviewStage(t)
+  const rounds = reviewRounds(t)
   return (
     <article draggable={writable}
       onDragStart={e => { e.dataTransfer.setData('text/plain', t.id); e.dataTransfer.effectAllowed = 'move'; onDragStart() }}
@@ -142,6 +144,12 @@ function TaskCard({ t, cols, writable, showProject, projectName, ownerName, drag
         <Badge tone={priTone(t.priority)}>{t.priority}</Badge>
         {t.overdue && <Badge tone="bad"><AlertCircle className="size-3" />Overdue</Badge>}
       </div>
+      {stage && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <Badge tone={REVIEW_STAGE_TONE[stage]} dot>{REVIEW_STAGE_LABEL[stage]}</Badge>
+          {rounds > 0 && <span className="text-[11.5px] text-muted" title={`Sent back ${rounds}× by review`}>round {rounds + 1}</span>}
+        </div>
+      )}
       <h3 className="mt-1.5 text-[13.5px] leading-snug font-medium">
         {/* Stretched button: the whole card opens the task, inner controls sit above it. */}
         <button type="button" onClick={onOpen}

@@ -36,6 +36,31 @@ Cancelling a merge waits for its bounded git worker to exit before releasing the
 an asyncio task cannot stop an already-running thread. This may delay shutdown until command timeouts expire.
 Reconciliation records evidence only: it does not repair task state, merge code or replay follow-up messages.
 
+## Outward effects without their own approval
+
+Green/yellow actions that reach outside Foundry do not pass through an approval, so they are recorded in a
+separate execution journal, `.jm/effects.json` (runtime data, not committed, owner-only file mode, bounded:
+unresolved records are always kept, only the latest 200 resolved ones). Journaled effects:
+
+- `call_api` with a non-GET method (GETs are reads and run inline);
+- `browser_click`, `browser_type` and `browser_submit`;
+- `post_group` / `post_room` when a connected Telegram or Slack channel delivers that room (console-only rooms
+  stay inside Foundry and are not journaled);
+- closing a merge request's pull request after the owner rejects it.
+
+A `started` record (kind, who, short description, destination, task, project, a hash of the exact effect) is
+written before the effect, `succeeded` after the handler returns (`not_executed` when the browser refuses a
+click before acting), and `uncertain` with the exception's type only when it raises or is cancelled. An
+uncertain effect files an `effect_recovery` request with an uncertain execution record, which appears in
+Execution recovery and holds its task like any other unresolved attempt. A `started` record left by a process
+that is gone (crash, kill) is marked uncertain and gets the same recovery request when the runtime next starts.
+While a record is unresolved, an identical effect (same kind, agent and content) is refused instead of being
+retried. Reconciling the recovery request resolves the journal record; it never executes or retries anything.
+
+Approved actions are not journaled twice: their ask's execution record covers them. `deploy` always needs
+approval. `write_file`, `message_agent` and `notify_owner` stay inside Foundry (its own records, rooms and the
+owner's own channel) and are not journaled.
+
 ## Owner recovery API
 
 The owner console exposes this flow under Approvals → Execution recovery. It shows interrupted/uncertain
@@ -59,9 +84,14 @@ Do not paste credentials or private provider diagnostics into the evidence field
 
 ## Limits still requiring work
 
-Approved actions, merges and inbound GitHub proposals are journaled. Rejection-triggered PR closure,
-green/yellow actions and background coding results are not yet covered by this execution record. Scheduled
-runs have their own receipts (see SCHEDULER.md). A successful approval handler does not prove completion of
+Approved actions, merges and inbound GitHub proposals are journaled in their ask; rejection-triggered PR
+closure and green/yellow outward effects are journaled in `.jm/effects.json` (above). Background coding
+results are not covered by an execution record. Scheduled runs have their own receipts (see SCHEDULER.md).
+A `succeeded` effect record means the handler returned, not that the destination accepted it: Telegram/Slack
+delivery failures are logged by the hub and not raised, and a browser step can still end at a login wall. A
+crash after a merge rejection is saved but before the PR close starts leaves the PR open with no record; nothing
+was closed, so close it by hand. The duplicate guard matches exact content only: a reworded retry by an agent is
+a new effect. A successful approval handler does not prove completion of
 any follow-up tasks it spawned. Do not treat their request IDs or runtime state as a transactional ledger.
 An unsuccessful coding command now blocks the task for inspection and creates neither a PR nor a merge
 approval, even if the command produced partial changes. Its working branch is retained. This prevents daily

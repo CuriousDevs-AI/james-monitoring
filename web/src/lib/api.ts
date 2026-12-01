@@ -66,6 +66,17 @@ export const api = {
     return request<T>('GET', q ? `${path}?${q}` : path)
   },
   post: <T,>(path: string, body: unknown = {}) => request<T>('POST', path, body),
+  /** A binary response (e.g. a browser screenshot), fetched with the console key — never a bare <img src>. */
+  blob: async (path: string, params: Record<string, string>) => {
+    const q = Object.entries(params).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
+    const res = await fetch(`${path}?${q}`, { headers: { 'X-JM-Key': getKey() } })
+    if (!res.ok) {
+      let err = ''
+      try { err = String((await res.json())?.error ?? '') } catch { /* not JSON */ }
+      throw new ApiError(res.status, err || `Request failed (${res.status})`)
+    }
+    return res.blob()
+  },
   /** Check a key without saving it (sign-in page). */
   probe: (key: string) => request<State>('GET', '/api/state', undefined, key),
 }

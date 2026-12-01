@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  AlertCircle, AlertTriangle, AtSign, Bell, Bot, CheckCheck, Eye, FileText, Inbox, Moon, Reply, ShieldCheck,
+  AlertCircle, AlertTriangle, AtSign, Bell, BellRing, Bot, CheckCheck, Eye, FileText, Inbox, Moon, Reply, ShieldCheck,
 } from 'lucide-react'
 import { useEffect, type ReactNode } from 'react'
 import { api } from '@/lib/api'
@@ -16,7 +16,7 @@ interface NotifData { unread: number; items: Notif[]; quiet?: boolean; quiet_hou
 
 const KIND_ICON: Record<string, ReactNode> = {
   approval: <ShieldCheck />, review: <Eye />, blocked: <AlertTriangle />, mention: <AtSign />, reply: <Reply />,
-  model: <Bot />, system: <AlertCircle />, report: <FileText />,
+  model: <Bot />, system: <AlertCircle />, report: <FileText />, alert: <BellRing />,
 }
 const TONE_CLASS: Record<string, string> = {
   danger: 'bg-bad-soft text-bad', bad: 'bg-bad-soft text-bad',
@@ -70,7 +70,7 @@ export function NotificationsPanel({ open, onClose }: { open: boolean; onClose: 
               </div>
             )}
             {d!.items.length === 0 ? (
-              <Empty icon={<Bell />} title="Nothing new">Approvals, reviews, mentions, replies and problems show up here.</Empty>
+              <Empty icon={<Bell />} title="Nothing new">Approvals, reviews, mentions, replies, alerts and problems show up here.</Empty>
             ) : (
               <ul className="-mx-2">
                 {d!.items.map(n => (

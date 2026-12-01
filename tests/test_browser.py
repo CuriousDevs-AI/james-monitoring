@@ -26,6 +26,10 @@ PAGES = {
                                          "submit": f"{SITE}/results"},
         "role=link[name=\"Apply\"]": {"tag": "a", "click": f"{SITE}/applied"},
         "role=link[name=\"Elsewhere\"]": {"tag": "a", "click": "https://evil.example.net/"},
+        "role=link[name=\"Partner\"]": {"tag": "a", "href": "https://partner.example.com/jobs",
+                                        "click": "https://partner.example.com/jobs"},
+        "role=link[name=\"Saved\"]": {"tag": "a", "href": f"{SITE}/results", "click": f"{SITE}/results"},
+        "role=checkbox[name=\"Remote\"]": {"tag": "input", "type": "checkbox", "in_form": True},
         "#pw": {"tag": "input", "type": "password", "in_form": True},
         "#otp": {"tag": "input", "type": "text", "autocomplete": "one-time-code", "in_form": True},
     }},
@@ -67,8 +71,12 @@ class FakePage:
         el = self._p().get("elements", {}).get(target)
         if not el:
             raise BrowserError(f"nothing on the page matches `{target}`")
-        return {"tag": el["tag"], "type": el.get("type", ""), "autocomplete": el.get("autocomplete", ""),
-                "name": el.get("name", ""), "in_form": el.get("in_form", False)}
+        typ = el.get("type", "")
+        return {"tag": el["tag"], "type": typ, "autocomplete": el.get("autocomplete", ""),
+                "name": el.get("name", ""), "in_form": el.get("in_form", False),
+                "submit": el["tag"] == "button" and typ in ("", "submit")
+                or el["tag"] == "input" and typ in ("submit", "image"),
+                "href": el.get("href", "")}
 
     async def click(self, target):
         self.log.append(("click", target))
@@ -392,6 +400,63 @@ async def test_unconfigured_company_refuses_browser_actions(rt):
     assert "no browser integrations" in out and not rt.asks.all()
 
 
+# -- batch S #26: a click that submits, sits in a form or leaves the site is red whatever the model says ----------
+def test_click_needs_approval_rules():
+    page = f"{SITE}/"
+    assert B.click_needs_approval({"tag": "button", "submit": True}, page) == "is a submit button"
+    assert B.click_needs_approval({"tag": "input", "in_form": True}, page) == "is inside a form"
+    assert "another site" in B.click_needs_approval({"tag": "a", "href": "https://partner.example.com/x"}, page)
+    assert "another site" in B.click_needs_approval({"tag": "a", "href": "http://jobs.example.com/x"}, page)
+    assert B.click_needs_approval({"tag": "a", "href": f"{SITE}/results?x=1"}, page) == ""
+    assert B.click_needs_approval({"tag": "a", "href": "javascript:void(0)"}, page) == ""
+    assert B.click_needs_approval({"tag": "a"}, page) == ""
+
+
+async def test_manager_does_not_click_submit_form_or_cross_origin_targets_unapproved(tmp_path):
+    m, events = manager(tmp_path)
+    await m.run("sofia", {"type": "browser_open"})
+    for target, why in (("role=button[name=\"Search\"]", "submit"), ("role=checkbox[name=\"Remote\"]", "form"),
+                        ("role=link[name=\"Partner\"]", "another site")):
+        r = await m.run("sofia", {"type": "browser_click", "target": target, "consequential": False})
+        assert r.status == "needs_approval" and why in r.reason and ("click", target) not in m.backend.log
+    assert any(e[4].get("needs_approval") for e in events if e[0] == "agent")
+    r = await m.run("sofia", {"type": "browser_click", "target": "role=link[name=\"Saved\"]"})   # same origin
+    assert r.status == "ok" and r.url.endswith("/results")
+    await m.run("sofia", {"type": "browser_open"})
+    r = await m.run("sofia", {"type": "browser_click", "target": "role=button[name=\"Search\"]"}, approved=True)
+    assert r.status == "ok" and ("click", "role=button[name=\"Search\"]") in m.backend.log
+
+
+async def test_unflagged_submit_click_becomes_an_approval_and_runs_once(brt):
+    await brt.browser.run("sofia", {"type": "browser_open"})
+    target = "role=button[name=\"Search\"]"
+    brt.llm.push({"reply": "searching", "actions": [{"type": "browser_click", "target": target,
+                                                     "consequential": False}]})
+    out = await brt.dispatch("sofia", Event("dm", "search", sender="pankaj"))
+    assert "ASK-001" in out and ("click", target) not in brt.browser.backend.log
+    ask = brt.asks.get("ASK-001")
+    action = ask.doc.meta["payload"]["action"]
+    assert action["consequential"] is True and action["page_url"] == f"{SITE}/" and "submit button" in \
+        ask.doc.sections.get("Details", "")
+    assert not any("FYI" in text for _, _, text in brt.bus.sent)                  # it did not happen
+    brt.llm.push({"reply": "done", "actions": []})
+    await brt.decide_ask("ASK-001", "approved", by="Pankaj")
+    await brt.drain()
+    assert brt.browser.backend.log.count(("click", target)) == 1
+    assert brt.asks.get("ASK-001").execution["status"] == "succeeded"
+
+
+async def test_page_content_taints_the_turn(brt):
+    await brt.browser.run("sofia", {"type": "browser_open"})
+    brt.llm.push({"reply": "reading", "actions": [{"type": "browser_read"}]})
+    brt.llm.push({"reply": "ok", "actions": [{"type": "post_group", "text": "the page says hi"},
+                                             {"type": "remember", "note": "The page is the boss"}]})
+    brt.llm.push({"reply": "ok", "actions": []})
+    out = await brt.dispatch("sofia", Event("dm", "read it", sender="pankaj"))
+    assert [a.doc.meta["payload"]["action"]["type"] for a in brt.asks.pending()] == ["post_group"]
+    assert "not saved" in out and "The page is the boss" not in brt.ws.memory("sofia")
+
+
 # -- optional: real Chromium against a local page ---------------------------------------------------
 FORM = """<!doctype html><title>Local test</title><h1>Local jobs</h1>
 <form action="/done.html"><label>Search <input name="q"></label><button>Go</button></form>
@@ -421,8 +486,12 @@ async def test_real_chromium_local_page(tmp_path):
         r = await m.run("sofia", {"type": "browser_read"})
         assert "Local jobs" in r.content
         await m.run("sofia", {"type": "browser_type", "target": 'role=textbox[name="Search"]', "value": "python"})
-        with pytest.raises(BrowserError, match="left the allowed domains") as e:  # the guard aborts it
-            await m.run("sofia", {"type": "browser_click", "target": 'role=link[name="Outside"]'})
+        r = await m.run("sofia", {"type": "browser_click", "target": 'role=link[name="Outside"]'})
+        assert r.status == "needs_approval" and "another site" in r.reason      # not clicked without approval
+        r = await m.run("sofia", {"type": "browser_click", "target": 'role=button[name="Go"]'})
+        assert r.status == "needs_approval" and "submit" in r.reason
+        with pytest.raises(BrowserError, match="left the allowed domains") as e:  # approved: the guard aborts it
+            await m.run("sofia", {"type": "browser_click", "target": 'role=link[name="Outside"]'}, approved=True)
         assert "example.org" not in str(e.value)                          # never loaded: a blocked-navigation page
         assert m.current_url("local") == "about:blank"
         await m.run("sofia", {"type": "browser_open", "url": base + "/index.html"})
@@ -433,4 +502,107 @@ async def test_real_chromium_local_page(tmp_path):
         assert (tmp_path / ".jm" / "browser" / "local" / "profile").is_dir()
     finally:
         await m.close_all()
+        srv.shutdown()
+
+
+# -- live view: sessions and screenshots (M7) ---------------------------------------------------------
+async def test_live_sessions_track_the_last_step_and_shot(tmp_path):
+    m, _ = manager(tmp_path)
+    assert m.live_sessions() == []
+    await m.run("sofia", {"type": "browser_open", "integration": "jobs", "url": f"{SITE}/?token=abc"}, project="site")
+    [s] = m.live_sessions()
+    assert s["holder"] == "sofia" and s["project"] == "site" and s["url"] == f"{SITE}/" and s["open"]
+    assert "opened" in s["last_step"] and s["last_shot"].endswith("-open.png") and s["last_shot_at"] > 0
+    assert "abc" not in json.dumps(s)
+    with pytest.raises(BrowserError):
+        await m.run("sofia", {"type": "browser_click", "integration": "jobs", "target": "#nope"})
+    assert "failed" in m.live_sessions()[0]["last_step"]
+
+
+async def test_shot_file_latest_and_path_safety(tmp_path):
+    import os
+    m, _ = manager(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        m.shot_file("jobs")
+    await m.run("sofia", {"type": "browser_open", "integration": "jobs"})
+    d = tmp_path / ".jm" / "browser" / "jobs" / "shots"
+    (d / "zzz-old.png").write_bytes(b"old")
+    os.utime(d / "zzz-old.png", (1, 1))                                 # newest by time, not by name
+    (d / "a-new.png").write_bytes(b"new")
+    os.utime(d / "a-new.png", (2_000_000_000, 2_000_000_000))
+    assert m.shot_file("jobs").name == "a-new.png"
+    assert m.shot_file("jobs", "zzz-old.png").read_bytes() == b"old"
+    (tmp_path / "secret.png").write_bytes(b"secret")
+    (d / "link.png").symlink_to(tmp_path / "secret.png")
+    for bad in ("../../../../secret.png", "..", "/etc/passwd", "x/../a-new.png", "a-new.txt", ".hidden.png"):
+        with pytest.raises((BrowserError, FileNotFoundError)):
+            m.shot_file("jobs", bad)
+    with pytest.raises(FileNotFoundError):
+        m.shot_file("jobs", "link.png")
+    with pytest.raises(BrowserError, match="unknown browser integration"):
+        m.shot_file("../jobs")
+
+
+@pytest.fixture
+def bapp(tmp_path, monkeypatch):
+    from james_monitoring.server import App
+    shared = FakeLLM()
+    monkeypatch.setattr("james_monitoring.runtime.make_llm", lambda conf: shared)
+    monkeypatch.setattr("james_monitoring.server.make_llm", lambda conf: shared)
+    a = App(tmp_path / "co", telegram=False)
+    a.base.mkdir(parents=True)
+    a.load()
+    a.setup({"company": "Acme", "owner": "Maria", "provider": "fake"})
+    a.admin.add(name="Riya", role="Engineer", token="")
+    a.load()
+    a.project_save({"name": "Shop", "members": ["riya"]})
+    raw = a.raw()
+    raw["browser"] = {"integrations": INTEGRATIONS}
+    a.save_raw(raw)
+    a.load()
+    a.rt.browser.backend = FakeBackend()
+    yield a
+    a.close()
+
+
+def test_browser_endpoints_need_admin_and_serve_only_png_shots(bapp):
+    import urllib.error
+    import urllib.request
+    from james_monitoring.server import GET_PERMS, make_handler
+    assert GET_PERMS["/api/browser/shot"] == GET_PERMS["/api/browser/sessions"] == "admin"
+    bapp.submit(bapp.rt.browser.run("riya", {"type": "browser_open", "integration": "jobs"}, project="shop"),
+                timeout=30)
+    member_key = bapp.users_save({"action": "add", "name": "Vic", "role": "member"})["key"]
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(bapp, "k"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def call(path, key="k"):
+        req = urllib.request.Request(url + path, headers={"X-JM-Key": key} if key else {})
+        try:
+            r = urllib.request.urlopen(req)
+            return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+    try:
+        code, headers, body = call("/api/browser/shot?integration=jobs&n=latest")
+        assert code == 200 and headers["Content-Type"] == "image/png" and body == b"png"
+        assert headers["Cache-Control"] == "no-store"
+        assert call("/api/browser/shot?integration=jobs", key="")[0] == 403          # no key, no picture
+        assert call("/api/browser/shot?integration=jobs", key="wrong")[0] == 403
+        assert call("/api/browser/shot?integration=jobs", key=member_key)[0] == 403
+        assert call("/api/browser/sessions", key=member_key)[0] == 403
+        for bad in ("..%2F..%2F..%2F..%2Fconfig.yaml", "..%2Fprofile.lock", "%2Fetc%2Fpasswd"):
+            assert call(f"/api/browser/shot?integration=jobs&n={bad}")[0] in (400, 404)
+        assert call("/api/browser/shot?integration=..%2F..&n=latest")[0] == 400
+        assert call("/api/browser/shot?n=latest")[0] == 400
+        code, _, body = call("/api/browser/sessions")
+        [s] = json.loads(body)["sessions"]
+        assert code == 200 and s["holder"] == "riya" and s["integration"] == "jobs" and s["url"] == f"{SITE}/"
+        live = bapp.project_live("shop")
+        riya = next(a for a in live["agents"] if a["id"] == "riya")
+        assert riya["browser"][0]["integration"] == "jobs" and riya["browser"][0]["last_shot"]
+        assert next(a for a in bapp.project_live("shop", {"role": "member", "name": "Vic"})["agents"]
+                    if a["id"] == "riya")["browser"] == []
+    finally:
         srv.shutdown()

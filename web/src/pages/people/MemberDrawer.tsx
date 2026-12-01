@@ -9,7 +9,7 @@ import { STATUS_LABEL, STATUS_TONE } from '@/lib/format'
 import {
   Avatar, Badge, Button, Card, Dialog, Drawer, Empty, ErrorNote, Field, IconButton, Input, Select, Spinner, Textarea, type Tone,
 } from '@/components/ui'
-import { ACTION_TXT, DangerGhost, errText, LEVEL_TXT, LiveBadge, modelLabel, ModelFields, ProjectChips, Section, type Live } from './common'
+import { ACTION_TXT, Chip, DangerGhost, errText, LEVEL_TXT, LiveBadge, modelLabel, ModelFields, ProjectChips, Section, TOOL_NAMES, TOOL_TXT, type Live } from './common'
 import type { TeamMember } from './MemberCard'
 
 interface MemberTask { id: string; title: string; status: string }
@@ -17,6 +17,8 @@ interface MemberDetail {
   id: string; name: string; role: string; manager: boolean; status: string[]; projects: string[]; persona: string
   llm: { own: boolean; provider: string; model: string; allow_free: boolean }; permissions: Record<string, string>
   department: string; assistant: boolean; skill_files: string[]; tasks: MemberTask[]; log: string; live?: Live
+  tools?: string[] | null; tools_effective?: string[]; tools_available?: Record<string, boolean>
+  tool_caps?: Record<string, number>; tool_uses_today?: Record<string, number>
 }
 interface MemberStatus { ok: boolean; username?: string; in_group?: boolean; manager?: boolean; reads_groups?: boolean; error?: string }
 interface MemoryEntry { id: string; text: string; pinned: boolean; date?: string }
@@ -229,6 +231,8 @@ function Profile({ m, onRemoved }: { m: MemberDetail; onRemoved: () => void }) {
         </div>
       </Section>
 
+      {!m.assistant && m.tools_available && <Section title="Tools"><ToolGrants m={m} ro={ro} /></Section>}
+
       <Section title="Memory — pinned corrections are binding">
         {admin ? <MemoryEditor id={m.id} /> : <p className="text-[13px] text-muted">Only the founder and admins see what someone remembers.</p>}
       </Section>
@@ -239,6 +243,51 @@ function Profile({ m, onRemoved }: { m: MemberDetail; onRemoved: () => void }) {
         {m.log ? <pre className="max-h-80 overflow-auto border border-line bg-sunken p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-muted">{m.log}</pre>
           : <p className="text-[13px] text-muted">No activity yet.</p>}
       </Section>
+    </div>
+  )
+}
+
+/** Which outside tools this person may use. Unset = everything the company enabled; a list = exactly those. */
+function ToolGrants({ m, ro }: { m: MemberDetail; ro: boolean }) {
+  const ui = useUI()
+  const qc = useQueryClient()
+  const avail = m.tools_available ?? {}
+  const [grant, setGrant] = useState<string[] | null>(m.tools ?? null)
+  const dirty = JSON.stringify(grant) !== JSON.stringify(m.tools ?? null)
+  const save = useMutation({
+    mutationFn: () => api.post('/api/member', { id: m.id, tools: grant }),
+    onSuccess: () => { ui.toast('Tools saved'); qc.invalidateQueries({ queryKey: ['member', m.id] }) },
+    onError: e => ui.toast(errText(e), 'bad'),
+  })
+  const on = (t: string) => grant === null || grant.includes(t)
+  const toggle = (t: string) => setGrant(g => {
+    const cur = g ?? TOOL_NAMES.filter(x => avail[x])
+    return cur.includes(t) ? cur.filter(x => x !== t) : [...cur, t]
+  })
+  return (
+    <div className="space-y-2.5">
+      <p className="text-[12.5px] text-muted">Give each agent only the tools it needs. A tool the company hasn't enabled (Integrations) can't be used even if granted.</p>
+      <label className="flex items-center gap-2 text-[13px]">
+        <input type="checkbox" checked={grant === null} disabled={ro}
+          onChange={e => setGrant(e.target.checked ? null : TOOL_NAMES.filter(x => avail[x]))} />
+        Everything the company enabled
+      </label>
+      <div className="divide-y divide-line border border-line">
+        {TOOL_NAMES.map(t => (
+          <div key={t} className="flex flex-wrap items-center gap-2 px-3 py-2">
+            <span className="flex-1 text-[13px]">{TOOL_TXT[t]} <span className="font-mono text-[11.5px] text-faint">{t}</span></span>
+            <Badge tone={avail[t] ? 'ok' : 'neutral'}>{avail[t] ? 'Company: on' : 'Company: off'}</Badge>
+            <Chip on={on(t)} disabled={ro || grant === null} onClick={() => toggle(t)}>{on(t) ? 'Granted' : 'Not granted'}</Chip>
+          </div>
+        ))}
+      </div>
+      <p className="text-xs text-muted">Can use now: {(m.tools_effective ?? []).map(t => TOOL_TXT[t] ?? t).join(', ') || 'no outside tools'}</p>
+      <ToolUsage caps={m.tool_caps ?? {}} uses={m.tool_uses_today ?? {}} />
+      {!ro && (
+        <div className="flex justify-end">
+          <Button size="sm" variant="primary" icon={<Check className="size-3.5" />} disabled={!dirty} loading={save.isPending} onClick={() => save.mutate()}>Save tools</Button>
+        </div>
+      )}
     </div>
   )
 }
@@ -379,4 +428,13 @@ function TelegramStatus({ id }: { id: string }) {
     <Badge tone={s.in_group ? 'ok' : 'bad'} dot>{s.in_group ? 'In the group' : 'Not in the group'}</Badge>
     {s.manager && <Badge tone={s.reads_groups ? 'ok' : 'warn'}>{s.reads_groups ? 'Reads the group' : 'Privacy on — send /setprivacy → Disable to @BotFather'}</Badge>}
   </>
+}
+
+/** Today's tool uses against the daily caps (Integrations → Web tools → Daily caps). */
+function ToolUsage({ caps, uses }: { caps: Record<string, number>; uses: Record<string, number> }) {
+  const keys = Array.from(new Set([...Object.keys(caps), ...Object.keys(uses)])).sort()
+  if (!keys.length) return <p className="text-xs text-muted">No tool uses today. No daily caps set.</p>
+  return (
+    <p className="text-xs text-muted">Today: {keys.map(k => `${k.replace(/_/g, ' ')} ${uses[k] ?? 0}${caps[k] ? ` / ${caps[k]}` : ''}`).join(' · ')}</p>
+  )
 }

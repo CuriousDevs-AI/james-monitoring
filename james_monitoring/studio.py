@@ -57,6 +57,17 @@ TEMPLATES = [
                           "One-page summaries with recommendations"],
      "style": "Cites sources, separates facts from guesses.", "rules": ["Say how confident you are"],
      "skills": ["research", "data", "docs"]},
+    {"id": "bizdev", "role": "Business developer (freelance hunter)", "department": "growth",
+     "mission": "Find paid work that fits us and win it with honest, specific proposals.",
+     "responsibilities": ["Hunt leads on the platforms we allow and score their fit",
+                          "Draft short, specific proposals the founder approves",
+                          "Draft replies to clients and flag risky asks",
+                          "Turn won work into a clear project brief"],
+     "style": "Concrete and warm. Leads with the client's problem, never with fluff.",
+     "rules": ["Never send anything without the founder's approval", "Never invent clients, numbers or reviews",
+               "Never agree to off-platform payment or free work",
+               "No AI-written work on platforms that forbid it (Handshake AI, Outlier, Mercor…)"],
+     "skills": ["writing", "research", "email"]},
     {"id": "ops", "role": "Operations manager", "department": "operations",
      "mission": "Keep the company running smoothly.",
      "responsibilities": ["Processes, checklists and vendor lists", "Chase what's stuck", "Keep costs visible"],
@@ -75,13 +86,27 @@ SKILLS = {
     "code": {"label": "Code (branches and PRs)", "text": "Can run the coding agent on a project's repo — on a branch, "
                                                         "never main; the founder approves the merge."},
     "docs": {"label": "Documents and specs", "text": "Writes real documents into docs/ (specs, notes, plans)."},
-    "research": {"label": "Research", "text": "Researches with sources and writes findings down."},
+    "research": {"label": "Research", "text": "Researches with sources (the research action: cited answers from "
+                                              "pages it actually read) and writes findings down."},
     "writing": {"label": "Writing and copy", "text": "Writes clear copy: posts, emails, pages."},
     "planning": {"label": "Planning", "text": "Breaks goals into tasks with owners, dates and done-means."},
     "data": {"label": "Data analysis", "text": "Analyses data and writes down the method and the result."},
     "social": {"label": "Social media drafts", "text": "Drafts social posts (never posts without approval)."},
     "email": {"label": "Email drafts", "text": "Drafts emails for the founder to send (never sends)."},
 }
+
+# Outside tools a new hire gets by template (least privilege: only what the role needs; docs/TOOLS.md).
+TEMPLATE_TOOLS = {"researcher": ["web_search", "fetch_url"], "engineer": ["fetch_url", "call_api"],
+                  "bizdev": ["web_search", "fetch_url"]}
+for _t in TEMPLATES:
+    _t["tools"] = list(TEMPLATE_TOOLS.get(_t["id"], []))
+
+
+def template_tools(template: str) -> list[str] | None:
+    """The default grant for a template id; None when no template was named (keep the company's tools)."""
+    if not template:
+        return None
+    return list(TEMPLATE_TOOLS.get(template, []))
 
 
 def persona_md(f: dict) -> str:

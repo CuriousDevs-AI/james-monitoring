@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  AlertTriangle, ArrowRight, Bot, GitCommitHorizontal, Hash, Loader, MessageSquare, Pause, Play,
+  AlertTriangle, ArrowRight, Bot, Globe, GitCommitHorizontal, Hash, Loader, MessageSquare, Pause, Play, Square,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -16,8 +16,13 @@ import {
 /* ---------- response shape of GET /api/project/live ---------- */
 type LiveState = 'working' | 'idle' | 'waiting_for_you' | 'waiting_for_approval' | 'blocked' | 'error' | 'paused'
 interface Live { state: LiveState | string; detail?: string; task?: string; room?: string; since?: number }
+interface BrowserSession {
+  integration: string; holder: string; project: string; url: string; steps: number; paused: boolean
+  last_step: string; last_step_at: number; last_shot: string; last_shot_at: number
+}
 interface LiveAgent {
   id: string; name: string; role: string; lead: boolean; live: Live; tokens_today: number; tasks: Task[]; log: string[]
+  browser?: BrowserSession[]
 }
 interface Commit { hash: string; at: string; author: string; subject: string }
 interface RoomMsg { i?: number; who: string; text: string; ts: number; kind?: string }
@@ -238,6 +243,8 @@ function AgentCard({ a }: { a: LiveAgent }) {
             {lines.join('\n')}
           </pre>
         ) : <p className="text-[12px] text-faint">Nothing in the log yet.</p>}
+
+        {can('admin') && (a.browser ?? []).map(b => <BrowserCard key={b.integration} b={b} />)}
       </div>
 
       {(can('admin') || can('chat')) && (
@@ -253,6 +260,77 @@ function AgentCard({ a }: { a: LiveAgent }) {
         </div>
       )}
     </Card>
+  )
+}
+
+/** True while the element is on screen and the tab is visible (screenshots aren't fetched otherwise). */
+function useVisible<T extends Element>() {
+  const ref = useRef<T>(null)
+  const [inView, setInView] = useState(true)
+  const [tab, setTab] = useState(() => typeof document === 'undefined' || document.visibilityState !== 'hidden')
+  useEffect(() => {
+    const onVis = () => setTab(document.visibilityState !== 'hidden')
+    document.addEventListener('visibilitychange', onVis)
+    const el = ref.current
+    const io = el && typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver(es => setInView(es.some(e => e.isIntersecting))) : null
+    if (io && el) io.observe(el)
+    return () => { document.removeEventListener('visibilitychange', onVis); io?.disconnect() }
+  }, [])
+  return [ref, inView && tab] as const
+}
+
+/** The agent's isolated browser: latest screenshot (fetched with the console key into a blob URL), page, last step. */
+function BrowserCard({ b }: { b: BrowserSession }) {
+  const ui = useUI()
+  const qc = useQueryClient()
+  const [ref, visible] = useVisible<HTMLDivElement>()
+  const shot = useQuery({
+    // this session's own last screenshot (not just the integration's newest file); the live view refreshes it
+    queryKey: ['browser-shot', b.integration, b.last_shot],
+    queryFn: () => api.blob('/api/browser/shot', { integration: b.integration, n: b.last_shot }),
+    enabled: visible && !!b.last_shot, retry: false,
+  })
+  const [src, setSrc] = useState('')
+  useEffect(() => {
+    if (!shot.data) return
+    const u = URL.createObjectURL(shot.data)
+    setSrc(u)
+    return () => URL.revokeObjectURL(u)
+  }, [shot.data])
+  const act = useMutation({
+    mutationFn: (what: 'stop' | 'pause') => what === 'stop'
+      ? api.post('/api/browser/stop', { integration: b.integration })
+      : api.post<{ message?: string }>('/api/browser/pause', { integration: b.integration, pause: !b.paused }),
+    onSuccess: (_r, what) => { ui.toast(what === 'stop' ? `${b.integration} browser closed` : b.paused ? 'Browser resumed' : 'Browser paused'); qc.invalidateQueries({ queryKey: ['project-live'] }) },
+    onError: e => ui.toast(errMsg(e), 'bad'),
+  })
+  return (
+    <div ref={ref} className="border border-line">
+      <div className="flex items-center gap-2 border-b border-line px-2.5 py-1.5">
+        <Globe className="size-3.5 text-muted" />
+        <span className="text-[12.5px] font-medium">Browser · {b.integration}</span>
+        {b.paused && <Badge tone="warn">Paused</Badge>}
+        <span className="flex-1" />
+        <Button size="sm" variant="ghost" loading={act.isPending && act.variables === 'pause'}
+          icon={b.paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />} onClick={() => act.mutate('pause')}>
+          {b.paused ? 'Resume' : 'Pause'}
+        </Button>
+        <Button size="sm" variant="ghost" loading={act.isPending && act.variables === 'stop'}
+          icon={<Square className="size-3.5" />} onClick={() => act.mutate('stop')}>Stop</Button>
+      </div>
+      <div className="bg-sunken">
+        {src ? <img src={src} alt={`Latest screenshot of the ${b.integration} browser`} className="block max-h-64 w-full object-contain object-top" />
+          : <p className="px-2.5 py-6 text-center text-[12px] text-faint">{shot.isError ? 'No screenshot yet' : visible ? 'Loading screenshot…' : 'Screenshot paused while hidden'}</p>}
+      </div>
+      <div className="space-y-0.5 px-2.5 py-1.5 text-[12px]">
+        {b.url && <p className="truncate font-mono text-[11.5px] text-muted" title={b.url}>{b.url}</p>}
+        {b.last_step && <p className="line-clamp-2 break-words">{b.last_step}</p>}
+        <p className="text-[11.5px] text-faint">
+          {b.steps} step{b.steps === 1 ? '' : 's'}{b.last_shot_at ? <> · screenshot {ago(b.last_shot_at)}</> : null}
+        </p>
+      </div>
+    </div>
   )
 }
 

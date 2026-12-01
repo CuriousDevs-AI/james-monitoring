@@ -24,7 +24,21 @@ export interface TaskDetail {
   github?: string; meta?: Record<string, string>
   sections?: Partial<Record<'Goal' | 'Done means' | 'Output' | 'Feedback' | 'Log', string>>
   history?: { hash: string; subject: string; at: string; author?: string }[]
+  review_stage?: string; review_rounds?: number
 }
+
+/** Where a task in review sits in the QA → manager → founder pipeline ("" means QA hasn't run yet). */
+export type ReviewStage = 'qa' | 'manager' | 'owner'
+export const REVIEW_STAGES: ReviewStage[] = ['qa', 'manager', 'owner']
+export const REVIEW_STAGE_LABEL: Record<ReviewStage, string> = { qa: 'QA checking', manager: 'Manager review', owner: 'Waiting for you' }
+export const REVIEW_STAGE_TONE: Record<ReviewStage, Tone> = { qa: 'info', manager: 'accent', owner: 'warn' }
+
+export function reviewStage(t: { status: string; review_stage?: unknown }): ReviewStage | null {
+  if (t.status !== 'review') return null
+  const s = String(t.review_stage ?? '')
+  return s === 'manager' || s === 'owner' ? s : 'qa'
+}
+export const reviewRounds = (t: { status: string; review_rounds?: unknown }) => Number(t.review_rounds ?? 0) || 0
 
 /**
  * Person ids → display names for standalone words ("riya_sharma" → "Riya Sharma"), never inside links, paths or code.

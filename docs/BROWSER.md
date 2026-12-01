@@ -72,7 +72,7 @@ Run `jm browser login` while `jm run` is stopped or the integration is idle; oth
 |---|---|---|
 | `browser_open` `{integration, url}` | 🟢 green | Open an allowed page (default: `start_url`) |
 | `browser_read` `{integration}` | 🟢 green | Accessibility snapshot of the page, bounded by `read_chars` |
-| `browser_click` `{integration, target, consequential}` | 🟡 yellow | Click; `consequential: true` makes it 🔴 |
+| `browser_click` `{integration, target, consequential}` | 🟡 yellow | Click; `consequential: true` makes it 🔴. A target that is a submit button, is inside a form, or links to another origin is never clicked without approval, whatever the flag says: the step stops and becomes a 🔴 approval for that page |
 | `browser_type` `{integration, target, value}` | 🟡 yellow | Fill a field (never password/code/card fields) |
 | `browser_submit` `{integration, target}` | 🔴 red | Submit the form the target belongs to |
 
@@ -93,6 +93,19 @@ not, the request stays pending (reject it; the agent can ask again). It runs onc
 | `POST /api/browser/login` `{integration, url}` (owner) | Open the headed login window (closes any agent session on it) |
 | `POST /api/browser/stop` `{integration}` (admin) | Close that browser (empty: all). In-flight steps fail; nothing is retried |
 | `POST /api/browser/pause` `{integration, pause}` (admin) | No agent may use it until resumed; an open session closes |
+| `GET /api/browser/sessions` (admin) | Open sessions: who holds which integration, project, current URL (no query), steps, last step, last screenshot file and time |
+| `GET /api/browser/shot?integration=<name>&n=latest\|<file>` (admin) | One screenshot as `image/png` (`no-store`). Only plain `*.png` names from that integration's own `shots/` dir; `latest` is the newest by time. Paths, `..`, symlinks and unknown integrations are refused (400/404) |
+
+The browser is a grantable tool (`browser` in a person's `tools`, see [TOOLS.md](TOOLS.md)): without the grant the
+browser actions aren't in the agent's prompt and are refused.
+
+### Live view
+
+In a project's **Live** tab, the founder and admins see a **Browser** card under each agent holding a browser
+session: the latest screenshot (re-fetched every 5 s while the card is on screen and the tab is visible), the page
+URL, the last step and when it was taken, and **Pause** / **Stop**. Screenshots are fetched with the console key
+into a blob URL; they are never served without it (no `<img src>` to the API, no key in a URL). Members and
+viewers get no browser data in `/api/project/live`.
 
 Pausing an agent, the whole company or a project also closes the browser sessions they hold, and paused agents'
 browser steps are refused (an approved step stays pending while paused). The owner's login window is never
@@ -100,7 +113,7 @@ closed by a pause. Console shutdown closes every browser.
 
 ## Still open
 
-- No live view in the console yet (M7); use `headless: false` to watch, or the screenshots.
+- The live view is screenshots after each step (not a video stream); use `headless: false` to watch in real time.
 - Idle sessions stay open until stopped, paused or the console exits.
 - A page changing between approval preflight and the click is not atomic; the execution record's
   `uncertain`/reconcile flow covers the rest.

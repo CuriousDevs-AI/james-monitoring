@@ -1,8 +1,9 @@
 """Permission requests ("asks") — the only way an agent gets a 🔴 action approved."""
 from __future__ import annotations
 
-import threading
 import contextlib
+import copy
+import threading
 import hashlib
 import re
 from dataclasses import dataclass
@@ -85,6 +86,30 @@ class AskStore:
         self.tz = tz
         self.default_hours = default_hours
         self._lock = threading.RLock()
+        self._cache: dict[Path, tuple] = {}       # path → ((mtime_ns, size), MDoc): unchanged files parse once
+
+    @property
+    def archive_dir(self) -> Path:
+        return self.dir / "archive"
+
+    def _load(self, p: Path) -> Ask:
+        st = p.stat()
+        key = (st.st_ino, st.st_mtime_ns, st.st_size)
+        hit = self._cache.get(p)
+        if not hit or hit[0] != key:
+            hit = (key, MDoc.parse(p.read_text()))
+            self._cache[p] = hit
+        d = hit[1]                    # a copy: callers change ask docs before saving them
+        return Ask(p, MDoc(meta=copy.deepcopy(d.meta), sections=dict(d.sections), preamble=d.preamble))
+
+    def _scan(self, paths: list[Path]) -> list[Ask]:
+        out = []
+        for p in paths:
+            try:
+                out.append(self._load(p))
+            except Exception:
+                continue
+        return out
 
     @contextlib.contextmanager
     def decision_guard(self, ask_id: str):
@@ -126,7 +151,7 @@ class AskStore:
             return current
 
     def finish_execution(self, ask_id: str, status: str, error_type: str = "") -> Ask:
-        if status not in ("succeeded", "uncertain"):
+        if status not in ("succeeded", "uncertain", "not_executed"):
             raise AskError("Invalid execution outcome.")
         a = self.get(ask_id)
         with path_lock(a.path):
@@ -157,13 +182,35 @@ class AskStore:
             return a
 
     def all(self) -> list[Ask]:
-        out = []
-        for p in sorted(self.dir.glob("ASK-*.md")):
-            try:
-                out.append(Ask(p, MDoc.parse(p.read_text())))
-            except Exception:
-                continue
-        return out
+        """The live asks (archived ones are only reachable by id). Parsed once per (mtime, size)."""
+        paths = sorted(self.dir.glob("ASK-*.md"))
+        live = set(paths)
+        for gone in [p for p in self._cache if p.parent == self.dir and p not in live]:
+            self._cache.pop(gone, None)
+        return self._scan(paths)
+
+    def archive_decided(self, days: int = 30) -> list[str]:
+        """Housekeeping: decided asks older than `days` move to asks/archive/YYYY-MM/ (by decision month).
+        Pending asks and unresolved execution attempts always stay live."""
+        from .util import parse_date
+        cutoff = now(self.tz).date() - timedelta(days=days)
+        moved = []
+        with self._lock:
+            for a in self.all():
+                if a.status == "pending" or a.execution.get("status") in ("started", "uncertain"):
+                    continue
+                when = parse_date(str(a.doc.meta.get("decided_at") or a.doc.meta.get("created") or "")[:10])
+                if not when or when > cutoff:
+                    continue
+                with path_lock(a.path):
+                    if not a.path.exists():
+                        continue
+                    dest = self.archive_dir / when.strftime("%Y-%m") / a.path.name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    a.path.replace(dest)
+                    self._cache.pop(a.path, None)
+                    moved.append(a.id)
+        return moved
 
     def pending(self) -> list[Ask]:
         return [a for a in self.all() if a.status == "pending"]
@@ -185,9 +232,26 @@ class AskStore:
 
     def get(self, ask_id: str) -> Ask:
         ask_id = ask_id.upper()
+        if re.fullmatch(r"ASK-\d+", ask_id):
+            direct = self.dir / f"{ask_id}.md"
+            if direct.exists():
+                try:
+                    a = self._load(direct)
+                    if a.id == ask_id:
+                        return a
+                except Exception:  # noqa: BLE001
+                    pass
         for a in self.all():
             if a.id == ask_id:
                 return a
+        if self.archive_dir.exists():
+            for p in sorted(self.archive_dir.glob(f"*/{ask_id}.md")):
+                try:
+                    a = self._load(p)
+                except Exception:  # noqa: BLE001
+                    continue
+                if a.id == ask_id:
+                    return a
         raise AskError(f"No ask {ask_id}")
 
     def find_pending(self, requester: str, summary: str, task: str = "") -> Ask | None:
@@ -214,7 +278,8 @@ class AskStore:
                 hours = float(self.default_hours)
             hours = min(max(hours, 1.0), 24 * 14)          # at least an hour to answer, at most two weeks
             import re
-            nums = [int(m.group(1)) for p in self.dir.glob("ASK-*.md") if (m := re.match(r"ASK-(\d+)", p.name))]
+            files = [*self.dir.glob("ASK-*.md"), *self.archive_dir.glob("*/ASK-*.md")]   # archived ids stay taken
+            nums = [int(m.group(1)) for p in files if (m := re.match(r"ASK-(\d+)", p.name))]
             aid = f"ASK-{(max(nums) + 1) if nums else 1:03d}"
             created = now(self.tz)
             deadline = created + timedelta(hours=hours)

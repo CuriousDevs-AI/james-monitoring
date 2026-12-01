@@ -1,6 +1,7 @@
 import {
+  Radar,
   Activity, BarChart3, Bell, Cpu, FolderKanban, Inbox, KeyRound, LayoutDashboard, ListChecks, LogOut, Menu,
-  MessagesSquare, PanelLeftClose, PanelLeftOpen, Pause, Play, Plug, Plus, Search, Settings, Sparkles, Users, WifiOff,
+  MessagesSquare, PanelLeftClose, PanelLeftOpen, Pause, Play, Plug, Plus, Search, Settings, Sparkles, Users, Wallet, WifiOff,
 } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
@@ -19,6 +20,7 @@ const NAV: NavGroup[] = [
   { group: 'Home', items: [
     { to: '/home', label: 'Mission control', icon: <LayoutDashboard /> },
     { to: '/inbox', label: 'Inbox', icon: <Inbox />, count: 'inbox' },
+    { to: '/opportunities', label: 'Opportunities', icon: <Radar />, perm: 'admin' },
   ] },
   { group: 'Work', projects: true, items: [
     { to: '/projects', label: 'Projects', icon: <FolderKanban />, end: true },
@@ -37,6 +39,7 @@ const NAV: NavGroup[] = [
   ] },
   { group: 'Insights', items: [
     { to: '/reports', label: 'Reports', icon: <BarChart3 /> },
+    { to: '/money', label: 'Money', icon: <Wallet />, perm: 'owner' },
     { to: '/activity', label: 'Activity', icon: <Activity />, perm: 'admin' },
   ] },
 ]
@@ -178,9 +181,10 @@ export default function AppShell() {
 }
 
 const TITLES: Record<string, string> = {
+  opportunities: 'Opportunities',
   home: 'Mission control', inbox: 'Inbox', chat: 'Chat', tasks: 'Tasks', projects: 'Projects', people: 'People',
   studio: 'Studio', approvals: 'Approvals', reports: 'Reports', activity: 'Activity', settings: 'Settings',
-  models: 'Models', vault: 'Vault', integrations: 'Integrations',
+  models: 'Models', vault: 'Vault', integrations: 'Integrations', money: 'Money',
 }
 function Crumb({ path }: { path: string }) {
   const { state } = useSession()

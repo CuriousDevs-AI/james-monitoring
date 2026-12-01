@@ -1,11 +1,14 @@
 // Company and Permissions tabs — both edit the shared draft, saved by the page's Save bar.
-import { Bot, Building2, Clock, FolderGit2, Plus, X } from 'lucide-react'
+import { Bot, Building2, Clock, FolderGit2, Plus, Workflow, X } from 'lucide-react'
 import { useState } from 'react'
 import { useSession } from '@/lib/session'
 import { Button, Card, CardHeader, Field, Input, Select } from '@/components/ui'
-import type { Draft, SetDraft } from './draft'
+import { DAYS, draftError, formatWorkingHours, parseWorkingHours, type Draft, type SetDraft, type WorkingHours } from './draft'
+import { Checkbox } from './bits'
+import { AlertsCard } from './AlertsCard'
 
-export function CompanyTab({ draft, set, customCommand }: { draft: Draft; set: SetDraft; customCommand: string[] }) {
+export function CompanyTab({ draft, set, customCommand, alertChannels }:
+  { draft: Draft; set: SetDraft; customCommand: string[]; alertChannels?: { telegram?: boolean; slack?: boolean; quiet_hours?: string[] } }) {
   const { state } = useSession()
   const [time, setTime] = useState('')
   const addSession = () => {
@@ -64,6 +67,10 @@ export function CompanyTab({ draft, set, customCommand }: { draft: Draft; set: S
         </div>
       </Card>
 
+      <AutonomyCard draft={draft} set={set} />
+
+      <AlertsCard draft={draft} set={set} channels={alertChannels} />
+
       <Card>
         <CardHeader icon={<Bot />} title="Code tasks" />
         <div className="px-5 pb-5">
@@ -93,6 +100,101 @@ export function CompanyTab({ draft, set, customCommand }: { draft: Draft; set: S
         </dl>
       </Card>
     </div>
+  )
+}
+
+const INTERVALS = [10, 15, 30, 60]
+const DEFAULT_HOURS: WorkingHours = { from: 'Mon', to: 'Sat', start: '09:00', end: '21:00' }
+
+/** "Keep work moving": the autonomy engine's tick interval and working hours (monitor.flow_minutes / working_hours). */
+function AutonomyCard({ draft, set }: { draft: Draft; set: SetDraft }) {
+  const on = draft.flow_minutes > 0
+  const [lastInterval, setLastInterval] = useState(on ? draft.flow_minutes : 15)
+  let hours: WorkingHours | null = null
+  let malformed = ''
+  try { hours = parseWorkingHours(draft.working_hours) } catch { malformed = draft.working_hours }
+  const custom = !!hours || !!malformed
+  const [lastHours, setLastHours] = useState<WorkingHours>(hours ?? DEFAULT_HOURS)
+  const shown = hours ?? lastHours
+  const setHours = (patch: Partial<WorkingHours>) => {
+    const next = { ...shown, ...patch }
+    setLastHours(next)
+    set({ working_hours: formatWorkingHours(next) })
+  }
+  const intervals = INTERVALS.includes(draft.flow_minutes) || !on ? INTERVALS : [...INTERVALS, draft.flow_minutes].sort((a, b) => a - b)
+  const problem = draftError(draft)
+
+  return (
+    <Card>
+      <CardHeader icon={<Workflow />} title="Autonomy" sub={on ? `Every ${draft.flow_minutes} min` : 'Off'} />
+      <div className="space-y-3 px-5 pb-4">
+        <Checkbox checked={on} onChange={v => set({ flow_minutes: v ? lastInterval : 0 })}>
+          <span className="font-medium">Keep work moving automatically</span>
+          <span className="block text-xs text-muted">Between your check-ins the team keeps going on its own. Off = they work only in work sessions or when asked.</span>
+        </Checkbox>
+        {on && (
+          <div className="sm:max-w-xs">
+            <Field label="How often">
+              <Select value={String(draft.flow_minutes)} onChange={e => { const n = Number(e.target.value); setLastInterval(n); set({ flow_minutes: n }) }}>
+                {intervals.map(n => <option key={n} value={n}>Every {n} minutes</option>)}
+              </Select>
+            </Field>
+          </div>
+        )}
+        <div className="border border-line bg-sunken px-3 py-2.5 text-[12.5px] text-muted">
+          <p className="mb-1 font-medium text-ink">Each time it runs:</p>
+          <ol className="ml-4 list-decimal space-y-0.5">
+            <li><b className="font-medium text-ink">Reviews</b> — work waiting for review is checked by QA, then the manager, then reaches you. Failed checks go back to the teammate with what to fix (at most 3 rounds, then you decide).</li>
+            <li><b className="font-medium text-ink">Planning</b> — an active project with nothing left to do asks its planner for the next tasks. When everything looks delivered, you get one “project delivery” approval.</li>
+            <li><b className="font-medium text-ink">Work</b> — idle teammates pick up their next task.</li>
+          </ol>
+          <p className="mt-1.5">It only runs inside the working hours below, and each teammate stops for the day at their token budget.</p>
+        </div>
+      </div>
+      <fieldset className="border-t border-line px-5 py-4">
+        <legend className="sr-only">Working hours</legend>
+        <div className="text-[13px] font-medium">Working hours</div>
+        <p className="mb-2.5 text-xs text-muted">When the team may work on its own, in the company timezone{draft.timezone ? ` (${draft.timezone})` : ''}.</p>
+        <div className="space-y-2">
+          <label className="flex cursor-pointer items-center gap-2.5 text-[13px]">
+            <input type="radio" name="working-hours" checked={!custom} onChange={() => set({ working_hours: '' })}
+              className="size-4 accent-[var(--color-accent)]" />
+            Always (24×7)
+          </label>
+          <label className="flex cursor-pointer items-center gap-2.5 text-[13px]">
+            <input type="radio" name="working-hours" checked={custom} onChange={() => set({ working_hours: formatWorkingHours(shown) })}
+              className="size-4 accent-[var(--color-accent)]" />
+            Only on certain days and hours
+          </label>
+        </div>
+        {custom && (
+          <div className="mt-3 flex flex-wrap items-end gap-2">
+            <Field label="From">
+              <Select value={shown.from} onChange={e => setHours({ from: e.target.value })} className="w-24">
+                {DAYS.map(d => <option key={d} value={d}>{d}</option>)}
+              </Select>
+            </Field>
+            <Field label="To">
+              <Select value={shown.to} onChange={e => setHours({ to: e.target.value })} className="w-24">
+                {DAYS.map(d => <option key={d} value={d}>{d}</option>)}
+              </Select>
+            </Field>
+            <Field label="Start">
+              <Input type="time" value={shown.start} onChange={e => setHours({ start: e.target.value })} className="w-32" required />
+            </Field>
+            <Field label="End">
+              <Input type="time" value={shown.end} onChange={e => setHours({ end: e.target.value })} className="w-32" required />
+            </Field>
+            {!malformed && draft.working_hours && <span className="pb-2 font-mono text-[12px] text-faint">{draft.working_hours}</span>}
+          </div>
+        )}
+        {malformed && <p role="alert" className="mt-2 text-[12.5px] text-bad">The saved value “{malformed}” isn't valid — change any field above to replace it.</p>}
+        {!malformed && problem && <p role="alert" className="mt-2 text-[12.5px] text-bad">{problem}</p>}
+        {custom && !problem && parseWorkingHours(draft.working_hours) && shown.start > shown.end && (
+          <p className="mt-2 text-[12px] text-muted">The end is before the start, so this runs overnight.</p>
+        )}
+      </fieldset>
+    </Card>
   )
 }
 

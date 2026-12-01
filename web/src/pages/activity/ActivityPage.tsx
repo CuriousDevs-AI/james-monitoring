@@ -1,9 +1,11 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { Activity, AlertTriangle, CheckCircle2, Clock, Download, HeartPulse, RefreshCw, Search, ShieldOff, XCircle } from 'lucide-react'
+import { Activity, AlertTriangle, BellRing, CheckCircle2, Clock, Download, HeartPulse, RefreshCw, Search, ShieldOff, XCircle } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { useNavigate, useParams } from 'react-router-dom'
 import { api, getKey } from '@/lib/api'
 import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
+import { AlertsPanel } from './AlertsPanel'
 import { Avatar, Badge, Button, Card, CardHeader, cx, Empty, ErrorNote, Input, PageHeader, Select, Spinner, Tabs, type Tone } from '@/components/ui'
 
 interface AuditRow { ts: number; at: string; kind: string; who: string; action: string; target?: string; via?: string; detail?: string }
@@ -23,11 +25,15 @@ const KIND: Record<string, [Tone, string]> = {
   model: ['bad', 'model'], system: ['warn', 'system'], login: ['info', 'sign-in'],
 }
 const PAGE = 150
-type Tab = 'audit' | 'health'
+type Tab = 'audit' | 'health' | 'alerts'
+const TAB_IDS: Tab[] = ['audit', 'alerts', 'health']
 
 export default function ActivityPage() {
   const { can } = useSession()
-  const [tab, setTab] = useState<Tab>('audit')
+  const params = useParams()
+  const nav = useNavigate()
+  const tab: Tab = TAB_IDS.includes(params.tab as Tab) ? params.tab as Tab : 'audit'
+  const setTab = (t: Tab) => nav(t === 'audit' ? '/activity' : `/activity/${t}`, { replace: true })
   return (
     <div className="mx-auto max-w-[1180px] px-4 py-7 sm:px-8">
       <PageHeader title="Activity & health"
@@ -38,10 +44,11 @@ export default function ActivityPage() {
         <div className="mb-5">
           <Tabs value={tab} onChange={setTab} items={[
             { value: 'audit', label: <><Activity className="size-4" />Audit log</> },
+            { value: 'alerts', label: <><BellRing className="size-4" />Alerts</> },
             { value: 'health', label: <><HeartPulse className="size-4" />System health</> },
           ]} />
         </div>
-        {tab === 'audit' ? <Audit /> : <HealthPanel />}
+        {tab === 'audit' ? <Audit /> : tab === 'alerts' ? <AlertsPanel /> : <HealthPanel />}
       </>}
     </div>
   )

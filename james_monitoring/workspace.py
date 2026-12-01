@@ -209,6 +209,23 @@ class Workspace:
             self.write(rel, "\n".join(out).rstrip("\n") + "\n")
         return {"ok": True}
 
+    def replace_memory_notes(self, member_id: str, expected: list[str], new: list[str]) -> bool:
+        """Swap the "## Notes" entries for `new` (memory consolidation) — only if they are still exactly
+        `expected`. Corrections and hand-written parts are kept verbatim. False if the file changed meanwhile."""
+        rel = f"team/{member_id}/memory.md"
+        with path_lock(self.root / rel):
+            corr, notes, other = self._memory_sections(member_id)
+            if [x for x in notes if x.startswith("- ")] != expected:
+                return False
+            head = list(other)
+            while head and not head[-1].strip():
+                head.pop()
+            if not head:
+                head = [f"# Memory — {member_id}", "", "Newest last. Corrections from the owner are binding."]
+            out = head + ([""] + [self.CORR, *corr] if corr else []) + ([""] + [self.NOTES, *new] if new else [])
+            self.write(rel, "\n".join(out).rstrip("\n") + "\n")
+        return True
+
     def remember(self, member_id: str, note: str, pinned: bool = False) -> None:
         """Add one entry: the file is only ever *inserted into*, so hand-written parts are never touched."""
         note = " ".join(str(note or "").split())

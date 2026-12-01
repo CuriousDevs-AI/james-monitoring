@@ -22,7 +22,7 @@ const WANTS: Record<string, string> = {
   create_task: 'create a task', update_task: 'update a task (status, dates)', write_file: 'save a document in docs/',
   message_agent: 'message a teammate', post_group: 'post in All hands', post_room: 'post in a project room',
   run_code: 'run the coding tool on a branch',
-  web_search: 'search the web', fetch_url: 'read a web page',
+  web_search: 'search the web', fetch_url: 'read a web page', research: 'research a question with cited sources',
   call_api: 'call a platform’s API', deploy: 'deploy a site',
   browser_open: 'open a page in the isolated browser', browser_read: 'read the page in the isolated browser',
   browser_click: 'click something in the isolated browser', browser_type: 'type into a field in the isolated browser',
@@ -32,6 +32,7 @@ const WANTS: Record<string, string> = {
 const DESC: Record<string, string> = {
   web_search: 'Look things up with the search provider set in Integrations → Web tools. Results come with links to cite.',
   fetch_url: 'Read a public page as plain text. Private and local addresses are always blocked.',
+  research: 'Search, read up to 3 pages (thorough: 8) and get a cited answer. Claims citing pages that weren’t read are dropped. Uses the Research model.',
   call_api: 'Use a Vault entry’s API base URL. Writes also follow that entry’s Vault rule.',
   deploy: 'Publish the project with Vercel or Netlify. Always asks you, whatever is set here; its Vault token follows that entry’s rule too.',
   browser_open: 'Open a page on one of that site’s allowed domains.',
@@ -46,7 +47,7 @@ const DEFAULT_LEVEL: Record<string, string> = {
 }
 const GROUPS: { title: string; match: (a: string) => boolean }[] = [
   { title: 'Browser', match: a => a.startsWith('browser_') },
-  { title: 'Web & APIs', match: a => ['web_search', 'fetch_url', 'call_api', 'deploy'].includes(a) },
+  { title: 'Web & APIs', match: a => ['web_search', 'fetch_url', 'research', 'call_api', 'deploy'].includes(a) },
   { title: 'Work', match: () => true },
 ]
 const ORDER = ['Work', 'Web & APIs', 'Browser']

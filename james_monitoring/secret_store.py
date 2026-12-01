@@ -81,6 +81,31 @@ class SecretStore:
             # Native exceptions can include sensitive inputs; never forward their text.
             raise SecretStoreError("Keychain save failed or access was denied. Check saved entries before retrying.") from None
 
+    def delete(self, names: list[str]) -> None:
+        """Remove stored credentials (missing ones are ignored)."""
+        names = [n for n in names if n]
+        for n in names:
+            self._name(n)
+        if not names:
+            return
+        if self.backend == "env":
+            from .fileio import atomic_write, path_lock
+            env_path = self.base / ".env"
+            with path_lock(env_path):
+                if env_path.exists():
+                    keep = [line for line in env_path.read_text().splitlines()
+                            if line.lstrip().startswith("#") or line.split("=", 1)[0].strip() not in names]
+                    atomic_write(env_path, "\n".join(keep).rstrip("\n") + ("\n" if keep else ""), mode=0o600)
+            for n in names:
+                os.environ.pop(n, None)
+            return
+        backend = self._keychain()
+        for n in names:
+            try:
+                backend.delete_password(self.service, n)
+            except Exception:  # noqa: BLE001 — already gone (or denied): never forward native error text
+                pass
+
     def status(self, name: str) -> str:
         """Presentation only: an unavailable store is not an absent credential. Reads still raise."""
         try:
