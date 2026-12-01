@@ -1234,7 +1234,7 @@ class Runtime:
         purpose = self._purpose(ev)
         context, charter, memory_text = self._budgeted_context(m, ev, purpose)
         # Only the tools this person was granted (on this project) are described: least privilege.
-        granted = lambda tool: self.cfg.tool_granted(m, tool, ev.project)   # noqa: E731
+        granted = lambda tool: self.cfg.tool_granted(m, tool_of(tool) or tool, ev.project)   # noqa: E731
         bspec = browser_spec(self.cfg.browser, m.id) if not m.assistant and granted("browser") else ""
         ts = self.cfg.tools
         tsettings = replace(ts, search_provider=ts.search_provider if granted("web_search") else "none",
@@ -1736,6 +1736,9 @@ class Runtime:
         question = rs.clean_question(a.get("question") or a.get("query"))
         depth = a.get("depth") if a.get("depth") in rs.DEPTHS else "quick"
         purpose = next((p for p in ("research", "work") if self.cfg.model_routes.get(p)), "research")
+        ts = self.cfg.tools                # search only with a web_search grant; pages only as fetch_url allows
+        tsettings = (ts if self.cfg.tool_granted(m, "web_search", pid)
+                     else replace(ts, search_provider="none"))
         try:
             llm = self.llm_for(m, pid, purpose)
         except LLMError as e:
@@ -1750,7 +1753,7 @@ class Runtime:
             spent.append(res)
             return res
         try:
-            out = await _a.to_thread(rs.run_research, question, depth, a.get("urls"), self.cfg.tools,
+            out = await _a.to_thread(rs.run_research, question, depth, a.get("urls"), tsettings,
                                      self.cfg.secret_store.get, complete)
         finally:
             for res in spent:

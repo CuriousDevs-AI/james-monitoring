@@ -171,3 +171,8 @@ def test_member_api_tools(app):
     app.project_settings_save({"id": "shop", "agents": {"riya": {"tools": ["fetch_url"]}}})
     assert app.rt.cfg.tool_grant(app.rt.cfg.member("riya"), "shop") == ["fetch_url"]
     assert app.project_settings("shop")["agents"]["riya"]["tools"] == ["fetch_url"]
+
+
+def test_research_needs_the_fetch_grant_and_searches_only_with_web_search():
+    from james_monitoring.config import tool_of
+    assert tool_of("research") == "fetch_url" and tool_of("browser_open") == "browser" and tool_of("remember") == ""

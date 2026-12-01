@@ -24,10 +24,11 @@ team:
 projects:
   shop:
     agents:
-      rita: { tools: [fetch_url] }        # on this project only (overrides her own grant)
+      rita: { tools: [fetch_url] }        # on this project only (overrides their own grant)
 ```
 
-Tool names: `web_search`, `fetch_url`, `call_api`, `deploy`, `browser` (all `browser_*` actions). The most
+Tool names: `web_search`, `fetch_url`, `call_api`, `deploy`, `browser` (all `browser_*` actions). `research` reads
+pages, so it needs `fetch_url`; it searches only with `web_search` too (otherwise it reads the URLs it was given). The most
 specific grant wins: person-on-project → person → everything the company enabled.
 
 - The agent's prompt describes **only** granted tools.

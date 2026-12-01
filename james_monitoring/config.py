@@ -68,6 +68,8 @@ def tool_of(action: str) -> str:
     """The grantable tool an action uses ("" for actions that aren't outside tools)."""
     if action.startswith("browser_"):
         return "browser"
+    if action == "research":            # research reads pages: it needs the fetch grant (search only if granted)
+        return "fetch_url"
     return action if action in AGENT_TOOLS else ""
 
 
