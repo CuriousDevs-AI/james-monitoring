@@ -10,6 +10,60 @@ export interface SettingsData {
   permissions?: Record<string, string>
   sync?: { mirror_owner?: boolean; channel?: string }
   slack?: { owner_user_ids?: string[] }
+  alerts?: Partial<AlertsDraft> & { channels?: { telegram?: boolean; slack?: boolean } }
+  alert_channels?: { telegram?: boolean; slack?: boolean; quiet_hours?: string[] }
+}
+
+/** Settings → Company → Alerts (config `alerts:`, validated by alerts.parse_alert_settings). */
+export interface AlertsDraft {
+  rules: Record<string, boolean>
+  model_fails: number; approval_hours: number; approval_urgent_hours: number; stuck_hours: number
+  no_progress_hours: number; disk_min_gb: number; cooldown_hours: number; critical_repeat_hours: number
+  telegram: boolean; slack: boolean; critical_bypass_quiet: boolean; digest: boolean
+}
+
+export const ALERT_RULES: [string, string, string][] = [
+  ['model', 'Model failing', 'An agent’s model keeps failing, or the Models check found a broken model.'],
+  ['signin', 'CLI sign-in expired', 'Claude/Codex CLI or a provider key was rejected.'],
+  ['budget', 'Over token budget', 'An agent used today’s budget and stopped.'],
+  ['engine', 'Engine & scheduled jobs', 'An engine tick failed, or a scheduled job waits for your acknowledgement.'],
+  ['approvals', 'Approvals waiting', 'Approvals waiting longer than the hours below.'],
+  ['stuck', 'Tasks stuck', 'Tasks in review or blocked too long.'],
+  ['no_progress', 'Project not moving', 'An active project with no task change while the engine is on.'],
+  ['push', 'Repo sync failing', 'The team repo can’t push or commit, or GitHub sync fails.'],
+  ['vault', 'Vault credential missing', 'A configured connector’s Vault entry or secret is missing.'],
+  ['disk', 'Disk space low', 'Free disk space below the limit below.'],
+]
+
+const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
+
+export function toAlertsDraft(a: SettingsData['alerts']): AlertsDraft {
+  const rules: Record<string, boolean> = {}
+  for (const [k] of ALERT_RULES) rules[k] = a?.rules?.[k] !== false
+  return {
+    rules,
+    model_fails: num(a?.model_fails, 3), approval_hours: num(a?.approval_hours, 8),
+    approval_urgent_hours: num(a?.approval_urgent_hours, 2), stuck_hours: num(a?.stuck_hours, 48),
+    no_progress_hours: num(a?.no_progress_hours, 12), disk_min_gb: num(a?.disk_min_gb, 2),
+    cooldown_hours: num(a?.cooldown_hours, 6), critical_repeat_hours: num(a?.critical_repeat_hours, 4),
+    telegram: a?.channels?.telegram !== false, slack: a?.channels?.slack !== false,
+    critical_bypass_quiet: a?.critical_bypass_quiet !== false, digest: a?.digest !== false,
+  }
+}
+
+export function alertsBody(a: AlertsDraft) {
+  const { telegram, slack, ...rest } = a
+  return { ...rest, channels: { telegram, slack } }
+}
+
+export function alertsError(a: AlertsDraft): string | null {
+  const pos = (n: number) => Number.isFinite(n) && n > 0
+  if (!Number.isInteger(a.model_fails) || a.model_fails < 1) return 'Alerts: model failures must be a whole number, at least 1.'
+  if (![a.approval_hours, a.approval_urgent_hours, a.stuck_hours, a.no_progress_hours, a.disk_min_gb].every(pos))
+    return 'Alerts: thresholds must be more than 0.'
+  if (a.approval_urgent_hours > a.approval_hours) return 'Alerts: urgent approvals can’t wait longer than other approvals.'
+  if (!(a.cooldown_hours >= 0) || !(a.critical_repeat_hours >= 0)) return 'Alerts: cooldown and repeat can’t be negative.'
+  return null
 }
 
 export interface Draft {
@@ -20,6 +74,7 @@ export interface Draft {
   mirror_owner: boolean; slack_owner_ids: string; channel: string
   /** Autonomy: minutes between flow ticks (0 = off) and when it may run ("" = always). */
   flow_minutes: number; working_hours: string
+  alerts: AlertsDraft
 }
 
 export type SetDraft = (patch: Partial<Draft> | ((d: Draft) => Partial<Draft>)) => void
@@ -47,6 +102,7 @@ export function toDraft(s: SettingsData, git?: { name?: string; email?: string }
     channel: s.sync?.channel ?? '',
     flow_minutes: Number(s.monitor?.flow_minutes ?? 0) || 0,
     working_hours: (s.monitor?.working_hours ?? '').split(/\s+/).filter(Boolean).join(' '),
+    alerts: toAlertsDraft(s.alerts),
   }
 }
 
@@ -58,6 +114,7 @@ export function toBody(d: Draft) {
     git_name: d.git_name, git_email: d.git_email, permissions: d.permissions,
     mirror_owner: d.mirror_owner, slack_owner_ids: d.slack_owner_ids, channel: d.channel,
     flow_minutes: d.flow_minutes, working_hours: d.working_hours,
+    alerts: alertsBody(d.alerts),
   }
 }
 

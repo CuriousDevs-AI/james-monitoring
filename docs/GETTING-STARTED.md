@@ -79,6 +79,25 @@ invoice** — Foundry never creates or sends one on its own.
 
 Money data stays in `.jm/money.json` (private, mode 0600, never in git).
 
+## 7. Alerts
+
+Foundry tells you when something needs you or is broken — once, not on every check. It watches: a model that keeps
+failing (or failed the Models check), an expired Claude/Codex CLI sign-in or rejected key, an agent over its token
+budget, a failed engine tick or a scheduled job waiting for your acknowledgement, approvals waiting too long (money,
+bids, starts and deliveries sooner), tasks stuck in review/blocked, an active project not moving while the engine is
+on, repo push/commit/GitHub sync failures, a connector's missing Vault credential, and low disk space.
+
+- **Where**: always in the console — the bell, a red banner on **Mission control** for open critical alerts (with
+  **Fix** and **Acknowledge**), and **Activity → Alerts** (filters, acknowledge, snooze, resolve). Critical and
+  warning alerts also go to your Telegram/Slack (the manager's chat) when connected; info alerts stay in the console.
+- **No spam**: each alert has a stable id; it notifies once, closes by itself when the problem clears, and doesn't
+  ping again within the cooldown if it comes back. Critical alerts repeat every few hours until you acknowledge or
+  snooze them. During quiet hours warnings wait until morning; critical ones ring unless you turn that off.
+- **Daily digest** (optional): one message at the daily report time listing open warnings and info alerts.
+- **Settings → Company → Alerts** (owner/admin): turn alert types on/off, set thresholds in hours, pick channels,
+  quiet-hours behaviour and the digest. Stored under `alerts:` in `config.yaml`. Alert state lives in
+  `.jm/alerts.json`; acknowledgements and snoozes are in the audit log.
+
 ## Safety you can rely on
 
 - Nothing is sent, bid, published, deployed or spent without your approval in the console.

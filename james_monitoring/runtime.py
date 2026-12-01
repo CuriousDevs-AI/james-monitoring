@@ -2785,6 +2785,11 @@ class Runtime:
         await self.bus.post_group(self.cfg.monitor.id, text)
         head = text.split("## Headline", 1)[-1].strip().split("\n", 1)[0] if "## Headline" in text else ""
         await self.bus.send_owner(self.cfg.monitor.id, f"📊 Today's report is in All hands ({rel}).\n{head}")
+        try:
+            from .alerts import send_digest
+            await send_digest(self)
+        except Exception:  # noqa: BLE001 - the digest never blocks the report
+            log.exception("alert digest failed")
         return rel
 
     def housekeeping(self) -> list[str]:
@@ -2807,8 +2812,15 @@ class Runtime:
             await self.bus.send_owner(self.cfg.monitor.id, f"⏱ {line}")
         await self.drain_queue()                      # e.g. yesterday's over-budget messages
         mgr = self.cfg.monitor
+        from .alerts import settings_of
+        covered = settings_of(self.cfg)
         for alert in checks(self.cfg, self.ws, self.tasks, self.asks):
-            if alert.owner:
+            # Model failures and repo sync problems reach the founder through alerts.py (deduped, with
+            # cooldowns and quiet hours) — not twice. The personal assistant's stay private, here.
+            dup = not alert.private_to and (
+                (alert.key.startswith("err:") and covered.on("model"))
+                or (alert.key in ("push", "commit", "github") and covered.on("push")))
+            if alert.owner and not dup:
                 await self.bus.send_owner(alert.private_to or mgr.id, alert.text, urgent=alert.incident)
             if alert.incident and not alert.private_to:
                 await self.bus.post_group(mgr.id, f"🚨 INCIDENT — {alert.text}")
@@ -2818,6 +2830,16 @@ class Runtime:
                     "inbox", f"{mgr.name} here: {alert.text}. What's the plan? Update the task (status, log, date) "
                              f"or tell me exactly what you need.", sender=mgr.id, task=alert.task,
                     meta={"reply_to": mgr.id})))
+        await self.run_alerts()
+
+    async def run_alerts(self) -> list:
+        """Evaluate the alert rules and notify what is due (alerts.py). Never raises."""
+        from .alerts import run_alerts
+        try:
+            return await run_alerts(self)
+        except Exception:  # noqa: BLE001 - alerts must never break the checks or the engine
+            log.exception("alerts failed")
+            return []
 
     def blocked_on_member(self, m: Member, tasks: list | None = None) -> list:
         return [t for t in (tasks if tasks is not None else self.tasks.all())
@@ -2853,10 +2875,17 @@ class Runtime:
         try:
             async with self._flow_lock:
                 digest = await run_flow(self)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             log.exception("flow tick failed")
             self._audit("system", "foundry", "flow tick failed", "", "")
+            err = f"{type(e).__name__}: {str(e)[:200]}"
+            self.ws.update_state(lambda s: s.__setitem__("flow_error", {
+                "at": now(self.cfg.timezone).isoformat(timespec="seconds"), "error": err}))
+            await self.run_alerts()
             return ""
+        if self.ws.state().get("flow_error"):
+            self.ws.update_state(lambda s: s.pop("flow_error", None))
+        await self.run_alerts()
         if digest:
             self._audit("system", "foundry", "flow", "", digest[:1500])
         return digest

@@ -24,6 +24,9 @@ from pathlib import Path
 
 import yaml
 
+from .alerts import parse_alert_settings
+from .alerts import settings_of as alert_settings_of
+from .alerts import settings_raw as alert_settings_raw
 from .asks import AskError
 from .chat import BACKCHANNEL, PROJECT_ROOM, TEAM_ROOM
 from .commands import ack_assignment
@@ -1078,8 +1081,14 @@ class App:
                     k = (chk.get("label", c.provider), c.model, chk["detail"], chk.get("fix", ""))
                     problems.setdefault(k, []).append(f"{scope}" + (f" fallback {i}" if i else " route"))
         oc = cx._cached("opencode-info", 60, cx.opencode_info)
-        return {"ok": not problems, "problems": [{"label": k[0], "model": k[1], "detail": k[2], "fix": k[3],
-                                                  "who": v} for k, v in problems.items()],
+        found = [{"label": k[0], "model": k[1], "detail": k[2], "fix": k[3], "who": v} for k, v in problems.items()]
+        from .util import now as _now
+        stamp = _now(cfg.timezone).isoformat(timespec="seconds")
+        try:                                    # the alert rules read the last Models check (alerts.py)
+            self.rt.ws.update_state(lambda s: s.__setitem__("models_probe", {"at": stamp, "problems": found}))
+        except Exception:  # noqa: BLE001
+            log.exception("could not record the models check")
+        return {"ok": not problems, "problems": found,
                 "opencode": {k: oc.get(k) for k in ("installed", "version", "credentials", "install")}}
 
     def test_model(self, b: dict) -> dict:
@@ -2315,17 +2324,34 @@ class App:
                         detail=" ".join(str(x.get("text", "")).split())[:160], ts=x.get("ts", 0),
                         link={"room": room, "i": x["i"]})
         if can(user, "admin"):
-            hb = rt.ws.state().get("heartbeat", {})
-            for mid, v in hb.items():
-                if v.get("error") and cfg.member(mid):
-                    add(id=f"model:{mid}:{hashlib.sha1(v['error'].encode()).hexdigest()[:8]}", kind="model",
-                        tone="danger", title=f"{rt.name_of(mid)}'s AI model is failing", detail=v["error"][:160],
-                        ts=self._ts(v.get("last")), link={"view": "settings", "tab": "models"})
+            from .alerts import listing as alert_listing
+            from .alerts import settings_of as alert_settings
             st = rt.ws.state()
-            for key, label in (("push_error", "The team repo can't push"), ("commit_error", "Team repo commits fail")):
-                if st.get(key):
-                    add(id=f"sys:{key}:{hashlib.sha1(str(st[key]).encode()).hexdigest()[:8]}", kind="system",
-                        tone="danger", title=label, detail=str(st[key])[:160], ts=_t.time(), link={"view": "activity"})
+            covered = alert_settings(cfg)
+            if not covered.on("model"):            # the alert rules cover these when they're on
+                for mid, v in (st.get("heartbeat") or {}).items():
+                    m = cfg.member(mid)
+                    if v.get("error") and m and not m.assistant:
+                        add(id=f"model:{mid}:{hashlib.sha1(v['error'].encode()).hexdigest()[:8]}", kind="model",
+                            tone="danger", title=f"{rt.name_of(mid)}'s AI model is failing", detail=v["error"][:160],
+                            ts=self._ts(v.get("last")), link={"view": "models"})
+            if not covered.on("push"):
+                for key, label in (("push_error", "The team repo can't push"), ("commit_error", "Team repo commits fail")):
+                    if st.get(key):
+                        add(id=f"sys:{key}:{hashlib.sha1(str(st[key]).encode()).hexdigest()[:8]}", kind="system",
+                            tone="danger", title=label, detail=str(st[key])[:160], ts=_t.time(), link={"view": "activity"})
+            try:
+                open_alerts = alert_listing(rt)["open"]
+            except Exception:  # noqa: BLE001 - a damaged alert file never breaks the bell
+                log.exception("alerts unreadable")
+                open_alerts = []
+            for al in open_alerts:
+                if al["acked"] or al["snoozed"]:
+                    continue
+                add(id=f"alert:{al['id']}:{al.get('first_seen', '')}", kind="alert",
+                    tone={"critical": "danger", "warn": "warning"}.get(al["severity"], "info"),
+                    title=al["title"], detail=str(al.get("detail", ""))[:160], ts=self._ts(al.get("last_seen")),
+                    link=al.get("link") or {"view": "activity", "tab": "alerts"}, severity=al["severity"])
             for s in (st.get("stuck") or [])[-3:]:
                 add(id=f"stuck:{s.get('member')}:{s.get('at')}", kind="system", tone="warning",
                     title=f"{rt.name_of(s.get('member', ''))} got stuck and was stopped", detail=s.get("room", ""),
@@ -2354,6 +2380,16 @@ class App:
             per[user["id"]] = (list(per.get(user["id"]) or []) + [i for i in ids if i not in (per.get(user["id"]) or [])])[-2000:]
         self.rt.ws.update_state(fn)
         return self.notifications(user)
+
+    # -- alerts (alerts.py) ---------------------------------------------------------------------
+    def alerts_list(self) -> dict:
+        from .alerts import listing
+        return listing(self.rt)
+
+    def alerts_post(self, b: dict, user: dict) -> dict:
+        from .alerts import act
+        alert = act(self.rt, str(b.get("action", "")), str(b.get("id", "")), user["name"], b.get("hours"))
+        return {"alert": alert, **self.alerts_list()}
 
     def schedule_runs(self) -> dict:
         history = ScheduleHistory(self.rt.ws.root)
@@ -3215,7 +3251,10 @@ class App:
                 "budget": raw.get("budget", {}), "telegram": raw.get("telegram", {}),
                 "workspace": raw.get("workspace", {}), "executor": raw.get("executor", {}),
                 "permissions": self.rt.cfg.permissions, "slack": {k: v for k, v in (raw.get("slack") or {}).items()},
-                "sync": {"mirror_owner": self.rt.cfg.mirror_owner, "channel": self.rt.cfg.default_channel_raw}}
+                "sync": {"mirror_owner": self.rt.cfg.mirror_owner, "channel": self.rt.cfg.default_channel_raw},
+                "alerts": alert_settings_raw(alert_settings_of(self.rt.cfg)),
+                "alert_channels": {"telegram": bool(self.gw), "slack": bool(self.slack),
+                                   "quiet_hours": list(self.rt.cfg.quiet_hours or [])}}
 
     @config_txn
     def settings_save(self, b: dict) -> dict:
@@ -3286,6 +3325,8 @@ class App:
             raw.setdefault("sync", {})["channel"] = ch
         if "mirror_owner" in b:
             raw.setdefault("sync", {})["mirror_owner"] = bool(b["mirror_owner"])
+        if "alerts" in b:                                       # validated; ValueError → 400 with the reason
+            raw["alerts"] = alert_settings_raw(parse_alert_settings(b["alerts"]))
         self.save_raw(raw)
         self.load()
         return {"ok": True}
@@ -3422,6 +3463,7 @@ GET_PERMS = {
     "/api/health": "admin", "/api/studio/templates": "admin", "/api/reminders": "owner", "/api/users": "owner",
     "/api/model_login": "admin", "/api/connections/login": "admin",
     "/api/browser": "admin",
+    "/api/alerts": "read",
 }
 POST_PERMS = {
     "/api/project/resources": "admin",
@@ -3450,13 +3492,15 @@ POST_PERMS = {
     "/api/connections/login": "admin", "/api/model_login/input": "admin", "/api/model_login/cancel": "admin",
     "/api/model_key": "admin",
     "/api/browser/login": "owner", "/api/browser/stop": "admin", "/api/browser/pause": "admin",
+    "/api/alerts": "admin",
 }
 # Console actions that are recorded in the audit log by the generic hook (decisions are recorded by the runtime,
 # chat is its own record; probes and codes that change nothing — or carry secrets — are not recorded).
 NO_AUDIT = {"/api/chat", "/api/ask", "/api/ask/reconcile", "/api/token", "/api/links", "/api/member_status", "/api/model_check",
             "/api/test_model", "/api/connections/test", "/api/model_login/input", "/api/slack/code",
             "/api/telegram/code", "/api/notifications/read", "/api/studio/try", "/api/upload", "/api/upload_folder",
-            "/api/telegram/detect", "/api/slack/detect"}
+            "/api/telegram/detect", "/api/slack/detect",
+            "/api/alerts"}                      # acks/snoozes are audited by alerts.act with their own labels
 AUDIT_LABEL = {"/api/money": "money", "/api/tasks": "create task", "/api/task": "task", "/api/projects": "save project",
                "/api/secrets": "save credential", "/api/vault": "vault",
                "/api/project/members": "project team", "/api/project/settings": "project settings",
@@ -3646,6 +3690,7 @@ def make_handler(app: App, key: str):
                     "/api/studio/templates": lambda: app.studio_templates(),
                     "/api/reminders": lambda: app.reminders(),
                     "/api/users": lambda: app.users_list(),
+                    "/api/alerts": lambda: app.alerts_list(),
                 }
                 return self._json(200, routes[path]())
             except PermissionError as e:
@@ -3829,6 +3874,7 @@ def make_handler(app: App, key: str):
                 "/api/browser/login": lambda: app.browser_login(b, user),
                 "/api/browser/stop": lambda: app.browser_stop(b),
                 "/api/browser/pause": lambda: app.browser_pause(b),
+                "/api/alerts": lambda: app.alerts_post(b, user),
             }
             return routes[path]()
     return H

@@ -248,6 +248,7 @@ class Config:
     flow_minutes: int = 0          # the autonomy engine's tick (0 = off): reviews, replenish, keep people working
     working_hours: str = ""        # "" / "24x7" = always, or "Mon-Sat 09:00-21:00"
     max_parallel: int = 3          # people working at once in a work session (monitor.max_parallel)
+    alerts: "Any" = None           # alerts.AlertSettings (which alerts, thresholds, channels, digest)
 
     @property
     def assistants(self) -> list[Member]:
@@ -394,6 +395,14 @@ def _opportunities(raw: Any):
     from .opportunities import parse_profile
     try:
         return parse_profile(raw)
+    except (ValueError, TypeError) as e:
+        raise ConfigError(f"config: {e}") from None
+
+
+def _alerts(raw: Any):
+    from .alerts import parse_alert_settings
+    try:
+        return parse_alert_settings(raw)
     except (ValueError, TypeError) as e:
         raise ConfigError(f"config: {e}") from None
 
@@ -644,6 +653,7 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
         browser=_browser(raw.get("browser")),
         tools=_tools(raw.get("tools")),
         opportunities=_opportunities(raw.get("opportunities")),
+        alerts=_alerts(raw.get("alerts")),
     )
     cfg.slack.secret_store = secret_store
     models = [cfg.llm, *cfg.model_routes.values()]

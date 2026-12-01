@@ -55,7 +55,7 @@ function Routes() {
       { path: 'approvals', element: <ApprovalsPage /> },
       { path: 'reports', element: <ReportsPage /> },
       { path: 'money/:tab?', element: <MoneyPage /> },
-      { path: 'activity', element: <ActivityPage /> },
+      { path: 'activity/:tab?', element: <ActivityPage /> },
       { path: 'settings/:tab?', element: <SettingsPage /> },
       { path: '*', element: <Navigate to="/home" replace /> },
     ],

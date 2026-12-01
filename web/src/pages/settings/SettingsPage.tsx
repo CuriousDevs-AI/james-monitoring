@@ -13,7 +13,7 @@ import { DraftBar, useSettingsDraft } from './useDraft'
 type TabId = 'company' | 'permissions' | 'access'
 interface TabDef { id: TabId; label: string; icon: LucideIcon; desc: string; owner?: boolean; draft?: boolean }
 const TABS: TabDef[] = [
-  { id: 'company', label: 'Company', icon: Building2, desc: 'Name, timezone, your git identity, the daily rhythm, the token budget and the coding tool.', draft: true },
+  { id: 'company', label: 'Company', icon: Building2, desc: 'Name, timezone, your git identity, the daily rhythm, the token budget, alerts and the coding tool.', draft: true },
   { id: 'permissions', label: 'Approvals policy', icon: ShieldCheck, desc: 'The company’s defaults for what people may do on their own, and what needs your approval first.', draft: true },
   { id: 'access', label: 'Access', icon: Lock, desc: 'Who else can open this console, and what they may do. Saves as you go.', owner: true },
 ]
@@ -71,7 +71,7 @@ function Settings() {
       if (!draft) return <div className="flex justify-center py-16"><Spinner className="size-5" /></div>
     }
     switch (id) {
-      case 'company': return <CompanyTab draft={draft!} set={set} customCommand={q.data?.executor?.command ?? []} />
+      case 'company': return <CompanyTab draft={draft!} set={set} customCommand={q.data?.executor?.command ?? []} alertChannels={q.data?.alert_channels} />
       case 'permissions': return <PermissionsTab draft={draft!} set={set} />
       case 'access': return <AccessTab />
     }

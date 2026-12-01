@@ -8,7 +8,7 @@ import { useSession } from '@/lib/session'
 import { useUI } from '@/layout/ui-state'
 import { Button, Dialog } from '@/components/ui'
 import { errText } from './text'
-import { draftError, same, toBody, toDraft, type Draft, type SetDraft, type SettingsData } from './draft'
+import { alertsError, draftError, same, toBody, toDraft, type Draft, type SetDraft, type SettingsData } from './draft'
 
 /** One editable copy of /api/settings. `keepPrefix`: leaving to a path that starts with it doesn't ask to save. */
 export function useSettingsDraft(keepPrefix: string) {
@@ -34,7 +34,7 @@ export function useSettingsDraft(keepPrefix: string) {
 
   const save = useMutation({
     mutationFn: (d: Draft) => {
-      const problem = draftError(d)
+      const problem = draftError(d) ?? alertsError(d.alerts)
       if (problem) throw new Error(problem)
       return api.post('/api/settings', toBody(d))
     },

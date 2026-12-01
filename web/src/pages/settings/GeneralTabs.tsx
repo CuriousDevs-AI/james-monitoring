@@ -5,8 +5,10 @@ import { useSession } from '@/lib/session'
 import { Button, Card, CardHeader, Field, Input, Select } from '@/components/ui'
 import { DAYS, draftError, formatWorkingHours, parseWorkingHours, type Draft, type SetDraft, type WorkingHours } from './draft'
 import { Checkbox } from './bits'
+import { AlertsCard } from './AlertsCard'
 
-export function CompanyTab({ draft, set, customCommand }: { draft: Draft; set: SetDraft; customCommand: string[] }) {
+export function CompanyTab({ draft, set, customCommand, alertChannels }:
+  { draft: Draft; set: SetDraft; customCommand: string[]; alertChannels?: { telegram?: boolean; slack?: boolean; quiet_hours?: string[] } }) {
   const { state } = useSession()
   const [time, setTime] = useState('')
   const addSession = () => {
@@ -66,6 +68,8 @@ export function CompanyTab({ draft, set, customCommand }: { draft: Draft; set: S
       </Card>
 
       <AutonomyCard draft={draft} set={set} />
+
+      <AlertsCard draft={draft} set={set} channels={alertChannels} />
 
       <Card>
         <CardHeader icon={<Bot />} title="Code tasks" />

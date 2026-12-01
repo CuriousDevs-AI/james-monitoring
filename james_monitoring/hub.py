@@ -154,6 +154,22 @@ class Hub:
         else:
             await self.post(room, from_id, text, kind="notice" if urgent else "msg")
 
+    async def send_alert(self, from_id: str, text: str, urgent: bool = False,
+                         channels: tuple[str, ...] = ("telegram", "slack")) -> None:
+        """An alert for the founder (alerts.py): written to the manager's 1:1 (the console) and pushed to each
+        enabled outside channel that is connected — a one-way notice, so it may reach both Telegram and Slack."""
+        if self.successor is not None:
+            return await self.successor.send_alert(from_id, text, urgent=urgent, channels=channels)
+        room = self.owner_room_for(from_id)
+        msg = self.chat.append(room, from_id, text, kind="notice" if urgent else "msg")
+        for t in list(self.transports):
+            if t.name in ("telegram", "slack") and t.name not in channels:
+                continue
+            try:
+                await t.deliver(room, msg)
+            except Exception:  # noqa: BLE001 - one broken channel never blocks the others
+                log.exception("%s could not deliver an alert", t.name)
+
     async def post_group(self, from_id: str, text: str, reply_to: int | None = None) -> None:
         await self.post(TEAM_ROOM, from_id, text)
 

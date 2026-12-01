@@ -12,6 +12,8 @@ import { Avatar, Badge, Button, Card, CardHeader, cx, Dialog, Empty, ErrorNote, 
 import { elapsed, liveMeta, useLive, waitedFor, type Dashboard, type LiveMember } from '@/pages/home/live'
 import { Banner, Tile, tokens, useNow } from '@/pages/home/parts'
 import { AcceptDialog, DecideDialog, RequestChangesDialog, type Decision } from '@/pages/inbox/dialogs'
+import { useAlertAction, useAlerts } from '@/features/alerts'
+import { openLink } from '@/features/palette/links'
 
 const NEEDS_LIMIT = 5
 
@@ -23,6 +25,8 @@ export default function Overview() {
   const q = useQuery({ queryKey: ['dashboard'], queryFn: () => api.get<Dashboard>('/api/dashboard') })
   const live = useLive()
   const tasksQ = useQuery({ queryKey: ['tasks'], queryFn: () => api.get<Task[]>('/api/tasks') })
+  const alertsQ = useAlerts()
+  const alertAct = useAlertAction()
   const [digest, setDigest] = useState<string | null>(null)
 
   const work = useMutation({
@@ -84,6 +88,16 @@ export default function Overview() {
               : <>A model check failed: {llmError}</>}
         </Banner>
       )}
+      {(alertsQ.data?.open ?? []).filter(a => a.severity === 'critical' && !a.acked && !a.snoozed).map(a => (
+        <Banner key={a.id} tone="bad" icon={<ShieldAlert />}
+          action={<div className="flex gap-2">
+            {a.link && Object.keys(a.link).length > 0 && <Button size="sm" onClick={() => openLink(a.link, ui.openTask)}>Fix</Button>}
+            {can('admin') && <Button size="sm" variant="ghost" loading={alertAct.isPending && alertAct.variables?.id === a.id}
+              onClick={() => alertAct.mutate({ action: 'ack', id: a.id })}>Acknowledge</Button>}
+          </div>}>
+          <b className="font-semibold">{a.title}</b>{a.detail ? <> — {a.detail}</> : null}
+        </Banner>
+      ))}
       {d.push_error && <Banner tone="bad" icon={<AlertTriangle />}
         action={can('admin') && <Button size="sm" onClick={() => nav('/activity')}>Details</Button>}>Couldn't push to GitHub: {d.push_error}</Banner>}
       {!!d.queued && <Banner tone="warn" icon={<Inbox />}>{d.queued} message{d.queued > 1 ? 's' : ''} waiting for paused or over-budget people — answered when they can work again.</Banner>}
