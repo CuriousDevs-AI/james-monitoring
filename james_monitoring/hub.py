@@ -118,6 +118,10 @@ class Hub:
             return True
         return self.home(room) == transport_name
 
+    def external(self, room: str) -> bool:
+        """Whether a post to this room leaves Foundry: a connected Telegram/Slack channel delivers it."""
+        return any(t.name in ("telegram", "slack") and self.delivers_to(room, t.name) for t in list(self.transports))
+
     def home(self, room: str) -> str:
         connected = tuple(t.name for t in self.transports if t.name in ("telegram", "slack"))
         return self.rt.cfg.channel_for(room, connected)

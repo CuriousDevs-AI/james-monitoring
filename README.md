@@ -862,8 +862,8 @@ organisation) instead of opening a public issue.
 
 Release blockers and acceptance evidence live in [DELIVERY.md](docs/DELIVERY.md). The highest-priority gaps are:
 
-- [ ] Durable background-code outcomes and task holds after executor errors/timeouts/cancellation
-- [ ] Complete side-effect receipts, including ungated actions and rejection-triggered PR closure
+- [ ] Durable background-code outcomes (caught executor errors/timeouts/cancellation already hold the task)
+- [x] Side-effect receipts for ungated outward actions and rejection-triggered PR closure (`.jm/effects.json`)
 - [x] Opt-in bounded inference fallback with configured destinations and OpenRouter free-only guard
 - [ ] Currency-denominated reservations and provider billing reconciliation
 - [ ] Executor-enforced per-agent/project connector grants

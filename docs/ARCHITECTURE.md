@@ -162,7 +162,8 @@ they're logged to `team/<id>/log.md`, visible with `/log`, and capped by `limits
   fallback; see [BUDGETS.md](BUDGETS.md).
 - **Failed coding commands are not merge-ready.** Their working branch remains available for inspection,
   their task is blocked, and no PR/merge approval is created when the executor returns an unsuccessful result.
-  Exceptions/timeouts and cancellation do not yet apply that same task hold; see [EXECUTION.md](EXECUTION.md).
+  Executor errors, timeouts and cancellation file an uncertain `code_recovery` request that holds the task until
+  the owner reconciles it; a hard crash mid-run still leaves no record (see [EXECUTION.md](EXECUTION.md)).
   A command's successful exit is not proof of tests.
 - **A hung turn is stopped** by the hub's watchdog (turn limit + 2 minutes). The person says so in the room, the
   lock is released, and it shows in Activity & health.
@@ -251,8 +252,11 @@ flowchart TD
 ```
 
 The diagram covers the approval handler, not every child operation. `run_code` handler success means the
-background task was started. Rejection-triggered PR closure and green/yellow effects do not yet have equivalent
-execution receipts. A held request cannot be approved again; reconciliation records evidence, not a retry.
+background task was started. Rejection-triggered PR closure and green/yellow outward effects (non-GET API calls,
+browser click/type/submit, posts that Telegram/Slack deliver) are recorded in a separate bounded journal
+(`.jm/effects.json`): started before, finished after, uncertain on error or interruption, which files an
+`effect_recovery` request in Execution recovery and refuses an identical effect until it is reconciled. Background
+coding results still have no execution record. A held request cannot be approved again; reconciliation records evidence, not a retry.
 Checks inside a started handler, such as the executor rejecting a changed merge head, take the conservative
 uncertain-outcome path even if no merge happened. Do not confuse these with preflight rejection before a receipt.
 Detailed boundaries and endpoints: [EXECUTION.md](EXECUTION.md).

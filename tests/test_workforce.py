@@ -596,3 +596,17 @@ def test_report_sees_a_block_on_the_founders_first_name(app):
     rep = build_report(app.rt.cfg, app.rt.ws, app.rt.tasks, app.rt.asks)
     assert "1 block(s) waiting on Maria Lopez" in rep and f"Unblock {t['id']}" in rep
     assert not on_owner(app.rt.cfg, "Mariana from marketing — the copy")     # whole words only
+
+
+def test_models_health_redacts_provider_detail_for_non_admins(app, monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    app.project_settings_save({"id": "site", "llm": {"provider": "openrouter", "model": "z-ai/glm-4.6"}})
+    full = app.models_health({"id": "ada", "name": "Ada", "role": "admin"})
+    assert full["status"] == "failing" and full["problems"]
+    details = {p["detail"] for p in full["problems"]}
+    for role in ("member", "viewer"):
+        h = app.models_health({"id": "v", "name": "V", "role": role})
+        assert h["ok"] is False and h["status"] == "failing"
+        for p in h["problems"]:
+            assert p["status"] == "failing" and p["fix"] == "" and p["detail"] not in details
+        assert [p["who"] for p in h["problems"]] == [p["who"] for p in full["problems"]]

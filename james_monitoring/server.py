@@ -625,15 +625,30 @@ class App:
             if p.permissions.get(a):
                 return "project"
             return "person" if m.permissions.get(a) else "company"
+        from .config import AGENT_TOOLS
+        avail = self.tools_available()
         people = []
         for m in cfg.project_members(pid):
-            people.append({"id": m.id, "name": m.name, "role": m.role,
+            pa = p.agents.get(m.id)
+            grant = cfg.tool_grant(m, pid)
+            people.append({"id": m.id, "name": m.name, "role": m.role, "assistant": m.assistant,
                            "model": self.rt.model_name(m, pid), "model_source": cfg.llm_source(m, pid),
                            "permissions": {a: {"level": cfg.permission(m, a, pid), "source": perm_source(m, a)}
-                                           for a in ACTION_TYPES}})
+                                           for a in ACTION_TYPES},
+                           # tools: this project's grant (None = inherit theirs); tools_own: their person grant
+                           "tools": None if pa is None or pa.tools is None else list(pa.tools),
+                           "tools_own": None if m.tools is None else list(m.tools),
+                           "tools_effective": [] if m.assistant else
+                           [t for t in AGENT_TOOLS if avail[t] and (grant is None or t in grant)]})
+        agents = {}
+        for mid, a in (raw.get("agents") or {}).items():      # each override carries `tools` (null = inherit)
+            a = dict(a or {})
+            a.setdefault("tools", None)
+            agents[str(mid)] = a
         return {"id": pid, "llm": raw.get("llm") or {}, "permissions": raw.get("permissions") or {},
-                "instructions": raw.get("instructions") or "", "agents": raw.get("agents") or {},
-                "company": {"llm": llm_view(cfg.llm), "permissions": cfg.permissions}, "people": people}
+                "instructions": raw.get("instructions") or "", "agents": agents,
+                "company": {"llm": llm_view(cfg.llm), "permissions": cfg.permissions, "tools_available": avail},
+                "tool_names": list(AGENT_TOOLS), "people": people}
 
     @config_txn
     def project_settings_save(self, b: dict) -> dict:
@@ -1110,7 +1125,12 @@ class App:
                 self.rt.ws.update_state(lambda s: s.__setitem__("models_probe", {"at": stamp, "problems": found}))
         except Exception:  # noqa: BLE001
             log.exception("could not record the models check")
-        return {"ok": not problems, "problems": found,
+        if not record:                          # a member/viewer sees which model is failing, never the provider's
+            found = [{**f, "detail": "Failing — an admin can see the details in Models.", "fix": "",  # diagnostics
+                      "status": "failing"} for f in found]
+        else:
+            found = [{**f, "status": "failing"} for f in found]
+        return {"ok": not problems, "status": "ok" if not problems else "failing", "problems": found,
                 "opencode": {k: oc.get(k) for k in ("installed", "version", "credentials", "install")}}
 
     def test_model(self, b: dict) -> dict:

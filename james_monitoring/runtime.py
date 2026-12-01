@@ -5,7 +5,9 @@ Transport-agnostic: Telegram (gateway.py) and the local CLI both talk to it thro
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import uuid
 import logging
 import re
 import threading
@@ -313,6 +315,10 @@ class Runtime:
         from .vault import Vault
         self.vault = Vault(self.ws.root)
         self.asks = AskStore(self.ws.root, cfg.timezone, cfg.ask_default_hours)
+        from .effects import EffectJournal
+        self.effects = EffectJournal(self.ws.root, cfg.timezone)
+        # one id per running process: a reload keeps it, so its in-flight effects aren't mistaken for interrupted
+        self._boot = shared._boot if shared is not None else uuid.uuid4().hex
         self.executor = Executor(cfg)
         self.executor.title_of = lambda tid: self.tasks.get(tid).title
         self._github = None
@@ -340,6 +346,8 @@ class Runtime:
             self._coding, self._ask_locks, self._gh_lock = shared._coding, shared._ask_locks, shared._gh_lock
             self._work_lock = getattr(shared, "_work_lock", self._work_lock)
             self._flow_lock = getattr(shared, "_flow_lock", self._flow_lock)
+        else:
+            self.recover_interrupted_effects()
 
     def llm_for(self, m: Member, project: str = "", purpose: str = "") -> LLM:
         """Each person can run on their own model (Claude, Codex, a local model…) — and on a project, on that
@@ -1714,8 +1722,12 @@ class Runtime:
                     body = json.loads(body)
                 except ValueError:
                     pass
-            return await _a.to_thread(webtools.api_request, self.vault.get(eid), secret, method,
-                                      str(a.get("path") or ""), body, s.blocked_hosts)
+            async with self._effect("call_api", m.id, self.describe(m, a),
+                                    {"entry": eid, "method": method, "path": a.get("path"), "body": body},
+                                    target=f"{eid} {method} {a.get('path') or ''}", task=str(a.get("task") or ev.task or ""),
+                                    project=pid, approved=str(ev.meta.get("approved") or ""), enabled=write):
+                return await _a.to_thread(webtools.api_request, self.vault.get(eid), secret, method,
+                                          str(a.get("path") or ""), body, s.blocked_hosts)
         if t == "deploy":
             if not s.deploy:
                 raise ToolError("deploys are turned off")
@@ -1822,8 +1834,16 @@ class Runtime:
                 raise BrowserError("the page changed since this was approved; nothing was done")
         if a["type"] in UNTRUSTED_SOURCES:
             ev.meta["tainted"] = a["type"]  # page text/titles are about to enter this turn's context
-        r = await self.browser.run(m.id, a, project=self.action_project(a, ev),
-                                   approved=bool(ev.meta.get("approved")))
+        integ = str(a.get("integration") or "")
+        async with self._effect(a["type"], m.id, self.describe(m, a), a, target=f"browser {integ}".strip(),
+                                task=str(a.get("task") or ev.task or ""), project=self.action_project(a, ev),
+                                approved=str(ev.meta.get("approved") or ""),
+                                enabled=a["type"] in ("browser_click", "browser_type", "browser_submit")) as box:
+            r = await self.browser.run(m.id, a, project=self.action_project(a, ev),
+                                       approved=bool(ev.meta.get("approved")))
+            if r.status == "needs_approval":
+                box["status"] = "not_executed"            # the browser refused the click before acting
+            # needs_owner may come after the step (a login wall once clicked): the handler returned → succeeded
         if r.status == "needs_approval":
             raise _ClickNeedsApproval(r.reason)
         if r.status == "needs_owner":
@@ -2020,7 +2040,10 @@ class Runtime:
             await self.bus.send_owner(m.id, a.get("text", ""))
             return ""
         if t == "post_group":
-            await self.bus.post_group(m.id, a.get("text", ""))
+            async with self._effect(t, m.id, self.describe(m, a), {"room": TEAM_ROOM, "text": a.get("text", "")},
+                                    target=TEAM_ROOM, task=str(a.get("task") or ev.task or ""),
+                                    approved=str(ev.meta.get("approved") or ""), enabled=self._external(TEAM_ROOM)):
+                await self.bus.post_group(m.id, a.get("text", ""))
             return ""
         if t == "post_room":
             pid = str(a.get("project") or ev.project or "")
@@ -2028,7 +2051,11 @@ class Runtime:
                 raise ValueError(f"no project `{pid}`")
             post = getattr(self.bus, "post_room", None)
             if post:
-                await post(PROJECT_ROOM + pid, m.id, str(a.get("text", "")))
+                room = PROJECT_ROOM + pid
+                async with self._effect(t, m.id, self.describe(m, a), {"room": room, "text": str(a.get("text", ""))},
+                                        target=room, task=str(a.get("task") or ev.task or ""), project=pid,
+                                        approved=str(ev.meta.get("approved") or ""), enabled=self._external(room)):
+                    await post(room, m.id, str(a.get("text", "")))
             return ""
         if t == "write_file":
             if not str(a.get("content", "")).strip():
@@ -2213,6 +2240,78 @@ class Runtime:
         self.tasks.add_log(task_id, m.id, f"Coding interrupted; owner reconciliation required: {ask.id}")
         self.ws.commit(f"{task_id}: interrupted code needs owner reconciliation", m.name)
 
+    # -- execution journal: outward effects that run without an approval of their own (effects.py) ------------
+    def _effect_recovery_ask(self, rec: dict) -> Ask:
+        """An uncertain/interrupted outward effect becomes an unresolved execution in Execution recovery, so the
+        owner checks the destination and records what happened. It never retries the effect."""
+        where = f" on {rec['project']}" if rec.get("project") else ""
+        ask = self.asks.create(
+            requester=str(rec.get("who") or self.cfg.monitor.id), task=str(rec.get("task") or ""),
+            kind="effect_recovery", level="red", summary=f"Check whether this happened: {rec.get('summary', '')}",
+            details=f"{rec['id']}: {rec.get('kind')} by {rec.get('who')}{where}, started {rec.get('started_at')}. "
+                    f"Its outcome is unknown ({rec.get('error_type') or 'Interrupted'}): it may or may not have "
+                    f"reached {rec.get('target') or 'its destination'}. Check there and record what happened. This "
+                    "request never retries it; until it is reconciled an identical attempt is refused.",
+            payload={"effect": rec["id"], "project": str(rec.get("project") or "")})
+        self.asks.start_execution(ask, f"runtime: {rec.get('kind')}")
+        ask = self.asks.finish_execution(ask.id, "uncertain", str(rec.get("error_type") or "Interrupted"))
+        self.effects.link(rec["id"], ask.id)
+        return ask
+
+    def recover_interrupted_effects(self) -> list[str]:
+        """At start: effects a previous run started but never finished (crash, kill) are uncertain — file their
+        recovery requests. Their task is held by the execution hold until the owner reconciles."""
+        out = []
+        for rec in self.effects.interrupted(self._boot):
+            try:
+                rec = self.effects.mark_interrupted(rec["id"])
+                if rec and not rec.get("ask"):
+                    out.append(self._effect_recovery_ask(rec).id)
+            except Exception:  # noqa: BLE001 - never block startup; the journal keeps the record
+                log.exception("could not file recovery for interrupted effect %s", rec and rec.get("id"))
+        return out
+
+    def _external(self, room: str) -> bool:
+        """Does a post to this room leave Foundry (a connected Telegram/Slack channel delivers it)?"""
+        fn = getattr(self.bus, "external", None)
+        try:
+            return bool(fn(room)) if fn else False
+        except Exception:  # noqa: BLE001 - unsure: journal it
+            return True
+
+    @contextlib.asynccontextmanager
+    async def _effect(self, kind: str, who: str, summary: str, data, *, target: str = "", task: str = "",
+                      project: str = "", approved: str = "", enabled: bool = True):
+        """Record an outward effect: `started` before it, `succeeded` (or `not_executed`, via box["status"])
+        after, `uncertain` + a recovery request if it raised or was cancelled. An approved request's own execution
+        record already covers its effect (asks.py), so that path isn't journaled twice."""
+        if approved or not enabled:
+            yield {}
+            return
+        from .effects import EffectHeld, fingerprint
+        try:
+            rec = self.effects.start(kind=kind, who=who, summary=summary, fp=fingerprint(kind, who, data),
+                                     target=target, task=task, project=project, boot=self._boot)
+        except EffectHeld as e:
+            raise ToolError(str(e)) from None
+        box: dict = {"id": rec["id"]}
+        try:
+            yield box
+        except _ClickNeedsApproval:
+            self.effects.finish(rec["id"], "not_executed", "NeedsApproval")   # refused before the click
+            raise
+        except BaseException as error:
+            done = self.effects.finish(rec["id"], "uncertain", type(error).__name__)
+            try:
+                ask = self._effect_recovery_ask(done)
+                await self._hold_task_for(ask)
+                self._audit("agent", who, "effect uncertain", rec["id"], f"{summary[:200]} — {ask.id}")
+            except Exception:  # noqa: BLE001 - the journal record stays unresolved either way
+                log.exception("could not file recovery for %s", rec["id"])
+            raise
+        else:
+            self.effects.finish(rec["id"], box.get("status") or "succeeded")
+
     def _record_code_run(self, task_id: str, r) -> None:
         """The latest coding run on the task (QA reads it as evidence)."""
         try:
@@ -2300,6 +2399,10 @@ class Runtime:
         async with self._ask_locks[ask_id.upper()]:
             with self.asks.decision_guard(ask_id):
                 ask = self.asks.reconcile(ask_id, outcome, by, evidence)
+                if ask.kind == "effect_recovery":          # the journal record it stands for is resolved too
+                    eid = str((ask.doc.meta.get("payload") or {}).get("effect") or "")
+                    if eid:
+                        self.effects.resolve(eid, outcome, by)
                 self._release_task_for(ask)
                 self._audit("decision", by, "reconcile", ask.id, {"outcome": outcome, "evidence": evidence},
                             via="console")
@@ -2442,12 +2545,24 @@ class Runtime:
         result = f"{ask.id} {decision}{merged}" + (f" — {github_result}" if github_result else "")
         pr = (ask.doc.meta.get("payload") or {}).get("pr")
         if ask.kind == "merge" and decision == "rejected" and pr:
-            try:
-                await asyncio.to_thread(self.executor.close_pr, ask.doc.meta["payload"]["project"], pr,
-                                        f"Rejected by {by}" + (f": {note}" if note else ""))
-                result += " — pull request closed"
-            except (ExecutorError, KeyError) as e:
-                result += f" — couldn't close the PR: {e}"
+            project = str((ask.doc.meta.get("payload") or {}).get("project") or "")
+            if not project:
+                result += " — couldn't close the PR: the request names no project"
+            else:
+                try:
+                    # journaled: a close that raised or was cancelled may still have closed it on GitHub
+                    async with self._effect("close_pr", by, f"close PR {pr} of {project} (rejected {ask.id})",
+                                            {"ask": ask.id, "project": project, "pr": pr},
+                                            target=f"{project} PR {pr}", task=str(ask.doc.meta.get("task") or ""),
+                                            project=project):
+                        await asyncio.to_thread(self.executor.close_pr, project, pr,
+                                                f"Rejected by {by}" + (f": {note}" if note else ""))
+                    result += " — pull request closed"
+                except ExecutorError:
+                    result += (" — closing the pull request failed and its outcome is uncertain; check it on GitHub "
+                               "and reconcile in Approvals → Execution recovery (no automatic retry)")
+                except ToolError as e:                     # an identical close is already unresolved
+                    result += f" — PR not closed: {e}"
         if ask.kind == "action" and decision == "approved":
             p = ask.doc.meta.get("payload") or {}
             m = self.cfg.member(ask.requester)

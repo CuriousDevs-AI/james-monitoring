@@ -10,17 +10,21 @@ import {
 import {
   ACTION_TXT, LEVEL_TONE, LEVEL_TXT, SRC_TXT, errMsg, modelLabel, type ProjectDetail,
 } from './shared'
+import { Chip, TOOL_NAMES, TOOL_TXT } from '@/pages/people/common'
 
 /* ---------- API shapes ---------- */
 interface Llm { provider?: string; model?: string; allow_free?: boolean }
 type Perms = Record<string, string>
-interface AgentOverride { role?: string; llm?: Llm | null; instructions?: string; permissions?: Perms }
+interface AgentOverride { role?: string; llm?: Llm | null; instructions?: string; permissions?: Perms; tools?: string[] | null }
 interface SettingsPerson {
-  id: string; name: string; role: string; model: string; model_source: string
+  id: string; name: string; role: string; model: string; model_source: string; assistant?: boolean
   permissions: Record<string, { level: string; source: string }>
+  /** This project's grant (null = inherit theirs), their own grant, and what they can use here as saved. */
+  tools?: string[] | null; tools_own?: string[] | null; tools_effective?: string[]
 }
 interface SettingsResp {
-  company: { llm: Llm; permissions: Perms }
+  company: { llm: Llm; permissions: Perms; tools_available?: Record<string, boolean> }
+  tool_names?: string[]
   llm: Llm; instructions: string; permissions: Perms
   agents: Record<string, AgentOverride>
   people: SettingsPerson[]
@@ -36,7 +40,8 @@ const FALLBACK_PROVIDERS: [string, string][] = [
 
 /* ---------- Form state ---------- */
 interface ModelForm { provider: string; model: string; allow_free: boolean }
-interface PersonForm { role: string; llm: ModelForm; instructions: string; permissions: Perms }
+/** tools: null = inherit from the person; a list (even empty) = exactly those tools on this project. */
+interface PersonForm { role: string; llm: ModelForm; instructions: string; permissions: Perms; tools: string[] | null }
 interface Form {
   name: string; status: string; description: string; lead: string; channel: string; repo: string; tg: string
   auto_tasks: boolean
@@ -54,7 +59,9 @@ function initialForm(p: ProjectDetail, d: SettingsResp): Form {
     llm: toModelForm(d.llm), instructions: d.instructions ?? '', permissions: { ...(d.permissions ?? {}) },
     agents: Object.fromEntries(d.people.map(x => {
       const a = d.agents?.[x.id] ?? {}
-      return [x.id, { role: a.role ?? '', llm: toModelForm(a.llm), instructions: a.instructions ?? '', permissions: { ...(a.permissions ?? {}) } }]
+      const tools = a.tools ?? x.tools ?? null
+      return [x.id, { role: a.role ?? '', llm: toModelForm(a.llm), instructions: a.instructions ?? '', permissions: { ...(a.permissions ?? {}) },
+        tools: tools === null ? null : [...tools] }]
     })),
   }
 }
@@ -101,6 +108,7 @@ function SettingsForm({ p, d, catalog }: { p: ProjectDetail; d: SettingsResp; ca
         id: p.id, llm: fromModelForm(f.llm), instructions: f.instructions, permissions: cleanPerms(f.permissions),
         agents: Object.fromEntries(Object.entries(f.agents).map(([id, a]) => [id, {
           role: a.role, llm: fromModelForm(a.llm), instructions: a.instructions, permissions: cleanPerms(a.permissions),
+          tools: a.tools,
         }])),
       })
     },
@@ -194,7 +202,8 @@ function SettingsForm({ p, d, catalog }: { p: ProjectDetail; d: SettingsResp; ca
             <p className="text-[12.5px] text-muted">Per person on this project — only if someone needs something different:</p>
             {d.people.length === 0 ? <Card className="px-5 py-4 text-[13px] text-muted">Add people on the Team tab first.</Card>
               : d.people.map(x => <PersonOverride key={x.id} x={x} projectName={p.name} value={f.agents[x.id]} catalog={catalog}
-                actions={actions} onChange={patch => setAgent(x.id, patch)} />)}
+                actions={actions} toolNames={d.tool_names ?? TOOL_NAMES} avail={d.company.tools_available ?? {}}
+                onChange={patch => setAgent(x.id, patch)} />)}
           </div>
         </div>
       </section>
@@ -340,9 +349,53 @@ function PermGrid({ label, actions, value, onChange, inherited, inheritedFrom }:
   )
 }
 
-function PersonOverride({ x, projectName, value, catalog, actions, onChange }:
-  { x: SettingsPerson; projectName: string; value: PersonForm; catalog: CatalogEntry[] | null; actions: string[]; onChange: (patch: Partial<PersonForm>) => void }) {
-  const custom = !!(value.role || value.llm.provider || value.instructions || Object.values(value.permissions).some(Boolean))
+/** Outside tools for one person on this project: inherit their own grant, an explicit grant here, or none. */
+function ToolsGrant({ x, value, onChange, toolNames, avail }:
+  { x: SettingsPerson; value: string[] | null; onChange: (v: string[] | null) => void; toolNames: string[]; avail: Record<string, boolean> }) {
+  const mode = value === null ? 'inherit' : value.length === 0 ? 'none' : 'grant'
+  const own = x.tools_own ?? null
+  const ownTxt = own === null ? 'everything the company enabled' : own.length ? own.map(t => TOOL_TXT[t] ?? t).join(', ') : 'no outside tools'
+  const on = (t: string) => (value === null ? own === null || own.includes(t) : value.includes(t))
+  const toggle = (t: string) => {
+    const cur = value ?? []
+    onChange(cur.includes(t) ? cur.filter(v => v !== t) : toolNames.filter(n => n === t || cur.includes(n)))
+  }
+  return (
+    <div className="space-y-1.5">
+      <span className="text-[13px] font-medium">Outside tools on this project</span>
+      <Select aria-label="Outside tools on this project" value={mode} onChange={e => {
+        const m = e.target.value
+        onChange(m === 'inherit' ? null : m === 'none' ? [] : (value?.length ? value : (own ?? toolNames.filter(t => avail[t]))))
+      }}>
+        <option value="inherit">Same as their own ({ownTxt})</option>
+        <option value="grant">Only the tools picked here</option>
+        <option value="none">No outside tools here</option>
+      </Select>
+      <div className="divide-y divide-line rounded-lg border border-line">
+        {toolNames.map(t => (
+          <div key={t} className="flex flex-wrap items-center gap-2 px-3 py-2">
+            <span className="min-w-0 flex-1 basis-40 text-[13px]">{TOOL_TXT[t] ?? t} <span className="font-mono text-[11.5px] text-faint">{t}</span></span>
+            <Badge tone={avail[t] ? 'ok' : 'neutral'}>{avail[t] ? 'Company: on' : 'Company: off'}</Badge>
+            <Chip on={on(t)} disabled={mode !== 'grant'} onClick={() => toggle(t)}
+              title={mode !== 'grant' ? 'Pick "Only the tools picked here" to change this' : undefined}>
+              {on(t) ? 'Granted' : 'Not granted'}
+            </Chip>
+          </div>
+        ))}
+      </div>
+      <p className="text-[11.5px] text-muted">
+        A tool the company hasn't enabled (Integrations) can't be used even if granted. Can use here now (as saved):{' '}
+        {x.assistant ? 'none — assistants have no outside tools' : (x.tools_effective ?? []).map(t => TOOL_TXT[t] ?? t).join(', ') || 'no outside tools'}
+      </p>
+    </div>
+  )
+}
+
+function PersonOverride({ x, projectName, value, catalog, actions, toolNames, avail, onChange }:
+  { x: SettingsPerson; projectName: string; value: PersonForm; catalog: CatalogEntry[] | null; actions: string[]
+    toolNames: string[]; avail: Record<string, boolean>; onChange: (patch: Partial<PersonForm>) => void }) {
+  const custom = !!(value.role || value.llm.provider || value.instructions || Object.values(value.permissions).some(Boolean)
+    || value.tools !== null)
   const [open, setOpen] = useState(custom)
   return (
     <Card>
@@ -370,6 +423,7 @@ function PersonOverride({ x, projectName, value, catalog, actions, onChange }:
           </Field>
           <PermGrid label="What they may do on their own here" actions={actions} value={value.permissions}
             onChange={permissions => onChange({ permissions })} inherited={a => x.permissions[a]?.level} inheritedFrom="Default" />
+          {!x.assistant && <ToolsGrant x={x} value={value.tools} onChange={tools => onChange({ tools })} toolNames={toolNames} avail={avail} />}
         </div>
       )}
     </Card>

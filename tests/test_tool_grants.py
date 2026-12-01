@@ -218,3 +218,29 @@ def test_project_settings_form_without_tools_keeps_the_grant(app):
     assert app.rt.cfg.projects["shop"].agents["riya"].tools == []
     app.project_settings_save({"id": "shop", "agents": {"riya": {"role": "Engineer", "tools": None}}})
     assert app.rt.cfg.projects["shop"].agents["riya"].tools is None                # null clears it
+
+
+def test_project_settings_reports_each_agents_tools(app):
+    app.tools_save({"provider": "searxng", "base_url": "https://search.example.org"})
+    d = app.project_settings("shop")
+    assert d["tool_names"] == ["web_search", "fetch_url", "call_api", "deploy", "browser"]
+    assert d["company"]["tools_available"]["web_search"] is True and d["company"]["tools_available"]["browser"] is False
+    riya = next(x for x in d["people"] if x["id"] == "riya")
+    assert riya["tools"] is None and riya["tools_own"] is None and "web_search" in riya["tools_effective"]
+    app.member_update({"id": "riya", "tools": ["fetch_url", "web_search"]})
+    app.project_settings_save({"id": "shop", "agents": {"riya": {"role": "Engineer"}}})
+    d = app.project_settings("shop")
+    assert d["agents"]["riya"]["tools"] is None                                 # null = inherit, always present
+    riya = next(x for x in d["people"] if x["id"] == "riya")
+    assert riya["tools"] is None and riya["tools_own"] == ["fetch_url", "web_search"]
+    app.project_settings_save({"id": "shop", "agents": {"riya": {"role": "Engineer",
+                                                                 "tools": ["web_search", "browser"]}}})
+    d = app.project_settings("shop")
+    riya = next(x for x in d["people"] if x["id"] == "riya")
+    assert d["agents"]["riya"]["tools"] == ["web_search", "browser"] and riya["tools"] == ["web_search", "browser"]
+    assert riya["tools_effective"] == ["web_search"]                           # the company hasn't enabled browser
+    app.project_settings_save({"id": "shop", "agents": {"riya": {"role": "Engineer", "tools": []}}})
+    assert next(x for x in app.project_settings("shop")["people"] if x["id"] == "riya")["tools_effective"] == []
+    app.project_settings_save({"id": "shop", "agents": {"riya": {"role": "Engineer", "tools": None}}})
+    riya = next(x for x in app.project_settings("shop")["people"] if x["id"] == "riya")
+    assert riya["tools"] is None and riya["tools_effective"] == ["web_search", "fetch_url"]
