@@ -95,6 +95,19 @@ SKILLS = {
     "email": {"label": "Email drafts", "text": "Drafts emails for the founder to send (never sends)."},
 }
 
+# Outside tools a new hire gets by template (least privilege: only what the role needs; docs/TOOLS.md).
+TEMPLATE_TOOLS = {"researcher": ["web_search", "fetch_url"], "engineer": ["fetch_url", "call_api"],
+                  "bizdev": ["web_search", "fetch_url"]}
+for _t in TEMPLATES:
+    _t["tools"] = list(TEMPLATE_TOOLS.get(_t["id"], []))
+
+
+def template_tools(template: str) -> list[str] | None:
+    """The default grant for a template id; None when no template was named (keep the company's tools)."""
+    if not template:
+        return None
+    return list(TEMPLATE_TOOLS.get(template, []))
+
 
 def persona_md(f: dict) -> str:
     """The persona file from the form."""

@@ -8,20 +8,20 @@ import { useUI } from '@/layout/ui-state'
 import {
   Avatar, Badge, Button, Card, CardHeader, cx, Empty, ErrorNote, Field, Input, PageHeader, Select, Spinner, Textarea,
 } from '@/components/ui'
-import { Chip, errText, ModelFields, ProjectChips } from '@/pages/people/common'
+import { Chip, errText, ModelFields, ProjectChips, TOOL_NAMES, TOOL_TXT } from '@/pages/people/common'
 
 interface Template {
   id: string; role: string; department?: string; mission: string; responsibilities: string[]; style: string
-  rules: string[]; skills: string[]; assistant?: boolean
+  rules: string[]; skills: string[]; assistant?: boolean; tools?: string[]
 }
 interface Skill { id: string; label: string; text: string }
 interface Form {
   name: string; role: string; department: string; mission: string; responsibilities: string[]; style: string
-  rules: string[]; skills: string[]; assistant: boolean; projects: string[]
+  rules: string[]; skills: string[]; assistant: boolean; projects: string[]; tools: string[]
 }
 interface ChatMsg { role: 'user' | 'assistant'; content: string; would?: string[]; error?: boolean }
 
-const blank = (): Form => ({ name: '', role: '', department: '', mission: '', responsibilities: [], style: '', rules: [], skills: [], assistant: false, projects: [] })
+const blank = (): Form => ({ name: '', role: '', department: '', mission: '', responsibilities: [], style: '', rules: [], skills: [], assistant: false, projects: [], tools: [] })
 
 // Kept while the console is open, so leaving the Studio and coming back doesn't lose a half-designed teammate.
 let draft: { tpl: string; f: Form; resp: string; rules: string; chat: ChatMsg[]; provider: string; model: string } | null = null
@@ -88,7 +88,7 @@ function Studio() {
 
   const pick = (t: Template) => {
     setTpl(t.id)
-    setF(f => ({ ...f, role: t.role, department: t.department || '', mission: t.mission, style: t.style, skills: [...t.skills], assistant: !!t.assistant && isOwner && !hasAssistant }))
+    setF(f => ({ ...f, role: t.role, department: t.department || '', mission: t.mission, style: t.style, skills: [...t.skills], tools: [...(t.tools ?? [])], assistant: !!t.assistant && isOwner && !hasAssistant }))
     setResp(t.responsibilities.join('\n'))
     setRules(t.rules.join('\n'))
     setChat([])
@@ -113,7 +113,7 @@ function Studio() {
 
   const hire = useMutation({
     mutationFn: () => api.post<{ id: string; name: string }>('/api/studio/hire', {
-      ...form, department_name: newDept ? titleCase(F.department) : '', persona, llm,
+      ...form, tools: F.tools ?? [], template: tpl, department_name: newDept ? titleCase(F.department) : '', persona, llm,
     }),
     onSuccess: r => {
       ui.toast(`Hired ${r.name} — logged in Activity`)
@@ -189,6 +189,18 @@ function Studio() {
                   {skills.map(s => {
                     const on = F.skills.includes(s.id)
                     return <Chip key={s.id} on={on} title={s.text} onClick={() => set('skills', on ? F.skills.filter(x => x !== s.id) : [...F.skills, s.id])}>{s.label}</Chip>
+                  })}
+                </div>
+              </div>
+            )}
+            {!F.assistant && (
+              <div className="space-y-1.5">
+                <span className="text-[13px] font-medium">Tools</span>
+                <p className="text-[12.5px] text-muted">Only what the role needs — you can change this later in their profile.</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {TOOL_NAMES.map(t => {
+                    const on = (F.tools ?? []).includes(t)
+                    return <Chip key={t} on={on} onClick={() => set('tools', on ? F.tools.filter(x => x !== t) : [...(F.tools ?? []), t])}>{TOOL_TXT[t]}</Chip>
                   })}
                 </div>
               </div>

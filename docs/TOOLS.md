@@ -12,6 +12,37 @@ What Foundry agents can do beyond chat, tasks and files. Every tool is an *actio
 | `deploy` | 🔴 | Deploys a folder of the project repo to Vercel or Netlify. The folder can't be the repo root and can't contain `.foundry`; the token is passed as `VERCEL_TOKEN` / `NETLIFY_AUTH_TOKEN` in the environment, never on the command line | The platform's CLI installed (`npm i -g vercel` / `npm i -g netlify-cli`) and a Vault token for it |
 | `browser_*` | 🟢/🟡/🔴 | Isolated browser per integration — see [BROWSER.md](BROWSER.md). | `browser.integrations` in config.yaml; you log in yourself once |
 
+## Per-agent tool grants (least privilege)
+
+Give each agent only the tools it needs. The company switches a tool on (Integrations → Web tools, the Vault, the
+browser config); a **grant** says which of those each person may use:
+
+```yaml
+team:
+  - id: rita
+    tools: [web_search, fetch_url]        # omitted = everything the company enabled; [] = no outside tools
+projects:
+  shop:
+    agents:
+      rita: { tools: [fetch_url] }        # on this project only (overrides her own grant)
+```
+
+Tool names: `web_search`, `fetch_url`, `call_api`, `deploy`, `browser` (all `browser_*` actions). The most
+specific grant wins: person-on-project → person → everything the company enabled.
+
+- The agent's prompt describes **only** granted tools.
+- An ungranted tool is refused wherever it would run — when the action is applied (before any approval card is
+  filed), in the tool and browser runners, and again before an approved request runs (a grant removed after the
+  request was filed means it is not run). The refusal says who can grant it; nothing is done. An action type the
+  model invented is refused as an unknown action.
+- Agent Studio: the hire form has a Tools picker. Template defaults — researcher: search + fetch; engineer:
+  fetch + call_api; bizdev: search + fetch; every other template: none. Hiring through the API with a `template`
+  and no `tools` uses the same defaults; with neither, the grant is left unset.
+- People → profile → **Tools** (admins): per tool, whether the company has it on and whether this person is
+  granted it, plus "everything the company enabled". `GET /api/member` returns `tools` (the grant, `null` = unset),
+  `tools_effective` (granted *and* enabled) and `tools_available`; `POST /api/member {id, tools}` sets it
+  (`null` clears it). Project overrides: `POST /api/project/settings {id, agents: {<id>: {tools: […]}}}`.
+
 ## Credentials never reach the model
 
 `call_api` and `deploy` get their secret only through the Vault (`Runtime.vault_use`): the entry must be scoped to

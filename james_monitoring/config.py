@@ -36,6 +36,7 @@ class Member:
     permissions: dict[str, str] = field(default_factory=dict)   # per-person overrides of Config.permissions
     department: str = ""           # department id (optional)
     assistant: bool = False        # the founder's personal assistant: private 1:1, personal tasks, reminders
+    tools: list[str] | None = None  # outside tools granted (AGENT_TOOLS); None = all the company enabled, [] = none
     secret_store: SecretStore | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -59,6 +60,32 @@ class Department:
 
 USER_ROLES = ("admin", "member", "viewer")
 
+# Outside tools an agent can be granted (least privilege, docs/TOOLS.md). `browser` covers every browser_* action.
+AGENT_TOOLS = ("web_search", "fetch_url", "call_api", "deploy", "browser")
+
+
+def tool_of(action: str) -> str:
+    """The grantable tool an action uses ("" for actions that aren't outside tools)."""
+    if action.startswith("browser_"):
+        return "browser"
+    return action if action in AGENT_TOOLS else ""
+
+
+def parse_tool_grant(v, where: str) -> list[str] | None:
+    """A tools grant: missing/None → None (everything the company enabled); a list → exactly those tools."""
+    if v is None:
+        return None
+    if not isinstance(v, (list, tuple)):
+        raise ConfigError(f"config: {where} must be a list of tools ({', '.join(AGENT_TOOLS)})")
+    out: list[str] = []
+    for t in v:
+        t = str(t).strip()
+        if t not in AGENT_TOOLS:
+            raise ConfigError(f"config: {where}: unknown tool `{t}` (tools: {', '.join(AGENT_TOOLS)})")
+        if t not in out:
+            out.append(t)
+    return out
+
 
 @dataclass
 class User:
@@ -76,6 +103,7 @@ class ProjectAgent:
     llm: "LLMConfig | None" = None
     permissions: dict[str, str] = field(default_factory=dict)
     instructions: str = ""         # extra instructions for this person on this project
+    tools: list[str] | None = None  # this person's outside tools on this project (None = their own grant)
 
 
 @dataclass
@@ -301,6 +329,19 @@ class Config:
         return ((pa.permissions.get(action) if pa else None) or (p.permissions.get(action) if p else None)
                 or member.permissions.get(action) or self.permissions.get(action) or "red")
 
+    def tool_grant(self, member: Member, project: str = "") -> list[str] | None:
+        """The outside tools this person may use (on this project): their project grant → their own → None (all
+        the company enabled)."""
+        p = self.projects.get(project) if project else None
+        pa = p.agents.get(member.id) if p else None
+        if pa is not None and pa.tools is not None:
+            return list(pa.tools)
+        return None if member.tools is None else list(member.tools)
+
+    def tool_granted(self, member: Member, tool: str, project: str = "") -> bool:
+        grant = self.tool_grant(member, project)
+        return grant is None or tool in grant
+
     def llm_for(self, member: Member, project: str = "", purpose: str = "") -> "LLMConfig":
         """The model for this person — on a project: their project model → the project's → theirs → the company's."""
         p = self.projects.get(project) if project else None
@@ -510,6 +551,7 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
             permissions=_levels(t.get("permissions"), f"team.{mid}.permissions"),
             department=str(t.get("department") or ""),
             assistant=bool(t.get("assistant", False)),
+            tools=parse_tool_grant(t.get("tools"), f"team.{mid}.tools"),
         ))
     if sum(1 for m in team if m.monitor) > 1:
         raise ConfigError("config: only one member can have `monitor: true`")
@@ -525,7 +567,8 @@ def parse_config(raw: dict, base_dir: Path | None = None, path: Path | None = No
                 raise ConfigError(f"config: projects.{pid}.agents.{aid} is not on the team")
             agents[str(aid)] = ProjectAgent(role=str(a.get("role") or ""), llm=llm_or_none(a.get("llm")),
                                             permissions=_levels(a.get("permissions"), f"projects.{pid}.agents.{aid}.permissions"),
-                                            instructions=str(a.get("instructions") or ""))
+                                            instructions=str(a.get("instructions") or ""),
+                                            tools=parse_tool_grant(a.get("tools"), f"projects.{pid}.agents.{aid}.tools"))
         projects[str(pid)] = Project(id=str(pid), repo=str(p.get("repo") or ""),
                                      main_branch=str(p.get("main_branch") or "main"),
                                      push=bool(p.get("push", False)), name=str(p.get("name") or pid),

@@ -17,7 +17,7 @@ from typing import Protocol
 from .asks import Ask, AskError, AskStore
 from .assistant import REMIND_SPEC
 from .chat import BACKCHANNEL, PROJECT_ROOM, TEAM_ROOM, ChatStore
-from .config import ACTION_TYPES, ROUTE_KEYS, Config, Member
+from .config import ACTION_TYPES, ROUTE_KEYS, Config, Member, tool_of
 from .executor import Executor, ExecutorError
 from .fileio import atomic_write
 from .llm import LLM, LLMError, is_transient, make_llm
@@ -1233,15 +1233,21 @@ class Runtime:
                        f"to the team with create_task / message_agent when they ask.")
         purpose = self._purpose(ev)
         context, charter, memory_text = self._budgeted_context(m, ev, purpose)
-        bspec = browser_spec(self.cfg.browser, m.id) if not m.assistant else ""
+        # Only the tools this person was granted (on this project) are described: least privilege.
+        granted = lambda tool: self.cfg.tool_granted(m, tool, ev.project)   # noqa: E731
+        bspec = browser_spec(self.cfg.browser, m.id) if not m.assistant and granted("browser") else ""
+        ts = self.cfg.tools
+        tsettings = replace(ts, search_provider=ts.search_provider if granted("web_search") else "none",
+                            fetch=ts.fetch and granted("fetch_url"), deploy=ts.deploy and granted("deploy"))
         tspec = "" if m.assistant else webtools.spec_for(
-            self.cfg.tools, has_api=any(e.get("base_url") for e in self.vault.for_member(m.id, ev.project)))
+            tsettings, has_api=granted("call_api")
+            and any(e.get("base_url") for e in self.vault.for_member(m.id, ev.project)))
+        has_browser = bool(bspec)
         bspec += tspec
         gated = {a: self.cfg.permission(m, a, ev.project) for a in ("create_task", "update_task", "write_file", "message_agent",
                                                         "post_group", "post_room", "run_code",
-                                                        *(BROWSER_ACTIONS if browser_spec(self.cfg.browser, m.id)
-                                                          and not m.assistant else ()),
-                                                        *(TOOL_ACTIONS if tspec else ()))}
+                                                        *(BROWSER_ACTIONS if has_browser else ()),
+                                                        *(t for t in TOOL_ACTIONS if tspec and granted(t)))}
         system = build_system(
             company=self.cfg.company, today=today(self.cfg.timezone).isoformat(),
             charter=charter, persona=self.ws.persona(m.id), memory=memory_text,
@@ -1511,6 +1517,7 @@ class Runtime:
         t = a["type"]
         if t not in ACTION_TYPES and t not in NO_GATE:
             raise ValueError(f"unknown action `{t}`")
+        self._check_tool_grant(m, a, ev)
         level = self._action_level(m, a, ev)
         if level == "red":
             return await self._ask_owner_for(m, a, ev)
@@ -1594,9 +1601,24 @@ class Runtime:
             await self.bus.send_owner(m.id, ask.summary, ask=ask, urgent=True)
         return ask
 
+    def _check_tool_grant(self, m: Member, a: dict, ev: Event) -> None:
+        """An outside tool this person wasn't granted (on this project) is refused — whatever the model wrote.
+        Checked when the action is applied, when it runs, and again before an approved one runs."""
+        tool = tool_of(str(a.get("type") or ""))
+        if not tool:
+            return
+        pid = self.action_project(a, ev)
+        if not self.cfg.tool_granted(m, tool, pid):
+            grant = self.cfg.tool_grant(m, pid) or []
+            raise ToolError(f"{m.name} hasn't been given the `{tool}` tool"
+                            + (f" on {pid}" if pid else "")
+                            + f" (granted: {', '.join(grant) or 'none'}). An admin can grant it in "
+                              f"{m.name}'s profile → Tools; nothing was done.")
+
     # -- browser -----------------------------------------------------------------
     def _browser_precheck(self, m: Member, a: dict, ev: Event) -> None:
-        """Refusals that never need the owner's click: no integrations, a personal assistant, a pause."""
+        """Refusals that never need the owner's click: no integrations, a personal assistant, a pause, no grant."""
+        self._check_tool_grant(m, a, ev)
         if not self.cfg.browser.enabled:
             raise BrowserError("no browser integrations are set up (browser.integrations in config.yaml)")
         if m.assistant:
@@ -1653,6 +1675,7 @@ class Runtime:
         t, s, pid = a["type"], self.cfg.tools, self.action_project(a, ev)
         if m.assistant:
             raise ToolError("the personal assistant doesn't use web tools")
+        self._check_tool_grant(m, a, ev)
         if self.paused(m.id) or (pid and self.project_paused(pid)):
             raise ToolError("paused — no tool use until resumed")
         if t in UNTRUSTED_SOURCES:
@@ -2335,6 +2358,8 @@ class Runtime:
                 self._check_action_access(m, action, event_task)
                 self._check_execution_hold(action, event_task)
                 self._check_action_dependencies(action, event_task)
+                self._check_tool_grant(m, action, Event("system", "", sender="system", task=event_task,
+                                                        project=payload.get("project", "")))
                 if action.get("type") in BROWSER_ACTIONS:
                     self._browser_precheck(m, action, Event("system", "", sender="system", task=event_task,
                                                             project=payload.get("project", "")))
@@ -2342,7 +2367,7 @@ class Runtime:
                             self.browser.integration(str(action.get("integration") or "")).name) != action["page_url"]:
                         raise BrowserError("the browser is no longer on the page this was asked for. Reject it; "
                                            "the agent can ask again")
-            except (TaskError, BrowserError) as e:
+            except (TaskError, BrowserError, ToolError) as e:
                 raise AskError(f"{pre.id} is still open — {e}") from None
             self.asks.start_execution(pre, by)
         if pre.kind == "github_change" and decision == "approved":

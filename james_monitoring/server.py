@@ -82,6 +82,16 @@ def _scrub(err, token) -> str:
     from .connectors.base import scrub
     return scrub(str(err), str(token or ""))
 
+
+def _clean_tools(v) -> list[str] | None:
+    """A tools grant from the console: None = everything the company enabled; a list = exactly those tools."""
+    from .config import parse_tool_grant
+    try:
+        return parse_tool_grant(v, "tools")
+    except ConfigError as e:
+        raise ValueError(str(e).removeprefix("config: ")) from None
+
+
 class App:
     def __init__(self, base_dir: Path, telegram: bool = True):
         self.base = Path(base_dir).resolve()
@@ -504,6 +514,7 @@ class App:
         tasks = [t for t in snap.tasks if t.project == pid and t.status != "cut"]
         usage = snap.state.get("usage", {}).get(today(cfg.timezone).isoformat(), {})
         agents = []
+        browsing = [x for x in rt.browser.live_sessions() if x["mode"] == "agent" and x["open"]] if show_log else []
         for m in cfg.project_members(pid):
             mine = [t for t in tasks if t.owner == m.id and t.is_open]
             live = rt.member_state(m, snap)
@@ -514,7 +525,8 @@ class App:
                            "lead": m.id == p.lead, "live": live, "tokens_today": int(usage.get(m.id, 0)),
                            "tasks": [self._task_json(t) for t in sorted(mine, key=lambda t: (t.status != "doing",
                                                                                              t.priority, t.id))][:6],
-                           "log": rt.ws.tail_log(m.id, 8).splitlines() if show_log else []})
+                           "log": rt.ws.tail_log(m.id, 8).splitlines() if show_log else [],
+                           "browser": [x for x in browsing if x["holder"] == m.id] if show_log else []})
         commits = []
         if p.repo and (Path(p.repo).expanduser() / ".git").exists():
             try:
@@ -669,6 +681,8 @@ class App:
                 put(entry, "llm", clean_llm(a.get("llm")))
                 put(entry, "permissions", clean_perms(a.get("permissions")))
                 put(entry, "instructions", str(a.get("instructions") or "").strip())
+                if a.get("tools") is not None:                       # [] is a real grant: no outside tools here
+                    entry["tools"] = _clean_tools(a.get("tools"))
                 if entry:
                     agents[str(mid)] = entry
             put(p, "agents", agents)
@@ -2216,12 +2230,28 @@ class App:
                 "department": m.department, "assistant": m.assistant, "live": self.rt.member_state(m),
                 "llm": {"provider": llm.provider, "model": llm.model, "base_url": llm.base_url, "own": bool(m.llm),
                         "allow_free": llm.allow_free},
-                "permissions": m.permissions,
+                "permissions": m.permissions, **self._member_tools(m),
                 "persona": ws.read(f"team/{m.id}/persona.md"), "memory": ws.read(f"team/{m.id}/memory.md"),
                 "log": ws.tail_log(m.id, 40), "status": self.rt.tasks.person_status(m.id),
                 "skill_files": sorted(str(p.relative_to(skill)) for p in skill.rglob("*") if p.is_file())
                 if skill.exists() else [],
                 "tasks": [self._task_json(t) for t in self.rt.tasks.for_owner(m.id, open_only=False)]}
+
+    def tools_available(self) -> dict[str, bool]:
+        """Which outside tools the company has switched on (a grant can't add a tool the company hasn't)."""
+        cfg = self.rt.cfg
+        return {"web_search": cfg.tools.search_enabled, "fetch_url": cfg.tools.fetch,
+                "call_api": any(e.get("base_url") for e in self.rt.vault.entries()),
+                "deploy": cfg.tools.deploy, "browser": cfg.browser.enabled}
+
+    def _member_tools(self, m) -> dict:
+        """`tools`: the grant as configured (None = everything the company enabled); `tools_effective`: what they
+        can actually use (granted and enabled); `tools_available`: what the company enabled."""
+        from .config import AGENT_TOOLS
+        avail = self.tools_available()
+        grant = None if m.tools is None else list(m.tools)
+        eff = [] if m.assistant else [t for t in AGENT_TOOLS if avail[t] and (grant is None or t in grant)]
+        return {"tools": grant, "tools_effective": eff, "tools_available": avail, "tool_names": list(AGENT_TOOLS)}
 
     # -- search, audit, memory ----------------------------------------------------------------
     def search(self, q: str, user: dict | None = None) -> dict:
@@ -2546,7 +2576,7 @@ class App:
             raise
 
     def _studio_finish(self, mid: str, name: str, role: str, b: dict, llm: dict) -> dict:
-        from .studio import persona_md
+        from .studio import persona_md, template_tools as studio_tools
         with path_lock(self.cfg_path):
             raw = self.raw()
             for m in raw.get("team", []):
@@ -2559,6 +2589,9 @@ class App:
                         m["llm"] = {k: str(llm[k]) for k in ("provider", "model", "base_url") if llm.get(k)}
                         if llm.get("allow_free"):
                             m["llm"]["allow_free"] = True
+                    tools = _clean_tools(b["tools"]) if "tools" in b else studio_tools(str(b.get("template") or ""))
+                    if tools is not None and not b.get("assistant"):
+                        m["tools"] = tools
                     perms = {k: v for k, v in (b.get("permissions") or {}).items() if k in ACTION_TYPES and v in LEVELS}
                     if "code" not in (b.get("skills") or []):
                         perms.setdefault("run_code", "red")
@@ -2748,6 +2781,17 @@ class App:
     def browser_stop(self, b: dict) -> dict:
         stopped = self.submit(self.rt.browser.stop(str(b.get("integration", "") or "")), timeout=60)
         return {"stopped": stopped}
+
+    def browser_sessions(self) -> dict:
+        """Who holds which browser right now, the page (no query), the last step and the last screenshot time."""
+        return {"sessions": self.rt.browser.live_sessions()}
+
+    def browser_shot(self, integration: str, n: str = "latest") -> tuple[bytes, str]:
+        """One screenshot (PNG) from that integration's own shots dir — `latest` or a file name, nothing else."""
+        if not str(integration or "").strip():
+            raise ValueError("which integration?")
+        f = self.rt.browser.shot_file(str(integration), str(n or "latest"))
+        return f.read_bytes(), f.name
 
     def browser_pause(self, b: dict) -> dict:
         return {"message": self.rt.browser_pause(str(b.get("integration", "")), bool(b.get("pause", True)))}
@@ -3229,6 +3273,12 @@ class App:
                         m["permissions"] = perms
                     else:
                         m.pop("permissions", None)
+                if "tools" in b:                                     # None → everything the company enabled
+                    tools = _clean_tools(b.get("tools"))
+                    if tools is None:
+                        m.pop("tools", None)
+                    else:
+                        m["tools"] = tools
                 break
         else:
             raise ValueError(f"no member {mid}")
@@ -3462,7 +3512,7 @@ GET_PERMS = {
     "/api/opencode/models": "admin", "/api/settings": "admin", "/api/audit": "admin", "/api/audit.csv": "admin",
     "/api/health": "admin", "/api/studio/templates": "admin", "/api/reminders": "owner", "/api/users": "owner",
     "/api/model_login": "admin", "/api/connections/login": "admin",
-    "/api/browser": "admin",
+    "/api/browser": "admin", "/api/browser/sessions": "admin", "/api/browser/shot": "admin",
     "/api/alerts": "read",
 }
 POST_PERMS = {
@@ -3639,6 +3689,15 @@ def make_handler(app: App, key: str):
                     body, ctype = app.money_invoice(q.get("id", ""), q.get("format", "html"))
                     return self._send(200, body, ctype, {
                         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
+                if path == "/api/browser/shot":            # a screenshot: PNG bytes, never cached
+                    from .tools.browser import BrowserError as _BE
+                    try:
+                        body, fname = app.browser_shot(q.get("integration", ""), q.get("n", "latest"))
+                    except FileNotFoundError as e:
+                        return self._json(404, {"error": str(e) or "no screenshot"})
+                    except _BE as e:
+                        return self._json(400, {"error": str(e)})
+                    return self._send(200, body, "image/png", {"Content-Disposition": f'inline; filename="{fname}"'})
                 if path == "/api/audit.csv":
                     body = app.rt.audit.csv(kind=q.get("kind", ""), who=q.get("who", ""), q=q.get("q", "")).encode()
                     return self._send(200, body, "text/csv; charset=utf-8",
@@ -3667,6 +3726,7 @@ def make_handler(app: App, key: str):
                     "/api/models/team": lambda: app.models_team(),
                     "/api/models/health": lambda: app.models_health(),
                     "/api/browser": lambda: app.browser_status(),
+                    "/api/browser/sessions": lambda: app.browser_sessions(),
                     "/api/connections": lambda: app.connections(),
                     "/api/opencode/models": lambda: __import__("james_monitoring.connections", fromlist=["x"]).opencode_models(),
                     "/api/member": lambda: app.member_detail(q.get("id", ""), user),

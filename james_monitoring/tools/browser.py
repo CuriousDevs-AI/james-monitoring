@@ -36,6 +36,7 @@ BROWSER_ACTIONS = ("browser_open", "browser_read", "browser_click", "browser_typ
 DEFAULT_LEVELS = {"browser_open": "green", "browser_read": "green", "browser_click": "yellow",
                   "browser_type": "yellow", "browser_submit": "red"}
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+SHOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.png")
 READ_CHARS = 8_000                 # default bound of one browser_read snapshot
 MAX_VALUE_CHARS = 2_000            # longest text an agent may type into one field
 MAX_SHOTS = 300                    # screenshots kept per integration (oldest pruned)
@@ -388,6 +389,10 @@ class Session:
     steps: int = 0
     started: float = field(default_factory=time.time)
     stopped: str = ""           # why it was stopped (pause / owner stop)
+    last_step: str = ""         # the last step's one-line summary (for the console's live view)
+    last_step_at: float = 0.0
+    last_shot: str = ""         # file name of the last screenshot in this integration's shots dir
+    last_shot_at: float = 0.0
     loop: asyncio.AbstractEventLoop | None = None
     watcher: asyncio.Task | None = None
 
@@ -462,6 +467,40 @@ class BrowserManager:
                             "mode": s.mode, "holder": s.holder, "project": s.project, "steps": s.steps,
                             "url": safe_url(s.page.url), "started": s.started}})
         return out
+
+    def live_sessions(self) -> list[dict]:
+        """Open agent sessions for the console's live view: who holds which integration, the page (no query),
+        the last step and when the last screenshot was taken. The owner's login window is listed without its URL."""
+        out = []
+        for name, s in list(self.sessions.items()):
+            closed = s.page.is_closed()
+            out.append({"integration": name, "mode": s.mode, "holder": s.holder, "project": s.project,
+                        "steps": s.steps, "started": s.started, "paused": bool(self.is_paused(name)),
+                        "url": "" if closed or s.mode != "agent" else safe_url(s.page.url),
+                        "last_step": s.last_step, "last_step_at": s.last_step_at,
+                        "last_shot": s.last_shot, "last_shot_at": s.last_shot_at, "open": not closed})
+        return out
+
+    def shot_file(self, name: str, n: str = "latest") -> Path:
+        """One screenshot of this integration: the newest (`latest`) or a file name from its shots dir. Only plain
+        `*.png` names inside `.jm/browser/<integration>/shots/` are served — no paths, no symlinks out of it."""
+        integ = self.integration(name)
+        d = self.root / integ.name / "shots"
+        if not d.is_dir():
+            raise FileNotFoundError("no screenshots yet")
+        n = (n or "latest").strip()
+        if n == "latest":
+            shots = sorted((p for p in d.glob("*.png") if p.is_file() and not p.is_symlink()),
+                           key=lambda p: (p.stat().st_mtime, p.name))
+            if not shots:
+                raise FileNotFoundError("no screenshots yet")
+            return shots[-1]
+        if not SHOT_NAME.fullmatch(n):
+            raise BrowserError("bad screenshot name")
+        p = d / n
+        if p.is_symlink() or not p.is_file() or p.resolve().parent != d.resolve():
+            raise FileNotFoundError("no such screenshot")
+        return p
 
     def _drop(self, s: Session) -> None:
         if self.sessions.get(s.name) is s:
@@ -586,6 +625,7 @@ class BrowserManager:
                 result = await self._step(s, integ, t, action, target, approved=approved)
             except BaseException as e:
                 shot = await self._shot(s, step, t)
+                s.last_step, s.last_step_at = f"{t} failed: {_short(e)}"[:300], time.time()
                 self.audit("agent", member, t, target or safe_url(str(action.get("url") or "")),
                            {"integration": integ.name, "url": safe_url(s.page.url) if not s.page.is_closed() else "",
                             "result": f"error: {_short(e)}", "shot": shot, "step": step})
@@ -595,6 +635,7 @@ class BrowserManager:
                     raise BrowserError(_short(e)) from None
                 raise
             result.shot = await self._shot(s, step, t)
+            s.last_step, s.last_step_at = result.summary[:300], time.time()
             detail = {"integration": integ.name, "url": result.url, "result": result.status, "shot": result.shot,
                       "step": step}
             if result.logged_value is not None:
@@ -713,6 +754,7 @@ class BrowserManager:
         except Exception as e:  # noqa: BLE001 - a failed screenshot never fails the step
             log.info("screenshot failed: %s", e)
             return ""
+        s.last_shot, s.last_shot_at = path.name, time.time()
         try:
             old = sorted(d.glob("*.png"))
             for p in old[:-MAX_SHOTS]:
